@@ -1,0 +1,36 @@
+{
+  "name": "opencode-antigravity-acp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone V2 plugin port of anomalyco/opencode#65489: Google Antigravity provider over agy acp",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "imports": {
+    "#antigravity-acp": {
+      "workerd": "./antigravity/acp-client.workerd.ts",
+      "default": "./antigravity/acp-client.ts"
+    }
+  },
+  "files": [
+    "index.ts",
+    "aisdk.ts",
+    "provider.ts",
+    "session-hooks.ts",
+    "antigravity",
+    "language-model"
+  ],
+  "dependencies": {
+    "@agentclientprotocol/sdk": "1.6.0"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": "2.2.2",
+    "effect": "4.0.1"
+  },
+  "devDependencies": {
+    "@ai-sdk/provider": "3.0.19",
+    "@opencode/plugin": "2.2.2",
+    "effect": "4.0.1"
+  }
+}
