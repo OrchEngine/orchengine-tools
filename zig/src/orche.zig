@@ -34,6 +34,7 @@ const usage =
     \\options:
     \\  --release         use the pinned prebuilt zlint (CI)
     \\  --source          build zlint from the tooling checkout (default)
+    \\  --no-tsan         verify: skip the ThreadSanitizer run (iteration only, not the gate)
     \\  --tools-dir DIR   orchengine-tools checkout (default: ../orchengine-tools)
     \\  -h, --help        print this help
     \\
@@ -56,6 +57,7 @@ pub fn main(init: std.process.Init) !void {
     }
     var target: []const u8 = ".";
     var release = false;
+    var tsan = true;
     var tools_arg: ?[]const u8 = null;
 
     var i: usize = 2;
@@ -65,6 +67,8 @@ pub fn main(init: std.process.Init) !void {
             release = true;
         } else if (mem.eql(u8, arg, "--source")) {
             release = false;
+        } else if (mem.eql(u8, arg, "--no-tsan")) {
+            tsan = false;
         } else if (mem.eql(u8, arg, "--tools-dir")) {
             i += 1;
             if (i >= args.len) {
@@ -88,7 +92,7 @@ pub fn main(init: std.process.Init) !void {
     const tools_dir = try resolveToolsDir(arena, cwd, target_abs, tools_arg, init.environ_map);
     const zig_dir = try std.Io.Dir.path.join(arena, &.{ tools_dir, "zig" });
 
-    dispatch(io, arena, zig_dir, target_abs, command, release) catch |err| {
+    dispatch(io, arena, zig_dir, target_abs, command, release, tsan) catch |err| {
         std.debug.print("orche: {s} failed: {s}\n", .{ command, @errorName(err) });
         std.process.exit(1);
     };
@@ -113,10 +117,11 @@ fn dispatch(
     target: []const u8,
     command: []const u8,
     release: bool,
+    tsan: bool,
 ) !void {
     if (mem.eql(u8, command, "lint")) return cmdLint(io, arena, zig_dir, target, release);
     if (mem.eql(u8, command, "check")) return cmdCheck(io, arena, zig_dir, target, release);
-    if (mem.eql(u8, command, "verify")) return cmdVerify(io, arena, zig_dir, target, release);
+    if (mem.eql(u8, command, "verify")) return cmdVerify(io, arena, zig_dir, target, release, tsan);
     if (mem.eql(u8, command, "e2e")) return cmdE2e(io, arena, zig_dir, target);
     if (mem.eql(u8, command, "generation-check")) return cmdGenerationCheck(io, arena, zig_dir, target);
     if (mem.eql(u8, command, "coverage")) return cmdCoverage(io, arena, zig_dir, target);
@@ -184,28 +189,39 @@ fn cmdCheck(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8, r
     try runTask(io, arena, zig_dir, "fmt-check.sh", target);
 }
 
-fn cmdVerify(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8, release: bool) !void {
+fn cmdVerify(
+    io: Io,
+    arena: Allocator,
+    zig_dir: []const u8,
+    target: []const u8,
+    release: bool,
+    tsan: bool,
+) !void {
     try cmdCheck(io, arena, zig_dir, target, release);
-    try run(io, &.{ "zig", "build", "gen-proto" }, target);
-    try run(io, &.{ "zig", "build" }, target);
-    try run(io, &.{ "zig", "build", "test" }, target);
-    try run(io, &.{ "zig", "build", "test", "-Dtsan=true" }, target);
-    try runTask(io, arena, zig_dir, "generation-check.sh", target);
-    try runTask(io, arena, zig_dir, "workflow-e2e.sh", target);
+    try ensureFrontendDeps(io, arena, target);
+
+    // `tasks/verify.sh` runs gen-proto and the build, then overlaps the test,
+    // generation, and e2e phases. A fresh worktree has no frontend bundle, so
+    // the build has to finish before Vite's stamp exists.
+    const script = try std.Io.Dir.path.join(arena, &.{ zig_dir, "tasks", "verify.sh" });
+    try run(io, &.{ "bash", script, target, if (tsan) "1" else "0" }, null);
 }
 
 fn cmdE2e(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8) !void {
+    try ensureFrontendDeps(io, arena, target);
     try run(io, &.{ "zig", "build" }, target);
     try runTask(io, arena, zig_dir, "workflow-e2e.sh", target);
 }
 
 fn cmdGenerationCheck(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8) !void {
+    try ensureFrontendDeps(io, arena, target);
     try run(io, &.{ "zig", "build", "gen-proto" }, target);
     try run(io, &.{ "zig", "build" }, target);
     try runTask(io, arena, zig_dir, "generation-check.sh", target);
 }
 
 fn cmdCoverage(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8) !void {
+    try ensureFrontendDeps(io, arena, target);
     try run(io, &.{ "zig", "build", "test-bin" }, target);
     try runTask(io, arena, zig_dir, "coverage.sh", target);
 }
@@ -218,6 +234,7 @@ fn cmdTestAudit(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u
 fn cmdUiProof(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8) !void {
     // The binary embeds frontend/static/app, so the bundle has to exist before
     // `zig build`; otherwise the proof renders the previous UI.
+    try ensureFrontendDeps(io, arena, target);
     try runNpm(io, arena, target, &.{ "run", "build:ui" });
     try run(io, &.{ "zig", "build" }, target);
     try runTask(io, arena, zig_dir, "ui-proof.sh", target);
@@ -227,6 +244,7 @@ fn cmdTestUi(io: Io, arena: Allocator, target: []const u8, update: bool) !void {
     // Build the bundle first: `zig build` embeds whatever is in
     // frontend/static/app at compile time, and `test:ui` would otherwise swap
     // the bundle after the binary was compiled, testing the previous UI.
+    try ensureFrontendDeps(io, arena, target);
     try runNpm(io, arena, target, &.{ "run", "build:ui" });
     try run(io, &.{ "zig", "build" }, target);
     if (update) {
@@ -234,6 +252,20 @@ fn cmdTestUi(io: Io, arena: Allocator, target: []const u8, update: bool) !void {
     } else {
         try runNpm(io, arena, target, &.{ "run", "test:ui" });
     }
+}
+
+fn ensureFrontendDeps(io: Io, arena: Allocator, target: []const u8) !void {
+    const modules = try std.Io.Dir.path.join(arena, &.{ target, "frontend", "node_modules" });
+    std.Io.Dir.accessAbsolute(io, modules, .{}) catch |err| switch (err) {
+        error.FileNotFound => {
+            // A fresh worktree has no install; `build:ui` would otherwise stop
+            // the gate halfway through. npm reuses its own cache, so this is
+            // cheap when it has run before.
+            std.debug.print("orche: frontend/node_modules is missing, running npm ci\n", .{});
+            try runNpm(io, arena, target, &.{"ci"});
+        },
+        else => return err,
+    };
 }
 
 fn runTool(io: Io, arena: Allocator, zig_dir: []const u8, name: []const u8) !void {

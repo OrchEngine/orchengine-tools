@@ -28,7 +28,10 @@ Commands:
 
 - `lint` — build/select zlint, run it, and `zig fmt --check`
 - `check` — merge zlint findings with zdepends project findings; artifacts stay in a unique `.tmp/check-*` directory on failure
-- `verify` — check, gen-proto, build, test, TSan, generation check, workflow e2e
+- `verify` — check, gen-proto, build, test, TSan, generation, workflow e2e.
+  The build finishes first, then the test, generation, and e2e phases overlap.
+  `--no-tsan` drops the ThreadSanitizer run for a local edit loop; the merge
+  gate keeps it.
 - `e2e`, `generation-check`
 - `coverage`, `coverage-view`, `test-audit`
 - `ui-proof`, `ui-proof-view`
