@@ -6,7 +6,7 @@ without changing the live plugin until the change has been tested.
 ## Repository layout
 
 - Live plugin (currently loaded by OpenCode): `/home/mororo250/.config/opencode/plugins/antigravity`
-- Staging worktree for this work: `/home/mororo250/.local/src/opencode-antigravity-acp`
+- Staging worktree for this work: `/home/mororo250/Projects/orchengine-tools/opencode-plugins/opencode-antigravity-acp`
 - Baseline commit: `5c0adf2` on `main`
 - Working branch: `work/shared-instructions-and-mcp`
 
@@ -65,7 +65,7 @@ without changing the live plugin until the change has been tested.
 - Fixed `index.ts` (`cfa158e`) to import `define` from `@opencode/plugin/effect/plugin` instead of `@opencode/plugin/effect`
   (OpenCode v2.3.2 does not export `define` from `@opencode/plugin/effect`).
 - `opencode plugin list` shows a single `opencode.provider.antigravity` entry sourced from
-  `/home/mororo250/.local/src/opencode-antigravity-acp`, and `opencode models | grep '^antigravity/'` lists 9 models.
+  `/home/mororo250/Projects/orchengine-tools/opencode-plugins/opencode-antigravity-acp`, and `opencode models | grep '^antigravity/'` lists 9 models.
 - Instruction forwarding verified with
   `opencode run -m 'antigravity/gemini-3.8-flash#high' 'What repository rules apply here? Answer with the first two bullets you received.'`:
   the response cited both `/home/mororo250/Projects/AGENTS.md` (OrchEngine issue types `--type Feature`/`Task`) and
@@ -75,7 +75,7 @@ without changing the live plugin until the change has been tested.
   `mcp_zig_zig_workspace_symbols` executed and succeeded.
 - `/home/mororo250/.local/share/opencode/log/opencode.log` shows no new warnings or errors for the current service run
   (`run=77cd8779`).
-- Kept `/home/mororo250/.config/opencode/opencode.json` pointing at `/home/mororo250/.local/src/opencode-antigravity-acp`
+- Kept `/home/mororo250/.config/opencode/opencode.json` pointing at `/home/mororo250/Projects/orchengine-tools/opencode-plugins/opencode-antigravity-acp`
   with the stale global directories disabled; awaiting explicit approval before any promotion, push, or merge to `main`.
 
 ## Promotion and rollback
