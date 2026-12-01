@@ -19,7 +19,7 @@ instructions and the same MCP tools as normal OpenCode sessions.
 
 ## Current state (verified)
 
-- Staging repo: `/home/mororo250/.local/src/opencode-antigravity-acp`
+- Plugin source: `/home/mororo250/Projects/orchengine-tools/opencode-plugins/opencode-antigravity-acp` (this is the **only** loaded antigravity plugin; your real `~/.config/opencode/opencode.json` points here). The separate `~/.local/src/opencode-antigravity-acp` copy has been removed.
 - HEAD: `67c5903` on `work/shared-instructions-and-mcp`; baseline `5c0adf2` on `main`.
 - Already done on the branch:
   - `fee311b` forwards OpenCode `Instructions from:` AGENTS.md blocks to `agy`, once per CLI conversation.
@@ -28,17 +28,14 @@ instructions and the same MCP tools as normal OpenCode sessions.
 - The temporary prompt-debug instrumentation has been removed (no `writeFileSync` / `prompt-debug` left).
 - A smoke test passes: `opencode run -m 'antigravity/gemini-3.8-flash#high' 'Reply exactly WORKING'` → `WORKING`.
 
-## Blocking issue to fix first
+## Plugin identity / no duplicates
 
-Three plugins with the same ID (`opencode.provider.antigravity`) are loading at once:
+Only **one** antigravity plugin should load at once (`opencode.provider.antigravity`):
 
-1. `/home/mororo250/.local/src/opencode-antigravity-acp` (explicit entry in `opencode.json` — keep this one)
-2. `/home/mororo250/.config/opencode/plugins/antigravity` (auto-loaded from the global plugins directory)
-3. `/home/mororo250/.config/opencode/plugins/antigravity-dev` (auto-loaded, older dev copy)
+- `/home/mororo250/Projects/orchengine-tools/opencode-plugins/opencode-antigravity-acp` (explicit entry in `opencode.json` — **keep this one**)
 
-`opencode plugin list` shows this; one row has an empty ID. Verification is meaningless until only one remains.
-Move entries 2 and 3 **out of** `~/.config/opencode/plugins/` into a backup directory, then restart the service and
-confirm exactly one antigravity plugin is listed, sourced from this repo.
+Do **not** also load `~/.local/src/opencode-antigravity-acp`, `~/.config/opencode/plugins/antigravity`, or
+`~/.config/opencode/plugins/antigravity-dev`. `opencode plugin list` should show exactly one antigravity plugin sourced from this repo.
 
 See `HANDOFF.md` for exact commands, remaining tasks, verification steps, and promotion/rollback.
 
