@@ -16,7 +16,7 @@ const usage =
     \\commands:
     \\  lint              build/select zlint and run it on target
     \\  check             zlint findings + zdepends project findings
-    \\  verify            check, gen-proto, build, test, TSan, generation, e2e
+    \\  verify            check, build, test, TSan, generation, e2e
     \\  e2e               run the workflow end-to-end check
     \\  generation-check  check generated files are current
     \\  coverage          build test binaries and run kcov
@@ -186,7 +186,6 @@ fn cmdCheck(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8, r
 
 fn cmdVerify(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8, release: bool) !void {
     try cmdCheck(io, arena, zig_dir, target, release);
-    try run(io, &.{ "zig", "build", "gen-proto" }, target);
     try run(io, &.{ "zig", "build" }, target);
     try run(io, &.{ "zig", "build", "test" }, target);
     try run(io, &.{ "zig", "build", "test", "-Dtsan=true" }, target);
@@ -200,7 +199,6 @@ fn cmdE2e(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8) !vo
 }
 
 fn cmdGenerationCheck(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8) !void {
-    try run(io, &.{ "zig", "build", "gen-proto" }, target);
     try run(io, &.{ "zig", "build" }, target);
     try runTask(io, arena, zig_dir, "generation-check.sh", target);
 }
