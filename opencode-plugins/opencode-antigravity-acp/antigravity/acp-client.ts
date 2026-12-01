@@ -13,6 +13,7 @@ import type {
 import { spawn } from "node:child_process"
 import type { ChildProcess } from "node:child_process"
 import { Readable, Writable } from "node:stream"
+import { syncAgyHooks } from "../agy-hook-sync.js"
 import { Schema } from "effect"
 import { Failed, type AgentInfo, type Command, type Options, type Session, type Turn, type Update } from "./acp.js"
 
@@ -103,11 +104,13 @@ export class Client {
   }
 
   async newSession(cwd: string, mcpServers: McpServer[] = []): Promise<Session> {
+    syncHooks(cwd)
     const response = await this.connection.newSession({ cwd, mcpServers })
     return toSession(response)
   }
 
   async resume(sessionId: string, cwd: string, mcpServers: McpServer[] = []): Promise<Session> {
+    syncHooks(cwd)
     const response = await this.connection.resumeSession({
       sessionId,
       cwd,
@@ -179,8 +182,18 @@ export class Client {
   }
 }
 
+function syncHooks(cwd: string): void {
+  // Mirror shell-command hooks authored in OpenCode into agy's `.agents/hooks.json`.
+  try {
+    syncAgyHooks(cwd)
+  } catch {
+    // Hook sync must never block starting `agy acp`.
+  }
+}
+
 function spawnCLI(options: Options): Promise<ChildProcess> {
   return new Promise<ChildProcess>((resolve, reject) => {
+    if (options.cwd !== undefined) syncHooks(options.cwd)
     const proc = spawn(options.command ?? "agy", options.args ?? ["acp"], {
       stdio: ["pipe", "pipe", "pipe"],
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),

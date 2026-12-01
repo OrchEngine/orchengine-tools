@@ -8,6 +8,7 @@ import { AntigravityAISDK } from "./aisdk.js"
 import { AntigravityACP } from "./antigravity/acp.js"
 import { AntigravitySession } from "./antigravity/session.js"
 import { AntigravityProvider } from "./provider.js"
+import { syncAgyHooks } from "./agy-hook-sync.js"
 import { AntigravitySessionHooks } from "./session-hooks.js"
 
 // Standalone plugin replacement for OpenCode core's `which` helper.
@@ -57,6 +58,13 @@ export const make = define({
   effect: Effect.fn("Antigravity.Plugin")(function* (ctx) {
     // The CLI runs on this machine, so a remote workspace cannot use it.
     if (ctx.location.workspaceID !== undefined) return
+
+    // Sync shell-command hooks authored in OpenCode into agy CLI's `.agents/hooks.json`.
+    try {
+      syncAgyHooks(ctx.location.directory)
+    } catch (error) {
+      yield* Effect.logWarning("Antigravity: could not sync agy hooks", error)
+    }
 
     const context = yield* Effect.context<never>()
     const run = Effect.runPromiseWith(context)
