@@ -22,8 +22,13 @@ compatibility fork. Custom rules and project policy live here.
 - `no_test_arena.zig`
 - `uncalled_private_function.zig`
 - `prefer_unmanaged.zig`
+- `prefer_std_alias.zig` — canonical aliases for `std.testing`, `std.log`, and
+  `std.debug.assert`
+- `no_deprecated.zig` — deprecated Zig 0.17.1 std APIs, with replacements
 
 ## Build
+
+Builds on macOS (aarch64 and x86_64) and Linux.
 
 ```bash
 # default zlint checkout

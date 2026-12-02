@@ -35,7 +35,9 @@ Commands:
 - `typecheck-js`, `test-js`, `build-ui`, `test-ui`, `test-ui-update`, `watch-ui`
 
 `orche` is Linux-only for now. The multiplatform follow-up is
-[#26](https://github.com/OrchEngine/orchengine-tools/issues/26).
+[#26](https://github.com/OrchEngine/orchengine-tools/issues/26). The zlint
+tooling is not: `zlint-rules-build`, `zlint-rules-test`, `zlint-rules-parity`,
+and `zlint-release` all run on macOS (aarch64 and x86_64) as well as Linux.
 
 ## zlint rules
 
@@ -50,9 +52,10 @@ Rules:
   `max_nesting.zig`
 - `production_file_size.zig`, `max_file_imports.zig`
 - `forbid_casts.zig`, `mutual_type_cycles.zig`,
-  `uncalled_private_function.zig`
-- `assert_density.zig`
-- `std_aliases.zig`, `no_deprecated.zig` (detection-only; no autofix)
+  `uncalled_private_function.zig`, `deinit_returns_void.zig`
+- `assert_density.zig`, `no_test_arena.zig`, `prefer_unmanaged.zig`
+- `std_aliases.zig`, `prefer_std_alias.zig`, `no_deprecated.zig`
+  (detection-only; no autofix)
 
 Build:
 
@@ -88,7 +91,23 @@ Linting this repository:
 `zlint.json` enables `std-aliases` and `no-deprecated` for the tooling source.
 The rule tests and their fixtures under `zlint_rules/tests/` and
 `zlint_rules/testdata/` are intentionally excluded because they contain
-violating examples.
+violating examples. `prefer-std-alias` is intentionally not enabled here: the
+tooling's own test blocks still spell out `std.testing`, and the rule is meant
+to gate the projects it lints.
+
+### Deprecation table
+
+`zlint_rules/no_deprecated.zig` carries the curated list of Zig 0.17.1 std
+deprecations. `tasks/deprecations-check.ts` re-reads the deprecation comments
+in the installed Zig's `lib/std` and fails on any declaration the table does
+not cover (or names that are no longer deprecated). `zlint-rules-test` runs it
+when `bun` is available, so a Zig bump surfaces the gap:
+
+```bash
+cd zig
+./tasks/deprecations-check.ts            # uses the `zig` on PATH
+./tasks/deprecations-check.ts --std-dir /path/to/lib/zig/std
+```
 
 Strict parity:
 
@@ -113,11 +132,13 @@ CI consumes a pinned prebuilt binary instead of building zlint on every run.
 ~/Projects/orchengine-tools/zig/zlint-release
 ```
 
-`zig/zlint.lock` pins the zlint commit. The release workflow at
-`.github/workflows/zlint-release.yml` builds the same artifact on a
-`zlint-v*` tag for `linux-x86_64`, runs strict parity against the bundled
-rules, publishes the tarball and its SHA256, and prints the checksum for the
-consumer pin.
+`zig/zlint.lock` pins the zlint commit. `zlint-release` builds and smoke-tests
+the artifact for the host — `zlint-linux-x86_64`, `zlint-macos-aarch64`, or
+`zlint-macos-x86_64` — and writes it to `out/release/`. The release workflow at
+`.github/workflows/zlint-release.yml` currently publishes only the
+`linux-x86_64` tarball on a `zlint-v*` tag; it runs strict parity against the
+bundled rules and prints the checksum for the consumer pin. macOS consumers
+build the same commit with `zlint-release` or `zlint-rules-build`.
 
 The binary contains the rule set from this repository at that commit. Changing
 a rule requires a new release; use the source build during rule development.
