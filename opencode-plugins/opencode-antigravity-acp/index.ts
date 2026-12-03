@@ -8,6 +8,7 @@ import { AntigravityAISDK } from "./aisdk.js"
 import { AntigravityACP } from "./antigravity/acp.js"
 import { AntigravitySession } from "./antigravity/session.js"
 import { AntigravityProvider } from "./provider.js"
+import { AntigravitySanitizer } from "./session-sanitizer.js"
 import { AntigravitySessionHooks } from "./session-hooks.js"
 
 // Standalone plugin replacement for OpenCode core's `which` helper.
@@ -142,6 +143,7 @@ export const make = define({
     yield* AntigravityProvider.register(ctx, session.groups)
     yield* AntigravityAISDK.register(ctx, session)
     yield* AntigravitySessionHooks.register(ctx)
+    yield* AntigravitySanitizer.register(ctx)
     yield* ctx.event.subscribe({ types: ["session.deleted"] }).pipe(
       Stream.runForEach((event) => Effect.promise(() => session.remove(event.data.sessionID))),
       Effect.forkScoped({ startImmediately: true }),

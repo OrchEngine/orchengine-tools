@@ -18,6 +18,7 @@
     "aisdk.ts",
     "provider.ts",
     "session-hooks.ts",
+    "session-sanitizer.ts",
     "antigravity",
     "language-model"
   ],
