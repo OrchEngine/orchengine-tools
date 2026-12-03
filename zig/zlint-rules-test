@@ -20,5 +20,12 @@ for rule in "$src"/zlint_rules/*.zig; do
     args+=("-Dcustom_rules=$rule")
 done
 
+# The rule table must match the installed Zig's deprecation comments.
+if command -v bun >/dev/null 2>&1; then
+    "$src/tasks/deprecations-check.ts"
+else
+    echo "zlint-rules-test: bun not found; skipping tasks/deprecations-check.ts" >&2
+fi
+
 cd "$zlint_dir"
 zig build test-custom-rules "${args[@]}"

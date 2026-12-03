@@ -18,6 +18,10 @@
 //! example `std.fmt.allocPrint` moving to `allocator.print`) are reported with
 //! guidance but are not automatically rewritten.
 //!
+//! `tasks/deprecations-check.ts` diffs the table against the installed Zig's
+//! `lib/std` deprecation comments. Run it after a Zig bump and extend the table
+//! with whatever it reports.
+//!
 //! ### Limitations
 //! ZLint does not have a type checker. Deprecations of instance methods are
 //! matched by method name, which is best-effort: a user-defined
@@ -123,6 +127,31 @@ const deprecations = [_]Deprecation{
     .{ .path = "ArrayListUnmanaged", .replacement = "ArrayList" },
     .{ .path = "builtin", .replacement = "lang", .note = "`std.lang` is the new name for `std.builtin`." },
     .{ .path = "debug.runtime_safety", .replacement = "lang.Optimize.runtimeSafety", .note = "`runtimeSafety` is a method; call it on the module's optimize mode." },
+    .{ .path = "DoublyLinkedList.pop", .replacement = "DoublyLinkedList.popLast" },
+
+    // std.Build
+    .{ .path = "Build.Cache.Path.fmtEscapeChar", .note = "Use a double-quoted `{}` escape when formatting paths." },
+    .{ .path = "Build.Cache.Path.formatEscapeChar", .note = "Use a double-quoted `{}` escape when formatting paths." },
+    .{ .path = "Build.dupe", .note = "Call `b.graph.dupeString(...)`." },
+    .{ .path = "Build.dupePath", .note = "Call `b.graph.dupePath(...)`." },
+    .{ .path = "Build.dupeStrings", .note = "Call `b.graph.dupeStrings(...)`." },
+    .{ .path = "Build.LazyPath.getDisplayName", .note = "Use `format`; it writes into a `std.Io.Writer`." },
+    .{ .path = "Build.Module.addWin32ResourceFile", .note = "Resource-file support moves to https://codeberg.org/ziglang/rc." },
+    .{ .path = "Build.Module.RcSourceFile", .note = "Resource-file support moves to https://codeberg.org/ziglang/rc." },
+    .{ .path = "Build.Step.Run.addArtifactArg", .replacement = "Build.Step.Run.addArtifactArg2" },
+    .{ .path = "Build.Step.Run.addDecoratedDirectoryArg", .replacement = "Build.Step.Run.addDirectoryArg2" },
+    .{ .path = "Build.Step.Run.addDepFileOutputArg", .replacement = "Build.Step.Run.addDepFileOutputArg2" },
+    .{ .path = "Build.Step.Run.addDirectoryArg", .replacement = "Build.Step.Run.addDirectoryArg2" },
+    .{ .path = "Build.Step.Run.addFileContentArg", .replacement = "Build.Step.Run.addFileContentArg2" },
+    .{ .path = "Build.Step.Run.addOutputDirectoryArg", .replacement = "Build.Step.Run.addOutputDirectoryArg2" },
+    .{ .path = "Build.Step.Run.addOutputFileArg", .replacement = "Build.Step.Run.addOutputFileArg2" },
+    .{ .path = "Build.Step.Run.addPrefixedArtifactArg", .replacement = "Build.Step.Run.addArtifactArg2" },
+    .{ .path = "Build.Step.Run.addPrefixedDepFileOutputArg", .replacement = "Build.Step.Run.addDepFileOutputArg2" },
+    .{ .path = "Build.Step.Run.addPrefixedDirectoryArg", .replacement = "Build.Step.Run.addDirectoryArg2" },
+    .{ .path = "Build.Step.Run.addPrefixedFileContentArg", .replacement = "Build.Step.Run.addFileContentArg2" },
+    .{ .path = "Build.Step.Run.addPrefixedOutputDirectoryArg", .replacement = "Build.Step.Run.addOutputDirectoryArg2" },
+    .{ .path = "Build.Step.Run.addPrefixedOutputFileArg", .replacement = "Build.Step.Run.addOutputFileArg2" },
+    .{ .path = "Build.Step.Run.enableTestRunnerMode", .replacement = "Build.Step.Run.enableProtocolMode" },
 
     // std.mem
     .{ .path = "mem.copyForwards", .replacement = "@memmove", .is_std_path = false, .note = "Use `@memmove` when source and destination may overlap." },
@@ -176,6 +205,10 @@ const deprecations = [_]Deprecation{
     .{ .path = "heap.DebugAllocator", .replacement = "heap.SafeAllocator" },
     .{ .path = "heap.Check", .note = "`heap.Check` has no replacement." },
 
+    // std.Io
+    .{ .path = "Io.Reader.readAlloc", .replacement = "Io.Reader.readAllocAll" },
+    .{ .path = "Io.net.Socket.sendMany", .replacement = "Io.net.Socket.sendManyTimeout", .note = "Pass a `std.Io.Timeout.none` timeout." },
+
     // std.array_hash_map / std.array_list / std.bit_set
     .{ .path = "array_hash_map.ArrayHashMap", .replacement = "array_hash_map.Custom" },
     .{ .path = "array_list.Managed", .replacement = "ArrayList", .note = "`std.ArrayList` is unmanaged; pass the allocator explicitly." },
@@ -193,6 +226,7 @@ const deprecations = [_]Deprecation{
     .{ .path = "lang.Optimize.ReleaseSafe", .replacement = ".safe", .is_std_path = false },
     .{ .path = "lang.Optimize.ReleaseFast", .replacement = ".fast", .is_std_path = false },
     .{ .path = "lang.Optimize.ReleaseSmall", .replacement = ".small", .is_std_path = false },
+    .{ .path = "lang.Optimize.fromString", .note = "Parse the tag with `std.meta.stringToEnum(std.lang.Optimize, s)`." },
     .{ .path = "meta.fieldInfo", .replacement = "@typeInfo", .is_std_path = false },
     .{ .path = "meta.fieldNames", .replacement = "@typeInfo", .is_std_path = false },
     .{ .path = "meta.fieldTypes", .replacement = "@typeInfo", .is_std_path = false },
@@ -202,6 +236,13 @@ const deprecations = [_]Deprecation{
     .{ .path = "unicode.wtf8Decode", .note = "Use the length-specific WTF-8 decoder." },
     .{ .path = "zig.AllocPrintCmdOptions", .note = "Use `std.Io.Subprocess`." },
     .{ .path = "zig.allocPrintCmd", .note = "Use `std.Io.Subprocess`." },
+
+    // std.os.windows
+    .{ .path = "os.windows.TCHAR", .note = "Choose `CHAR` or `WCHAR` explicitly." },
+    .{ .path = "os.windows.LPTSTR", .note = "Choose `LPSTR` or `LPWSTR` explicitly." },
+    .{ .path = "os.windows.LPCTSTR", .note = "Choose `LPCSTR` or `LPCWSTR` explicitly." },
+    .{ .path = "os.windows.PTSTR", .note = "Choose `PSTR` or `PWSTR` explicitly." },
+    .{ .path = "os.windows.PCTSTR", .note = "Choose `PCSTR` or `PCWSTR` explicitly." },
 
     // std.tar
     .{ .path = "tar.PipeOptions", .replacement = "tar.ExtractOptions" },
@@ -222,7 +263,7 @@ const deprecations = [_]Deprecation{
     .{ .path = "Target.Cpu.Arch.isPowerPC64", .replacement = "Target.Cpu.Arch.isPowerpc64" },
     .{ .path = "Target.Cpu.Arch.isSPARC", .replacement = "Target.Cpu.Arch.isSparc" },
     .{ .path = "Target.Cpu.Arch.isSpirV", .replacement = "Target.Cpu.Arch.isSpirv" },
-    .{ .path = "Target.Cpu.Arch.isBSD", .note = "Check the concrete OS tags instead." },
+    .{ .path = "Target.Os.Tag.isBSD", .note = "Check the concrete OS tags instead." },
     .{ .path = "Target.Query.allocDescription", .replacement = "Target.Query.zigTriple" },
     .{ .path = "Target.Query.setGnuLibCVersion", .note = "Set `query.glibc_version` directly." },
     .{ .path = "Target.hurdTupleSimple", .replacement = "zig.target.hurdTupleSimple" },
@@ -608,6 +649,12 @@ fn reportPath(
                 .{ source_prefix, matched_key, display },
                 .{LabeledSpan.unlabeled(span)},
             )
+    else if (display.len == 0 and match.entry.note.len != 0)
+        ctx.diagnosticf(
+            "`{s}` is deprecated: {s}",
+            .{ source_prefix, match.entry.note },
+            .{LabeledSpan.unlabeled(span)},
+        )
     else if (display.len == 0)
         ctx.diagnosticf(
             "`{s}` is deprecated.",
@@ -629,7 +676,13 @@ fn reportMember(ctx: *LinterContext, chain: Chain, member: MemberDeprecation) vo
     const span = ctx.semantic.tokenSpan(token);
     const source_prefix = ctx.semantic.tokenSlice(token);
 
-    const e = if (member.replacement.len == 0)
+    const e = if (member.replacement.len == 0 and member.note.len != 0)
+        ctx.diagnosticf(
+            "`{s}` is deprecated: {s}",
+            .{ source_prefix, member.note },
+            .{LabeledSpan.unlabeled(span)},
+        )
+    else if (member.replacement.len == 0)
         ctx.diagnosticf(
             "`{s}` is deprecated.",
             .{source_prefix},
@@ -691,7 +744,7 @@ pub fn rule(self: *NoDeprecated) Rule {
 
 const support = @import("tests/no_deprecated_support.zig");
 test NoDeprecated {
-    const t = std.testing;
+    const testing = std.testing;
     var rule_impl = NoDeprecated{};
     const rule_value = rule_impl.rule();
 
@@ -729,7 +782,7 @@ test NoDeprecated {
     };
 
     for (pass) |source| {
-        try support.expectPass(t.allocator, rule_value, source);
+        try support.expectPass(testing.allocator, rule_value, source);
     }
 
     const fail = &[_]struct {
@@ -818,9 +871,32 @@ test NoDeprecated {
             ,
             .count = 2,
         },
+        .{
+            // Note-only entries surface the guidance instead of a rename.
+            .source =
+            \\const std = @import("std");
+            \\fn mode() void {
+            \\    _ = std.heap.Check;
+            \\}
+            \\
+            ,
+            .count = 1,
+        },
+        .{
+            // Same-namespace replacement is rendered as a direct rename.
+            .source =
+            \\const std = @import("std");
+            \\fn last(list: *std.DoublyLinkedList) void {
+            \\    _ = std.DoublyLinkedList.pop;
+            \\    _ = list;
+            \\}
+            \\
+            ,
+            .count = 1,
+        },
     };
 
     for (fail) |case| {
-        try support.expectFailCount(t.allocator, rule_value, case.source, case.count);
+        try support.expectFailCount(testing.allocator, rule_value, case.source, case.count);
     }
 }

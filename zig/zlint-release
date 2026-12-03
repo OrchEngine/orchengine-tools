@@ -8,6 +8,8 @@ out="$src/out/release"
 
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64) asset="zlint-linux-x86_64" ;;
+    Darwin-arm64) asset="zlint-macos-aarch64" ;;
+    Darwin-x86_64) asset="zlint-macos-x86_64" ;;
     *)
         echo "zlint-release: unsupported host $(uname -s)-$(uname -m)" >&2
         exit 1
@@ -51,6 +53,10 @@ test "$(wc -l <"$src/.tmp/release/external.json")" -eq 12
 
 cp "$src/.tmp/release/external/bin/zlint" "$out/$asset"
 tar -C "$out" -czf "$out/$asset.tar.gz" "$asset"
-(cd "$out" && sha256sum "$asset.tar.gz" >"$asset.tar.gz.sha256")
+if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$out" && sha256sum "$asset.tar.gz" >"$asset.tar.gz.sha256")
+else
+    (cd "$out" && shasum -a 256 "$asset.tar.gz" >"$asset.tar.gz.sha256")
+fi
 echo "$out/$asset.tar.gz"
 cat "$out/$asset.tar.gz.sha256"
