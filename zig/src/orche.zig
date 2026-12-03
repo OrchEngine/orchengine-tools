@@ -22,8 +22,6 @@ const usage =
     \\  coverage          build test binaries and run kcov
     \\  coverage-view     print or open the coverage report
     \\  test-audit        run coverage and print the test count
-    \\  ui-proof          build the UI and run the Playwright proof suite
-    \\  ui-proof-view     open the UI proof gallery
     \\  typecheck-js      type-check the editor JavaScript
     \\  test-js           run the editor JavaScript tests
     \\  build-ui          build the editor UI
@@ -122,8 +120,6 @@ fn dispatch(
     if (mem.eql(u8, command, "coverage")) return cmdCoverage(io, arena, zig_dir, target);
     if (mem.eql(u8, command, "coverage-view")) return runTask(io, arena, zig_dir, "coverage-view.sh", target);
     if (mem.eql(u8, command, "test-audit")) return cmdTestAudit(io, arena, zig_dir, target);
-    if (mem.eql(u8, command, "ui-proof")) return cmdUiProof(io, arena, zig_dir, target);
-    if (mem.eql(u8, command, "ui-proof-view")) return runTask(io, arena, zig_dir, "ui-proof-view.sh", target);
     if (mem.eql(u8, command, "typecheck-js")) return runNpm(io, arena, target, &.{ "run", "typecheck:js" });
     if (mem.eql(u8, command, "test-js")) return runNpm(io, arena, target, &.{ "run", "test:js" });
     if (mem.eql(u8, command, "build-ui")) return runNpm(io, arena, target, &.{ "run", "build:ui" });
@@ -211,14 +207,6 @@ fn cmdCoverage(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8
 fn cmdTestAudit(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8) !void {
     try cmdCoverage(io, arena, zig_dir, target);
     try runTask(io, arena, zig_dir, "test-audit.sh", target);
-}
-
-fn cmdUiProof(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8) !void {
-    // The binary embeds frontend/static/app, so the bundle has to exist before
-    // `zig build`; otherwise the proof renders the previous UI.
-    try runNpm(io, arena, target, &.{ "run", "build:ui" });
-    try run(io, &.{ "zig", "build" }, target);
-    try runTask(io, arena, zig_dir, "ui-proof.sh", target);
 }
 
 fn cmdTestUi(io: Io, arena: Allocator, target: []const u8, update: bool) !void {
