@@ -22,21 +22,28 @@ function stdDir(): string {
   if (flag >= 0 && args[flag + 1]) return resolve(args[flag + 1]);
   if (process.env.ZIG_STD_DIR) return resolve(process.env.ZIG_STD_DIR);
 
-  // `zig env` prints ZON, so derive `lib/zig/std` from the executable instead:
-  // official tarballs put `lib/` beside `zig`, Homebrew puts it one level up.
+  // Ask `zig env` first: it reports the real `std_dir`, and the layout differs
+  // by install. Homebrew keeps std in `lib/zig/std`, the release tarball CI
+  // uses keeps it in `lib/std`.
   const zig = Bun.which("zig");
   if (!zig) {
     console.error("deprecations-check: `zig` not found; pass --std-dir");
     process.exit(2);
   }
   const exe = realpathSync(zig);
+  const env = Bun.spawnSync([exe, "env"], { stderr: "ignore", stdout: "pipe" });
+  const reported = /\.std_dir = "([^"]+)"/.exec(env.stdout.toString())?.[1];
+  if (reported && existsSync(join(reported, "std.zig"))) return resolve(reported);
+
   for (const candidate of [
     join(dirname(exe), "lib", "zig", "std"),
     join(dirname(exe), "..", "lib", "zig", "std"),
+    join(dirname(exe), "lib", "std"),
+    join(dirname(exe), "..", "lib", "std"),
   ]) {
     if (existsSync(join(candidate, "std.zig"))) return resolve(candidate);
   }
-  console.error(`deprecations-check: no lib/zig/std next to ${exe}; pass --std-dir`);
+  console.error(`deprecations-check: no std dir found for ${exe}; pass --std-dir`);
   process.exit(2);
 }
 
