@@ -31,7 +31,6 @@ Commands:
 - `verify` — check, build, test, TSan, generation check, workflow e2e
 - `e2e`, `generation-check`
 - `coverage`, `coverage-view`, `test-audit`
-- `ui-proof`, `ui-proof-view`
 - `typecheck-js`, `test-js`, `build-ui`, `test-ui`, `test-ui-update`, `watch-ui`
 
 `orche` is Linux-only for now. The multiplatform follow-up is
