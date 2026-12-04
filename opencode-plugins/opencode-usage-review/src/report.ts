@@ -641,6 +641,9 @@ export function renderText(report: ReportData): string {
     `  ${totals.sessions} sessions${totals.subagentSessions > 0 ? ` (+${totals.subagentSessions} subagents)` : ""} · ${totals.userTurns} prompts · ${totals.steps} steps · ${totals.toolCalls} tool calls`,
   );
   lines.push(
+    `  Free-model calls: ${totals.freeModelCalls}${totals.steps > 0 ? ` (${formatPercent(totals.freeModelCalls / totals.steps)} of steps)` : ""}`,
+  );
+  lines.push(
     `  Active ${formatDuration(totals.activeMs)} of ${formatDuration(elapsedMs)} (${formatPercent(totals.activeMs / elapsedMs)}) · inactive ${formatDuration(totals.idleMs)}`,
   );
   lines.push(`  Failures: ${totals.failedToolCalls} tool errors · ${totals.failedCommands} command failures`);
