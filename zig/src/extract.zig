@@ -309,29 +309,28 @@ fn looksIoType(text: []const u8) bool {
     return false;
 }
 
+const allocator_method_map = std.StaticStringMap(void).initComptime(.{
+    .{ "alloc", {} },  .{ "allocWithOptions", {} }, .{ "allocSentinel", {} }, .{ "allocPrint", {} },
+    .{ "dupe", {} },   .{ "dupeZ", {} },            .{ "free", {} },          .{ "realloc", {} },
+    .{ "create", {} }, .{ "destroy", {} },          .{ "toOwnedSlice", {} },
+});
+
 fn isAllocatorMethod(name: []const u8) bool {
-    const methods = [_][]const u8{
-        "alloc", "allocWithOptions", "allocSentinel", "allocPrint", "dupe",         "dupeZ",
-        "free",  "realloc",          "create",        "destroy",    "toOwnedSlice",
-    };
-    for (methods) |m| {
-        if (mem.eql(u8, name, m)) return true;
-    }
-    return false;
+    return allocator_method_map.has(name);
 }
 
+const io_method_name_map = std.StaticStringMap(void).initComptime(.{
+    .{ "print", {} },     .{ "write", {} },           .{ "writeAll", {} },      .{ "writeAllAlloc", {} },
+    .{ "writeByte", {} }, .{ "writeByteNTimes", {} }, .{ "writeFile", {} },     .{ "read", {} },
+    .{ "readAll", {} },   .{ "readAllAlloc", {} },    .{ "readFileAlloc", {} }, .{ "readUntilDelimiter", {} },
+    .{ "openFile", {} },  .{ "createFile", {} },      .{ "openDir", {} },       .{ "flush", {} },
+    .{ "json", {} },      .{ "body", {} },            .{ "send", {} },          .{ "recv", {} },
+    .{ "listen", {} },    .{ "accept", {} },          .{ "connect", {} },       .{ "close", {} },
+    .{ "spawn", {} },     .{ "sleep", {} },
+});
+
 fn isIoMethodName(name: []const u8) bool {
-    const methods = [_][]const u8{
-        "print",     "write",      "writeAll", "writeAllAlloc", "writeByte",     "writeByteNTimes",
-        "writeFile", "read",       "readAll",  "readAllAlloc",  "readFileAlloc", "readUntilDelimiter",
-        "openFile",  "createFile", "openDir",  "flush",         "json",          "body",
-        "send",      "recv",       "listen",   "accept",        "connect",       "close",
-        "spawn",     "sleep",
-    };
-    for (methods) |m| {
-        if (mem.eql(u8, name, m)) return true;
-    }
-    return false;
+    return io_method_name_map.has(name);
 }
 
 fn isIoReceiver(text: []const u8) bool {
@@ -1082,11 +1081,23 @@ fn hasComponent(path: []const u8, name: []const u8) bool {
     return false;
 }
 
+const is_ident_char_tbl: [256]bool = blk: {
+    var t = mem.zeroes([256]bool);
+    var c: u8 = 'a';
+    while (c <= 'z') : (c += 1) t[c] = true;
+    c = 'A';
+    while (c <= 'Z') : (c += 1) t[c] = true;
+    c = '0';
+    while (c <= '9') : (c += 1) t[c] = true;
+    t['_'] = true;
+    break :blk t;
+};
+
 fn isIdent(s: []const u8) bool {
     if (s.len == 0) return false;
     if (!std.ascii.isAlphabetic(s[0]) and s[0] != '_') return false;
     for (s[1..]) |c| {
-        if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+        if (!is_ident_char_tbl[c]) return false;
     }
     return true;
 }
