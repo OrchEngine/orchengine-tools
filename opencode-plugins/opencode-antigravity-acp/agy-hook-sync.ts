@@ -101,6 +101,19 @@ function rebaseGroup(group: AgyHookGroup): AgyHookGroup {
   return next
 }
 
+/** Rebase every group in a file and report whether any command changed. */
+function rebaseFile(hooks: AgyHooksFile): boolean {
+  let changed = false
+  for (const key of Object.keys(hooks)) {
+    const group = hooks[key]
+    if (!isPlainObject(group)) continue
+    const rebased = rebaseGroup(group as AgyHookGroup)
+    if (JSON.stringify(rebased) !== JSON.stringify(group)) changed = true
+    hooks[key] = rebased
+  }
+  return changed
+}
+
 function readJsonSafe(file: string): unknown {
   try {
     const raw = fs.readFileSync(file, "utf8")
@@ -159,14 +172,20 @@ export function syncAgyHooks(workspace: string): SyncResult {
   const hasSource = fs.existsSync(sourceFile)
 
   if (!hasSource) {
-    // Clean up any previously injected keys, then stop.
+    // Clean up any previously injected keys, repair old relative paths, then stop.
     const prevManaged = readManagedList(managedListFile)
-    if (prevManaged.length > 0 && fs.existsSync(output)) {
+    if (fs.existsSync(output)) {
       const existing = readOutputHooks(output)
       for (const key of prevManaged) delete existing[key]
-      atomicWrite(output, `${JSON.stringify(existing, null, 2)}\n`)
+      const repaired = rebaseFile(existing)
+      const removed = prevManaged.length > 0
+      if (repaired || removed) atomicWrite(output, `${JSON.stringify(existing, null, 2)}\n`)
+      if (removed) {
+        try { fs.rmSync(managedListFile) } catch { /* ignore */ }
+      }
+      if (repaired || removed) return { synced: true, hasSource: false, output, managed: [] }
+    } else if (prevManaged.length > 0) {
       try { fs.rmSync(managedListFile) } catch { /* ignore */ }
-      return { synced: true, hasSource: false, output, managed: [] }
     }
     return { synced: false, hasSource: false, output, managed: [] }
   }
@@ -187,6 +206,11 @@ export function syncAgyHooks(workspace: string): SyncResult {
     next[key] = rebaseGroup(group as AgyHookGroup)
     managed.push(key)
   }
+
+  // Repair every entry, including user-authored ones. Everything in this file runs from
+  // `.agents/`, so a workspace-relative `.opencode/...` path is broken regardless of its key.
+  // Older setups and manual copies leave such entries behind next to the managed one.
+  rebaseFile(next)
 
   const serialized = `${JSON.stringify(next, null, 2)}\n`
   const prevSerialized = fs.existsSync(output) ? fs.readFileSync(output, "utf8") : ""

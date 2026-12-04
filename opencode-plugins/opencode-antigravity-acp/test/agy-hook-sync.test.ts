@@ -191,6 +191,63 @@ describe("syncAgyHooks", () => {
     expect(group.Stop[0].command).toBe("node ../.opencode/hooks/a.mjs")
   })
 
+  test("repairs a pre-existing unmanaged entry that uses a workspace-relative path", () => {
+    // An older setup (or a manual copy) left the source group under its plain name, next to the
+    // managed copy. Its relative path is broken from `.agents/`, so the sync must repair it too.
+    const output = path.join(workspace, AGY_HOOKS_OUTPUT)
+    fs.mkdirSync(path.dirname(output), { recursive: true })
+    fs.writeFileSync(
+      output,
+      JSON.stringify(
+        {
+          "open-pr-guardrail": {
+            PreToolUse: [
+              {
+                matcher: "run_command|bash",
+                hooks: [{ type: "command", command: "node .opencode/hooks/open-pr-guardrail.mjs" }],
+              },
+            ],
+          },
+        },
+        null,
+        2,
+      ),
+    )
+
+    writeSource({ "open-pr-guardrail": { PreToolUse: [{ matcher: "bash", hooks: [{ type: "command", command: "node .opencode/hooks/open-pr-guardrail.mjs" }] }] } })
+    syncAgyHooks(workspace)
+
+    const out = readOutput()
+    expect((out["open-pr-guardrail"] as any).PreToolUse[0].hooks[0].command).toBe(
+      "node ../.opencode/hooks/open-pr-guardrail.mjs",
+    )
+    expect((out[`${MANAGED_PREFIX}open-pr-guardrail`] as any).PreToolUse[0].hooks[0].command).toBe(
+      "node ../.opencode/hooks/open-pr-guardrail.mjs",
+    )
+  })
+
+  test("repairs existing entries even when the source file is absent", () => {
+    const output = path.join(workspace, AGY_HOOKS_OUTPUT)
+    fs.mkdirSync(path.dirname(output), { recursive: true })
+    fs.writeFileSync(
+      output,
+      JSON.stringify(
+        {
+          leftover: {
+            PreToolUse: [{ matcher: "bash", hooks: [{ type: "command", command: "node .opencode/hooks/x.mjs" }] }],
+          },
+        },
+        null,
+        2,
+      ),
+    )
+
+    const result = syncAgyHooks(workspace)
+    expect(result.hasSource).toBe(false)
+    expect(result.synced).toBe(true)
+    expect((readOutput().leftover as any).PreToolUse[0].hooks[0].command).toBe("node ../.opencode/hooks/x.mjs")
+  })
+
   test("ignores malformed source json", () => {
     const file = path.join(workspace, AGY_HOOKS_SOURCE)
     fs.mkdirSync(path.dirname(file), { recursive: true })
