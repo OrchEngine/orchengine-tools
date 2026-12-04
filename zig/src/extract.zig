@@ -310,9 +310,9 @@ fn looksIoType(text: []const u8) bool {
 }
 
 const allocator_method_map = std.StaticStringMap(void).initComptime(.{
-    .{ "alloc", {} },         .{ "allocWithOptions", {} }, .{ "allocSentinel", {} }, .{ "allocPrint", {} },
-    .{ "dupe", {} },          .{ "dupeZ", {} },             .{ "free", {} },          .{ "realloc", {} },
-    .{ "create", {} },        .{ "destroy", {} },           .{ "toOwnedSlice", {} },
+    .{ "alloc", {} },  .{ "allocWithOptions", {} }, .{ "allocSentinel", {} }, .{ "allocPrint", {} },
+    .{ "dupe", {} },   .{ "dupeZ", {} },            .{ "free", {} },          .{ "realloc", {} },
+    .{ "create", {} }, .{ "destroy", {} },          .{ "toOwnedSlice", {} },
 });
 
 fn isAllocatorMethod(name: []const u8) bool {
@@ -320,13 +320,13 @@ fn isAllocatorMethod(name: []const u8) bool {
 }
 
 const io_method_name_map = std.StaticStringMap(void).initComptime(.{
-    .{ "print", {} },            .{ "write", {} },             .{ "writeAll", {} },        .{ "writeAllAlloc", {} },
-    .{ "writeByte", {} },        .{ "writeByteNTimes", {} },   .{ "writeFile", {} },       .{ "read", {} },
-    .{ "readAll", {} },          .{ "readAllAlloc", {} },      .{ "readFileAlloc", {} },   .{ "readUntilDelimiter", {} },
-    .{ "openFile", {} },         .{ "createFile", {} },        .{ "openDir", {} },         .{ "flush", {} },
-    .{ "json", {} },             .{ "body", {} },              .{ "send", {} },            .{ "recv", {} },
-    .{ "listen", {} },           .{ "accept", {} },            .{ "connect", {} },         .{ "close", {} },
-    .{ "spawn", {} },            .{ "sleep", {} },
+    .{ "print", {} },     .{ "write", {} },           .{ "writeAll", {} },      .{ "writeAllAlloc", {} },
+    .{ "writeByte", {} }, .{ "writeByteNTimes", {} }, .{ "writeFile", {} },     .{ "read", {} },
+    .{ "readAll", {} },   .{ "readAllAlloc", {} },    .{ "readFileAlloc", {} }, .{ "readUntilDelimiter", {} },
+    .{ "openFile", {} },  .{ "createFile", {} },      .{ "openDir", {} },       .{ "flush", {} },
+    .{ "json", {} },      .{ "body", {} },            .{ "send", {} },          .{ "recv", {} },
+    .{ "listen", {} },    .{ "accept", {} },          .{ "connect", {} },       .{ "close", {} },
+    .{ "spawn", {} },     .{ "sleep", {} },
 });
 
 fn isIoMethodName(name: []const u8) bool {
