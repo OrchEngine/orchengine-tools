@@ -1,6 +1,6 @@
 export * as AntigravitySanitizer from "./session-sanitizer.js"
 
-import { Message } from "@opencode/ai/effect"
+import type { Message } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import { Effect } from "effect"
 import { AntigravityProvider } from "./provider.js"
@@ -99,16 +99,9 @@ export const sanitize = (messages: readonly Message[]): Message[] => {
     if (notes.length > 0) content.push({ type: "text", text: notes.join("\n") })
     // Copy instead of editing in place: the same message objects are the stored history, and a
     // request for another provider must not strip parts Antigravity still needs on its next turn.
-    clean.push(
-      Message.make({
-        ...(message.id === undefined ? {} : { id: message.id }),
-        role: message.role,
-        content,
-        ...(message.metadata === undefined ? {} : { metadata: message.metadata }),
-        ...(message.providerMetadata === undefined ? {} : { providerMetadata: message.providerMetadata }),
-        ...(message.native === undefined ? {} : { native: message.native }),
-      }),
-    )
+    // A plain copy is enough; `@opencode/ai` is type-only here because the plugin loader does not
+    // provide that package to nested plugin files.
+    clean.push({ ...message, content } as Message)
   }
   return clean
 }
