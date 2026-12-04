@@ -79,7 +79,7 @@ CLI's native `<workspace>/.agents/hooks.json` so hooks you add/modify inside Ope
   `PreToolUse`/`PostToolUse`. **Matcher is a regex against the tool name** (e.g. `run_command`, `read_file`, `edit_file`,
   `write_file`, `call_mcp_tool`, `mcp_.*`; `""`/`"*"` = all), **not** the shell command. Hook `command` gets JSON on
   stdin, outputs JSON on stdout; **`PreToolUse` must output `{"decision":"allow|auto_approve|deny|ask|force_ask|deny_unless_prior_grant", ...}`**.
-  Keep `stdout` clean; log to `stderr`.
+  Keep `stdout` clean; log to `stderr`. **agy runs hook `command` with shell cwd `<workspace>/.agents`; this plugin emits `cd <workspace> && <command>`, so write `command` relative to the workspace root (e.g. `node .opencode/hooks/x.mjs`, `.opencode/hooks/x.sh`); absolute paths still work. Source `command`s are NOT passed through verbatim.**
 - **`agy acp` only.** This plugin never drives `agy -p`; my verification used `agy acp`. (Independently, agy's own
   hook loader also applies to headless `-p`, but that's outside this plugin.)
 - **Known upstream agy quirks** (not this plugin): hook loading/execution has version-specific issues, `SessionStart`

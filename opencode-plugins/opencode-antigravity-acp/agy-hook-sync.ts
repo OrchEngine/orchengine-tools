@@ -74,6 +74,34 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v)
 }
 
+/** Quote a path for a POSIX shell `cd`. */
+function shellQuote(p: string): string {
+  return `'${p.replace(/'/g, `'\''`)}'`
+}
+
+/**
+ * agy runs hook `command` with shell cwd = `<workspace>/.agents`, NOT the
+ * workspace root. Prefix `cd <workspace> &&` so workspace-root-relative paths
+ * (e.g. `node .opencode/...`, `./scripts/...`) resolve; absolute paths still work.
+ */
+export function wrapHookCommand(command: string, workspace: string): string {
+  if (command.trim() === "") return command
+  return `cd ${shellQuote(workspace)} && ${command}`
+}
+
+/** Deep-clone a hook group, wrapping each `command` to run from the workspace root. */
+function withWorkspaceCwd(group: AgyHookGroup, workspace: string): AgyHookGroup {
+  const out: AgyHookGroup = { ...group }
+  const wrapShell = (h: AgyShellHook): AgyShellHook => ({ ...h, command: wrapHookCommand(h.command, workspace) })
+  if (out.SessionStart) out.SessionStart = out.SessionStart.map(wrapShell)
+  if (out.PreInvocation) out.PreInvocation = out.PreInvocation.map(wrapShell)
+  if (out.PostInvocation) out.PostInvocation = out.PostInvocation.map(wrapShell)
+  if (out.Stop) out.Stop = out.Stop.map(wrapShell)
+  if (out.PreToolUse) out.PreToolUse = out.PreToolUse.map((m) => ({ ...m, hooks: m.hooks.map(wrapShell) }))
+  if (out.PostToolUse) out.PostToolUse = out.PostToolUse.map((m) => ({ ...m, hooks: m.hooks.map(wrapShell) }))
+  return out
+}
+
 /** Read the OpenCode-side source hooks, or an empty object. */
 export function readSourceHooks(workspace: string): AgyHooksFile {
   const parsed = readJsonSafe(path.join(workspace, AGY_HOOKS_SOURCE))
@@ -107,6 +135,7 @@ function atomicWrite(file: string, contents: string): void {
  * `.agents/hooks.json` for agy CLI.
  *
  * - Source groups are injected under `opencode-antigravity-acp:<name>`.
+ * - `command` is emitted as `cd <workspace> && <command>` because agy runs hooks from `<workspace>/.agents`.
  * - Existing non-managed keys are preserved.
  * - Previously-managed keys no longer in source are removed.
  * - No-op when source file is absent (does not create/modify output).
@@ -143,7 +172,7 @@ export function syncAgyHooks(workspace: string): SyncResult {
   for (const [name, group] of Object.entries(source)) {
     if (!isPlainObject(group)) continue
     const key = `${MANAGED_PREFIX}${name}`
-    next[key] = group as AgyHookGroup
+    next[key] = withWorkspaceCwd(group as AgyHookGroup, workspace)
     managed.push(key)
   }
 

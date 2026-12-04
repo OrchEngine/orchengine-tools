@@ -64,7 +64,7 @@ describe("syncAgyHooks", () => {
       PreToolUse: [
         {
           matcher: "run_command",
-          hooks: [{ type: "command", command: "/hooks/pre-pr-create.sh", timeout: 10 }],
+          hooks: [{ type: "command", command: `cd '${workspace}' && /hooks/pre-pr-create.sh`, timeout: 10 }],
         },
       ],
     })
@@ -83,7 +83,7 @@ describe("syncAgyHooks", () => {
 
     const out = readOutput()
     expect(out["mine"]).toEqual({ SessionStart: [{ type: "command", command: "echo hi" }] })
-    expect(out[`${MANAGED_PREFIX}synced`]).toEqual({ Stop: [{ type: "command", command: "echo bye" }] })
+    expect(out[`${MANAGED_PREFIX}synced`]).toEqual({ Stop: [{ type: "command", command: `cd '${workspace}' && echo bye` }] })
   })
 
   test("removes previously-managed keys no longer in source", () => {
