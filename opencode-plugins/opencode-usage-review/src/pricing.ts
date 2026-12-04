@@ -55,6 +55,15 @@ export function modelKey(model: ModelRef): string {
   return `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}`;
 }
 
+/**
+ * Free model: no per-call list price. Matches the zero-price rule in `pricesFor`.
+ * OpenCode's free models are `*-free` ids (e.g. `opencode/...-free`); other
+ * zero-cost providers cannot be told apart from paid ones in the local DB.
+ */
+export function isFreeModel(model: ModelRef): boolean {
+  return model.id.endsWith("-free");
+}
+
 export function promptTokens(message: AssistantMessage): number {
   return message.tokens.input + message.tokens.cache.read + message.tokens.cache.write;
 }

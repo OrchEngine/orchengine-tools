@@ -128,6 +128,7 @@ export interface SessionMetrics {
   spanMs: number;
   userTurns: number;
   steps: number;
+  freeModelCalls: number;
   toolCalls: number;
   failedToolCalls: number;
   failedCommands: number;
@@ -162,6 +163,7 @@ export interface ReportTotals {
   subagentSessions: number;
   userTurns: number;
   steps: number;
+  freeModelCalls: number;
   toolCalls: number;
   failedToolCalls: number;
   failedCommands: number;

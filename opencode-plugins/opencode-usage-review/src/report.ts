@@ -59,6 +59,7 @@ function totalsSection(report: ReportData): string[] {
     "## At a glance",
     "",
     `- **${totals.sessions}** sessions${totals.subagentSessions > 0 ? ` (+${totals.subagentSessions} subagents)` : ""} · **${totals.userTurns}** prompts · **${totals.steps}** steps · **${totals.toolCalls}** tool calls`,
+    `- Free-model calls: **${totals.freeModelCalls}**${totals.steps > 0 ? ` (${formatPercent(totals.freeModelCalls / totals.steps)} of steps)` : ""}`,
     `- Active time: **${formatDuration(totals.activeMs)}** of ${formatDuration(elapsedMs)} elapsed (${formatPercent(coverage)}) · inactive (incl. breaks/nights): **${formatDuration(totals.idleMs)}**`,
     `- Failures: **${totals.failedToolCalls}** tool errors · **${totals.failedCommands}** command failures`,
     `- List-price value: **${formatMoney(totals.listCost)}** (subscription billed separately)`,
