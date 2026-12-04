@@ -64,6 +64,7 @@ export class Client {
         requestPermission: (params) => answer(options, params),
         readTextFile: options.readTextFile ? (params) => options.readTextFile!(params) : undefined,
         writeTextFile: options.writeTextFile ? (params) => options.writeTextFile!(params) : undefined,
+        createElicitation: options.onElicitation ? (params) => options.onElicitation!(params) : undefined,
       }),
       ndJsonStream(
         Writable.toWeb(child.stdin!) as WritableStream<Uint8Array>,
@@ -79,6 +80,8 @@ export class Client {
             readTextFile: options.readTextFile !== undefined,
             writeTextFile: options.writeTextFile !== undefined,
           },
+          // Only advertise a form the client can actually show; otherwise agy uses a tool call.
+          ...(options.onElicitation ? { elicitation: { form: {} } } : {}),
         },
         clientInfo: options.clientInfo ?? { name: "opencode", version: "0.0.0" },
       })

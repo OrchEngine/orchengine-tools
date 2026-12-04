@@ -19,6 +19,7 @@
     "provider.ts",
     "session-hooks.ts",
     "session-sanitizer.ts",
+    "question-bridge.ts",
     "antigravity",
     "language-model"
   ],

@@ -51,6 +51,12 @@ never `agy -p`. To point at a different CLI, set `OPENCODE_ANTIGRAVITY_PATH` on 
 - **Tool output fidelity:** ACP `tool_call` / `tool_call_update` text, diff, and raw outputs are captured (bounded to
   2,000 chars) on provider-executed `tool-result` parts so switching from Antigravity to another OpenCode model retains
   what tools returned.
+- **Agent questions:** ACP form elicitation (the CLI's `ask_question`) is shown through OpenCode's own `question`
+  tool, so the answer is validated, recorded, and returned to the agent. Form elicitation is only advertised when the
+  plugin can show a question; otherwise `agy` falls back to a plain `ask_question` tool call.
+- **Switching away from Antigravity:** Antigravity runs its own tool loop, so its calls are stored as
+  provider-executed parts. Those parts are not portable to other protocols, so a request that targets another provider
+  replaces each pair with a short text note. The stored history is untouched, so switching back keeps the full record.
 - **Image & file attachments:** File parts on the current user turn (images, audio, URLs, and binary attachments) are
   mapped to ACP `ContentBlock`s alongside the prompt text.
 - **Agent mode awareness:** When OpenCode runs in `plan` mode (or switches between `plan` and execution agents), a brief

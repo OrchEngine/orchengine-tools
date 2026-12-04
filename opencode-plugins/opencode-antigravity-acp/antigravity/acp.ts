@@ -1,6 +1,8 @@
 export * as AntigravityACP from "./acp.js"
 
 import type {
+  CreateElicitationRequest,
+  CreateElicitationResponse,
   ReadTextFileRequest,
   ReadTextFileResponse,
   RequestPermissionRequest,
@@ -82,6 +84,13 @@ export interface Options {
   readonly permission?: (
     request: RequestPermissionRequest,
   ) => RequestPermissionResponse | Promise<RequestPermissionResponse>
+  /**
+   * Answers the agent's questions. Without one, form elicitation is not advertised and the agent
+   * falls back to a plain `ask_question` tool call.
+   */
+  readonly onElicitation?: (
+    request: CreateElicitationRequest,
+  ) => CreateElicitationResponse | Promise<CreateElicitationResponse>
   /** Reads a file for the agent. The agent may only ask when this is set. */
   readonly readTextFile?: (request: ReadTextFileRequest) => ReadTextFileResponse | Promise<ReadTextFileResponse>
   /** Writes a file for the agent. The agent may only ask when this is set. */

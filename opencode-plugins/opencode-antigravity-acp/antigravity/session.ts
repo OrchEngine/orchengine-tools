@@ -2,6 +2,8 @@ export * as AntigravitySession from "./session.js"
 
 import type {
   ContentBlock,
+  CreateElicitationRequest,
+  CreateElicitationResponse,
   McpServer,
   RequestPermissionRequest,
   RequestPermissionResponse,
@@ -63,6 +65,13 @@ export interface PermissionCheck {
   readonly metadata: Record<string, unknown>
 }
 
+/** A question the agent asked during a turn, already tied to the OpenCode session that owns it. */
+export interface QuestionRequest {
+  readonly sessionID: string
+  readonly agent?: string
+  readonly request: CreateElicitationRequest
+}
+
 /** The part of the ACP client the sessions use, so tests can run without the CLI. */
 export interface Connection {
   readonly closed: Promise<void>
@@ -89,6 +98,8 @@ export interface Options {
    * it, or the user approved it.
    */
   readonly assert?: (check: PermissionCheck) => Promise<boolean>
+  /** Shows the agent's questions to the user and returns the answer. */
+  readonly askQuestion?: (question: QuestionRequest) => Promise<CreateElicitationResponse>
   /** Called when the CLI reports a model list that differs from the one known so far. */
   readonly onModels?: (groups: readonly AntigravityCatalog.Group[]) => void
   /** Called when the CLI advertises slash commands for a session. */
@@ -141,9 +152,24 @@ export const make = (options: Options): Interface => {
     return choose(request, allowed)
   }
 
+  const elicit = async (request: CreateElicitationRequest): Promise<CreateElicitationResponse> => {
+    // A question is only shown while its OpenCode session owns a turn; anything else is declined.
+    const acpSessionId = "sessionId" in request && typeof request.sessionId === "string" ? request.sessionId : undefined
+    const owner = acpSessionId === undefined ? undefined : owners.get(acpSessionId)
+    if (!owner || !options.askQuestion) return { action: "decline" }
+    return options
+      .askQuestion({ sessionID: owner.sessionID, agent: owner.agent, request })
+      .catch(() => ({ action: "cancel" as const }))
+  }
+
   const ensure = () => {
     if (client) return client
-    const started = connect({ cwd: options.directory, permission: permit, onCommands: options.onCommands })
+    const started = connect({
+      cwd: options.directory,
+      permission: permit,
+      onCommands: options.onCommands,
+      onElicitation: elicit,
+    })
     client = started
     started.then(
       (connection) => connection.closed.then(() => forget(started)),
