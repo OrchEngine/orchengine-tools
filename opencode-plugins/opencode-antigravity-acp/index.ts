@@ -1,4 +1,4 @@
-import type { McpServer } from "@agentclientprotocol/sdk"
+import type { CreateElicitationResponse, McpServer } from "@agentclientprotocol/sdk"
 import type { Mcp } from "@opencode/plugin/effect"
 import { define } from "@opencode/plugin/effect/plugin"
 import type { AssertInput } from "@opencode/plugin/permission"
@@ -9,6 +9,8 @@ import { AntigravityACP } from "./antigravity/acp.js"
 import { AntigravitySession } from "./antigravity/session.js"
 import { AntigravityProvider } from "./provider.js"
 import { syncAgyHooks } from "./agy-hook-sync.js"
+import { AntigravityQuestions } from "./question-bridge.js"
+import { AntigravitySanitizer } from "./session-sanitizer.js"
 import { AntigravitySessionHooks } from "./session-hooks.js"
 
 // Standalone plugin replacement for OpenCode core's `which` helper.
@@ -56,6 +58,9 @@ const PersistedSessionSchema = Schema.Struct({
 export const make = define({
   id: ID,
   effect: Effect.fn("Antigravity.Plugin")(function* (ctx) {
+    // The history sanitizer is provider-agnostic, so it also covers workspace sessions that cannot
+    // use the local CLI. It must be registered before the early return below.
+    yield* AntigravitySanitizer.register(ctx)
     // The CLI runs on this machine, so a remote workspace cannot use it.
     if (ctx.location.workspaceID !== undefined) return
 
@@ -97,12 +102,64 @@ export const make = define({
       }
     })
     const known = AntigravityProvider.groups(yield* AntigravityProvider.cached(ctx))
+    /**
+     * Shows an agent question through OpenCode's own question tool. The tool is registered by the
+     * core plugin and owns the form, permission check, and answer shape.
+     */
+    const askQuestion = async (question: AntigravitySession.QuestionRequest): Promise<CreateElicitationResponse> => {
+      const bridge = AntigravityQuestions.fromElicitation(question.request)
+      if (!bridge) return { action: "decline" }
+      const tools = await run(ctx.tool.list())
+      const tool = tools.find((candidate) => candidate.name === "question")
+      if (!tool) return { action: "cancel" }
+      // The core `question` tool records its form against an assistant message and tool call.
+      // Point it at the CLI's in-flight assistant message and the elicitation's tool call id so
+      // the form is attached to the `ask_question` call the user is looking at; fall back to
+      // synthetic ids when the host does not expose them.
+      const id = crypto.randomUUID()
+      let messageID = `msg_question_${id}`
+      let callID = `call_question_${id}`
+      try {
+        const messages = await run(ctx.session.context({ sessionID: question.sessionID as never }))
+        for (let index = messages.length - 1; index >= 0; index -= 1) {
+          const message = messages[index]
+          if (message.type !== "assistant") continue
+          if (message.time.completed === undefined) messageID = message.id
+          break
+        }
+      } catch {
+        // Fall back to the synthetic id.
+      }
+      const toolCallId = "toolCallId" in question.request ? question.request.toolCallId : undefined
+      if (typeof toolCallId === "string" && toolCallId.length > 0) callID = toolCallId
+      try {
+        const result = await run(
+          tool.execute(
+            { questions: bridge.questions },
+            {
+              sessionID: question.sessionID,
+              agent: question.agent ?? "build",
+              messageID,
+              id: callID,
+              progress: () => Effect.void,
+            } as unknown as Parameters<typeof tool.execute>[1],
+          ),
+        )
+        const answers = (result.output as { answers?: string[][] } | undefined)?.answers
+        if (!answers) return { action: "cancel" }
+        const content = bridge.respond(answers)
+        return content === undefined ? { action: "cancel" } : { action: "accept", content }
+      } catch {
+        return { action: "cancel" }
+      }
+    }
     const session = AntigravitySession.make({
       directory: ctx.location.directory,
       initial: known,
       mcpServers: () => mcpServers,
       assert: (check) =>
         run(Effect.exit(ctx.permission.assert(check as AssertInput))).then(Exit.isSuccess, () => false),
+      askQuestion,
       onModels: (groups) =>
         void run(
           Effect.gen(function* () {

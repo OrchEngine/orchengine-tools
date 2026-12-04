@@ -1,0 +1,4 @@
+[test]
+# Keep `bun test` scoped to this plugin's tests. `vendor/` contains compiled
+# upstream tests for vitest, which `bun test` cannot run.
+root = "./test"

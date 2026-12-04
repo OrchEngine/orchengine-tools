@@ -1,0 +1,22 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ESNext"],
+    "types": ["node"],
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": [
+    "index.ts",
+    "aisdk.ts",
+    "provider.ts",
+    "session-hooks.ts",
+    "session-sanitizer.ts",
+    "antigravity/**/*.ts",
+    "language-model/**/*.ts"
+  ],
+  "exclude": ["node_modules", "vendor"]
+}
