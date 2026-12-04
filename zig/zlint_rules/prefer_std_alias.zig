@@ -5,9 +5,15 @@
 //! header is:
 //!
 //! ```zig
-//! const testing = std.testing;
 //! const log = std.log;
 //! const assert = std.debug.assert;
+//! ```
+//!
+//! and the test alias is declared in the test section, below the production
+//! declarations (placement is enforced by `test-alias-placement`):
+//!
+//! ```zig
+//! const testing = std.testing;
 //! ```
 //!
 //! Using the alias keeps call sites short, keeps the test surface uniform
@@ -33,9 +39,10 @@
 //! Examples of **correct** code for this rule:
 //! ```zig
 //! const std = @import("std");
-//! const testing = std.testing;
 //! const log = std.log;
 //! const assert = std.debug.assert;
+//!
+//! const testing = std.testing;
 //!
 //! test "adds" {
 //!     log.info("adding", .{});
