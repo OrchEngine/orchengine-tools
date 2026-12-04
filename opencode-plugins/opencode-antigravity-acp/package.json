@@ -25,13 +25,19 @@
   "dependencies": {
     "@agentclientprotocol/sdk": "1.6.0"
   },
+  "scripts": {
+    "test": "bun test test/",
+    "typecheck": "tsc -p ."
+  },
   "peerDependencies": {
     "@opencode/plugin": "2.2.2",
-    "effect": "4.0.1"
+    "effect": "4.0.6"
   },
   "devDependencies": {
     "@ai-sdk/provider": "3.0.19",
     "@opencode/plugin": "2.2.2",
-    "effect": "4.0.1"
+    "@types/node": "26.6.11",
+    "effect": "4.0.6",
+    "typescript": "7.0.2"
   }
 }
