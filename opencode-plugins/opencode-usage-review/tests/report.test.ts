@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildReport } from "../src/metrics.ts";
 import { messageListCost } from "../src/pricing.ts";
-import { renderMarkdown } from "../src/report.ts";
+import { renderMarkdown, renderText } from "../src/report.ts";
 import { localDayRange } from "../src/time.ts";
 import { loadLabels, setLabel, isLabelOutcome, removeLabel } from "../src/labels.ts";
 import type { AssistantMessage, ReportData } from "../src/types.ts";
@@ -573,6 +573,7 @@ test("free-model calls counted per day window, not accumulative", () => {
   assert.equal(day8Report.totals.freeModelCalls, 1);
   assert.equal(day8Report.sessions[0]?.freeModelCalls, 1);
   assert.match(renderMarkdown(day8Report), /Free-model calls: \*\*1\*\*/);
+  assert.match(renderText(day8Report), /Free-model calls: 1 \(50% of steps\)/);
 
   // Next day starts a new count; nothing carries over.
   const day9Report = buildReport({ dbPath: fixture.path, range: explicitRange(2026, 11, 9), quota: [], labels: {} });
