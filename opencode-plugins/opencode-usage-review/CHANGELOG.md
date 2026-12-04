@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Free-model calls counted per report window: `totals.freeModelCalls`, `session.freeModelCalls`, a "Free-model calls" line in **At a glance**, a `history compare` row, and `isFreeModel` in `src/pricing.ts`. A call is one assistant step on a model whose id ends in `-free`. Per-day reset is inherent: counts are recomputed per `TimeRange`, nothing accumulates; daily snapshots are saved under `history/day-*.json`.
+
 ## 0.1.0 — 2026-11-08
 
 - Daily and weekly Markdown/JSON reports from the OpenCode SQLite history.

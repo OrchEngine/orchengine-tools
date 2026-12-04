@@ -1,7 +1,7 @@
 import { loadDatabase, openReadOnly, resolveDBPath, type LoadedDatabase } from "./db.ts";
 import { computeActivity, mergeActivities, mergeTools } from "./activity.ts";
 import { computeExploration } from "./exploration.ts";
-import { messageListCost } from "./pricing.ts";
+import { isFreeModel, messageListCost } from "./pricing.ts";
 import type {
   AssistantMessage,
   LoadedSession,
@@ -254,6 +254,7 @@ export function computeSessionMetrics(
     spanMs: timing.spanMs,
     userTurns: messages.filter((message) => message.kind === "user").length,
     steps: assistants.length,
+    freeModelCalls: assistants.filter((message) => isFreeModel(message.model)).length,
     toolCalls: tools.length,
     failedToolCalls:
       tools.filter((tool) => tool.status === "error").length +
@@ -297,6 +298,7 @@ function aggregateTotals(
   const tokens = zeroTokens();
   let userTurns = 0;
   let steps = 0;
+  let freeModelCalls = 0;
   let toolCalls = 0;
   let failedToolCalls = 0;
   let failedCommands = 0;
@@ -313,6 +315,7 @@ function aggregateTotals(
     else topLevelSessions += 1;
     userTurns += session.userTurns;
     steps += session.steps;
+    freeModelCalls += session.freeModelCalls;
     toolCalls += session.toolCalls;
     failedToolCalls += session.failedToolCalls;
     failedCommands += session.failedCommands;
@@ -335,6 +338,7 @@ function aggregateTotals(
     subagentSessions,
     userTurns,
     steps,
+    freeModelCalls,
     toolCalls,
     failedToolCalls,
     failedCommands,

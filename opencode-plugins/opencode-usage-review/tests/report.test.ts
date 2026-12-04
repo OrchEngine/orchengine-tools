@@ -532,3 +532,59 @@ test("markdown report includes quota warnings and top sessions", () => {
   assert.match(markdown, /Important session/);
   assert.match(markdown, /## Experiments for tomorrow/);
 });
+
+test("free-model calls counted per day window, not accumulative", () => {
+  const day8 = new Date(2026, 10, 8, 10, 0, 0, 0).getTime();
+  const day9 = new Date(2026, 10, 9, 10, 0, 0, 0).getTime();
+  const sessions: FixtureSession[] = [
+    { id: "ses_a", title: "A", timeCreated: day8 },
+  ];
+  const messages: FixtureMessage[] = [
+    {
+      id: "msg_free_day8",
+      sessionID: "ses_a",
+      type: "assistant",
+      seq: 1,
+      timeCreated: day8,
+      data: assistantData({ timeCreated: day8, model: "mimo-v2.6-flash-free", providerID: "opencode" }),
+    },
+    {
+      id: "msg_paid_day8",
+      sessionID: "ses_a",
+      type: "assistant",
+      seq: 2,
+      timeCreated: day8 + 1_000,
+      data: assistantData({ timeCreated: day8 + 1_000, model: "deepseek-v4.1-flash" }),
+    },
+    {
+      id: "msg_free_day9",
+      sessionID: "ses_a",
+      type: "assistant",
+      seq: 3,
+      timeCreated: day9,
+      data: assistantData({ timeCreated: day9, model: "nemotron-3.5-lightning-free", providerID: "opencode" }),
+    },
+  ];
+  const fixture = createFixtureDB(sessions, messages);
+
+  // Per day: only that day's free-model calls, paid steps excluded.
+  const day8Report = buildReport({ dbPath: fixture.path, range: explicitRange(2026, 11, 8), quota: [], labels: {} });
+  assert.equal(day8Report.totals.steps, 2);
+  assert.equal(day8Report.totals.freeModelCalls, 1);
+  assert.equal(day8Report.sessions[0]?.freeModelCalls, 1);
+  assert.match(renderMarkdown(day8Report), /Free-model calls: \*\*1\*\*/);
+
+  // Next day starts a new count; nothing carries over.
+  const day9Report = buildReport({ dbPath: fixture.path, range: explicitRange(2026, 11, 9), quota: [], labels: {} });
+  assert.equal(day9Report.totals.steps, 1);
+  assert.equal(day9Report.totals.freeModelCalls, 1);
+
+  // A range spanning both days sums per-day counts.
+  const weekReport = buildReport({
+    dbPath: fixture.path,
+    range: { from: explicitRange(2026, 11, 8).from, to: explicitRange(2026, 11, 9).to, label: "last 2 days" },
+    quota: [],
+    labels: {},
+  });
+  assert.equal(weekReport.totals.freeModelCalls, 2);
+});

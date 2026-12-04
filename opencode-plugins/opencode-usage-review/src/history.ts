@@ -130,6 +130,7 @@ export function compareReports(current: ReportData, previous: ReportData): Compa
     { label: "Sessions", current: current.totals.sessions, previous: previous.totals.sessions, unit: "count" },
     { label: "Prompts", current: current.totals.userTurns, previous: previous.totals.userTurns, unit: "count" },
     { label: "Steps", current: current.totals.steps, previous: previous.totals.steps, unit: "count" },
+    { label: "Free-model calls", current: current.totals.freeModelCalls ?? 0, previous: previous.totals.freeModelCalls ?? 0, unit: "count" },
     { label: "Understanding share", current: share(current, "exploration") + share(current, "analysis"), previous: share(previous, "exploration") + share(previous, "analysis"), unit: "share" },
     { label: "Writing share", current: share(current, "writing"), previous: share(previous, "writing"), unit: "share" },
     { label: "Fixing + verification share", current: share(current, "fixing") + share(current, "verification"), previous: share(previous, "fixing") + share(previous, "verification"), unit: "share" },

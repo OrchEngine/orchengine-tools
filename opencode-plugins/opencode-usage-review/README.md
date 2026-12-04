@@ -43,7 +43,7 @@ node src/cli.ts report --day today --json
 ## What the report contains
 
 - **Quota (current)**: 5h, weekly, and monthly OpenCode Go windows, with a warning below 20%.
-- **At a glance**: sessions, prompts, steps, tool calls, active time, inactivity, list-price value, steps per prompt, tool calls per step, and reasoning share.
+- **At a glance**: sessions, prompts, steps, free-model calls, tool calls, active time, inactivity, list-price value, steps per prompt, tool calls per step, and reasoning share.
 - **Where the tokens went**: exploration, analysis/tooling, writing, fixing/failure handling, verification, planning, and interaction. Includes a per-tool table and a per-session mix.
 - **Agent economics**: reading/analysis per $1 of writing, verification per $1 of writing, fixing per $1 of writing, planning per prompt, fixing + verification share, and how much value was spent before the first edit.
 - **Rework hotspots**: sessions ranked by fixing + verification cost, with failed commands, command retries, and redundant reads.
@@ -233,6 +233,7 @@ For non-Go code, a tree-sitter or ctags outline tool is the equivalent next step
 - **Command failures**: shell tools report an exit code in metadata. A non-zero exit, or a verification command whose output contains `FAIL`, `panic`, `not ok`, or a compiler/make error, counts as a failure. Successful verification resets the fixing window.
 - **Context**: `input + cache.read` per assistant step; p50, p90, and max.
 - **Pricing**: per-message list prices, including DeepSeek peak/off-peak and Claude's 100K-context tier. Unknown models are counted as unpriced rather than guessed.
+- **Free-model calls**: assistant steps on a free model (`model.id` ending in `-free`, e.g. `opencode/...-free`; zero list price either way). `totals.freeModelCalls`. **Per report window**: per local day in daily reports, nothing carries over, nothing accumulates across runs; weekly rollups sum the days. Not a separate resettable counter — each count is recomputed read-only from the OpenCode DB, and each day's full report is saved to `history/day-YYYY-MM-DD.json` (overwritten on re-run; `history compare` shows day-over-day delta).
 
 ## Tests
 
