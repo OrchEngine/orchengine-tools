@@ -4,7 +4,7 @@
 
 | Thing | Path |
 | --- | --- |
-| Staging repo (work here) | `/home/mororo250/.local/src/opencode-antigravity-acp` |
+| Plugin source (work here) | `/home/mororo250/Projects/orchengine-tools/opencode-plugins/opencode-antigravity-acp` |
 | Branch | `work/shared-instructions-and-mcp` |
 | Baseline | `5c0adf2` (`main`) |
 | Current HEAD | `67c5903` |
@@ -49,7 +49,7 @@ Removed. No `writeFileSync` or `prompt-debug` remains. Earlier errors in the log
 under `~/.config/opencode/plugins/` are auto-loaded **in addition** to the explicit config entry:
 
 ```
--                               local  /home/mororo250/.local/src/opencode-antigravity-acp
+-                               local  /home/mororo250/Projects/orchengine-tools/opencode-plugins/opencode-antigravity-acp
 opencode.provider.antigravity   local  /home/mororo250/.config/opencode/plugins/antigravity
 opencode.provider.antigravity   local  /home/mororo250/.config/opencode/plugins/antigravity-dev
 ```
@@ -67,7 +67,7 @@ Note: `opencode service restart` aborts the current tool/shell call, but the res
 new command afterwards. Expect exactly one line:
 
 ```
-opencode.provider.antigravity   local  /home/mororo250/.local/src/opencode-antigravity-acp
+opencode.provider.antigravity   local  /home/mororo250/Projects/orchengine-tools/opencode-plugins/opencode-antigravity-acp
 ```
 
 ## Remaining tasks
@@ -88,17 +88,14 @@ opencode.provider.antigravity   local  /home/mororo250/.local/src/opencode-antig
    grep -i 'Antigravity:' /home/mororo250/.local/share/opencode/log/opencode.log | tail -20
    ```
 5. Fix any failures, commit each fix with a conventional message, and repeat verification.
-6. Decide the final installation layout. Two acceptable choices:
-   - Keep `opencode.json` pointing at `/home/mororo250/.local/src/opencode-antigravity-acp` (simplest), with the two
-     stale global dirs left disabled; or
-   - Copy staged files (excluding `node_modules/`) into `/home/mororo250/.config/opencode/plugins/antigravity/` and
-     restore the config entry to that path. Back up first.
+6. Keep `opencode.json` pointing at `/home/mororo250/Projects/orchengine-tools/opencode-plugins/opencode-antigravity-acp` (simplest); do **not** add
+   duplicate antigravity entries under `~/.config/opencode/plugins/`. Back up before any changes.
 7. Do **not** push to GitHub or merge `main` without explicit approval.
 
 ## Useful probes
 
 ```sh
-cd /home/mororo250/.local/src/opencode-antigravity-acp
+cd /home/mororo250/Projects/orchengine-tools/opencode-plugins/opencode-antigravity-acp
 git log --oneline --decorate
 git diff main..HEAD
 grep -n 'writeFileSync\|prompt-debug' -r . --include='*.ts' || echo 'no debug left'
@@ -109,7 +106,7 @@ opencode models | grep '^antigravity/'
 ## Paste this into agy
 
 ```
-Read AGENTS.md and HANDOFF.md in /home/mororo250/.local/src/opencode-antigravity-acp.
+Read AGENTS.md and HANDOFF.md in /home/mororo250/Projects/orchengine-tools/opencode-plugins/opencode-antigravity-acp.
 Continue from task 1 in HANDOFF.md. Work only on branch work/shared-instructions-and-mcp, commit each task, do not push,
 and do not touch the opencode-quota plugin. Verify with opencode plugin list, opencode models, and the two prompts in
 HANDOFF.md before reporting done.

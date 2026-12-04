@@ -1,0 +1,139 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import {
+  AGY_HOOKS_OUTPUT,
+  AGY_HOOKS_SOURCE,
+  MANAGED_LIST,
+  MANAGED_PREFIX,
+  syncAgyHooks,
+} from "../agy-hook-sync.js"
+
+let workspace: string
+
+beforeEach(() => {
+  workspace = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hook-sync-"))
+})
+
+afterEach(() => {
+  fs.rmSync(workspace, { recursive: true, force: true })
+})
+
+function writeSource(contents: unknown): void {
+  const file = path.join(workspace, AGY_HOOKS_SOURCE)
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, JSON.stringify(contents, null, 2))
+}
+
+function readOutput(): Record<string, unknown> {
+  return JSON.parse(fs.readFileSync(path.join(workspace, AGY_HOOKS_OUTPUT), "utf8"))
+}
+
+describe("syncAgyHooks", () => {
+  test("no-op when source file is absent", () => {
+    const result = syncAgyHooks(workspace)
+    expect(result.hasSource).toBe(false)
+    expect(result.synced).toBe(false)
+    expect(fs.existsSync(path.join(workspace, AGY_HOOKS_OUTPUT))).toBe(false)
+  })
+
+  test("injects pre-PR-creation PreToolUse hook under managed namespace", () => {
+    // agy PreToolUse matcher targets the tool name (e.g. run_command); the
+    // hook script inspects toolCall.args.CommandLine for `gh pr create`.
+    writeSource({
+      "pre-pr-create": {
+        enabled: true,
+        PreToolUse: [
+          {
+            matcher: "run_command",
+            hooks: [{ type: "command", command: "/hooks/pre-pr-create.sh", timeout: 10 }],
+          },
+        ],
+      },
+    })
+
+    const result = syncAgyHooks(workspace)
+    expect(result.hasSource).toBe(true)
+    expect(result.synced).toBe(true)
+    expect(result.managed).toEqual([`${MANAGED_PREFIX}pre-pr-create`])
+
+    const out = readOutput()
+    expect(out[`${MANAGED_PREFIX}pre-pr-create`]).toEqual({
+      enabled: true,
+      PreToolUse: [
+        {
+          matcher: "run_command",
+          hooks: [{ type: "command", command: "/hooks/pre-pr-create.sh", timeout: 10 }],
+        },
+      ],
+    })
+  })
+
+  test("preserves existing non-managed agy hooks", () => {
+    const output = path.join(workspace, AGY_HOOKS_OUTPUT)
+    fs.mkdirSync(path.dirname(output), { recursive: true })
+    fs.writeFileSync(
+      output,
+      JSON.stringify({ mine: { SessionStart: [{ type: "command", command: "echo hi" }] } }, null, 2),
+    )
+
+    writeSource({ synced: { Stop: [{ type: "command", command: "echo bye" }] } })
+    syncAgyHooks(workspace)
+
+    const out = readOutput()
+    expect(out["mine"]).toEqual({ SessionStart: [{ type: "command", command: "echo hi" }] })
+    expect(out[`${MANAGED_PREFIX}synced`]).toEqual({ Stop: [{ type: "command", command: "echo bye" }] })
+  })
+
+  test("removes previously-managed keys no longer in source", () => {
+    writeSource({ a: { Stop: [{ type: "command", command: "echo a" }] }, b: { Stop: [{ type: "command", command: "echo b" }] } })
+    syncAgyHooks(workspace)
+    expect(Object.keys(readOutput())).toEqual([`${MANAGED_PREFIX}a`, `${MANAGED_PREFIX}b`])
+
+    writeSource({ a: { Stop: [{ type: "command", command: "echo a" }] } })
+    syncAgyHooks(workspace)
+    const out = readOutput()
+    expect(Object.keys(out)).toEqual([`${MANAGED_PREFIX}a`])
+  })
+
+  test("cleans up managed keys when source file is removed", () => {
+    writeSource({ a: { Stop: [{ type: "command", command: "echo a" }] } })
+    syncAgyHooks(workspace)
+    expect(readOutput()[`${MANAGED_PREFIX}a`]).toBeDefined()
+
+    fs.rmSync(path.join(workspace, AGY_HOOKS_SOURCE))
+    const result = syncAgyHooks(workspace)
+    expect(result.hasSource).toBe(false)
+    expect(readOutput()[`${MANAGED_PREFIX}a`]).toBeUndefined()
+    expect(fs.existsSync(path.join(workspace, MANAGED_LIST))).toBe(false)
+  })
+
+  test("is idempotent: second sync reports no change", () => {
+    writeSource({ a: { Stop: [{ type: "command", command: "echo a" }] } })
+    expect(syncAgyHooks(workspace).synced).toBe(true)
+    expect(syncAgyHooks(workspace).synced).toBe(false)
+  })
+
+  test("does not clobber unrelated keys added to output", () => {
+    writeSource({ a: { Stop: [{ type: "command", command: "echo a" }] } })
+    syncAgyHooks(workspace)
+    const out = readOutput()
+    out["user-added"] = { SessionStart: [{ type: "command", command: "echo user" }] }
+    fs.writeFileSync(path.join(workspace, AGY_HOOKS_OUTPUT), JSON.stringify(out, null, 2))
+
+    syncAgyHooks(workspace)
+    const after = readOutput()
+    expect(after["user-added"]).toEqual({ SessionStart: [{ type: "command", command: "echo user" }] })
+    expect(after[`${MANAGED_PREFIX}a`]).toBeDefined()
+  })
+
+  test("ignores malformed source json", () => {
+    const file = path.join(workspace, AGY_HOOKS_SOURCE)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, "{ not json")
+    const result = syncAgyHooks(workspace)
+    expect(result.hasSource).toBe(true)
+    expect(readOutput()).toEqual({})
+  })
+})

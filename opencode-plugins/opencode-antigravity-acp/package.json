@@ -15,6 +15,7 @@
   },
   "files": [
     "index.ts",
+    "agy-hook-sync.ts",
     "aisdk.ts",
     "provider.ts",
     "session-hooks.ts",

@@ -65,3 +65,49 @@ never `agy -p`. To point at a different CLI, set `OPENCODE_ANTIGRAVITY_PATH` on 
   OpenCode as `/agy-<name>`.
 
 Reload after sign-in by touching `index.ts`; OpenCode watches plugin files and reloads them automatically.
+
+### `agyHookSync`: sync shell hooks authored in OpenCode to agy CLI
+
+When `<workspace>/.opencode/agy-hooks.json` is present, this plugin mirrors its shell-command hook groups into agy
+CLI's native `<workspace>/.agents/hooks.json` so hooks you add/modify inside OpenCode also run in `agy acp` mode.
+
+- **Source:** `.opencode/agy-hooks.json`. **Output:** `.agents/hooks.json`.
+- **Non-destructive merge:** existing keys preserved; injected keys namespaced `opencode-antigravity-acp:<name>`, tracked in
+  `.agents/.opencode-antigravity-acp-managed.json`, removed when removed from source, written atomically; no-op when source
+  is absent. Failures are logged, never fatal; nothing is retried.
+- **Sync timing:** on plugin load, before spawning `agy acp`, and before each `session/new` / `session/resume`.
+- **Only shell-command hooks transfer.** OpenCode plugin hooks are JavaScript callbacks; agy hooks are shell `command`
+  strings; there is no OpenCode API to read another plugin's registered JS hooks. This syncs the agy-native schema; it
+  does not convert arbitrary OpenCode JS hooks.
+- **agy schema** (agy-native; **not** identical to Gemini CLI's hook format): events `SessionStart`, `PreToolUse`,
+  `PostToolUse`, `PreInvocation`, `PostInvocation`, `Stop`; `timeout` in seconds (default 30); `enabled` default true;
+  flat handler arrays for `SessionStart`/`PreInvocation`/`PostInvocation`/`Stop`, `matcher`+`hooks` for
+  `PreToolUse`/`PostToolUse`. **Matcher is a regex against the tool name** (e.g. `run_command`, `read_file`, `edit_file`,
+  `write_file`, `call_mcp_tool`, `mcp_.*`; `""`/`"*"` = all), **not** the shell command. Hook `command` gets JSON on
+  stdin, outputs JSON on stdout; **`PreToolUse` must output `{"decision":"allow|auto_approve|deny|ask|force_ask|deny_unless_prior_grant", ...}`**.
+  Keep `stdout` clean; log to `stderr`.
+- **`agy acp` only.** This plugin never drives `agy -p`; my verification used `agy acp`. (Independently, agy's own
+  hook loader also applies to headless `-p`, but that's outside this plugin.)
+- **Known upstream agy quirks** (not this plugin): hook loading/execution has version-specific issues, `SessionStart`
+  catalog gaps, and `PreToolUse` vs `PreInvocation`/`Stop` entry-shape inconsistencies (agy issues #925, #1008, #1096,
+  #1400). Verified `PreInvocation` firing in `agy acp`; `SessionStart` canary did not fire on agy 1.5.21 here.
+
+#### Example: pre-PR-creation hook
+
+`.opencode/agy-hooks.json`:
+
+```json
+{
+  "pre-pr-create": {
+    "enabled": true,
+    "PreToolUse": [
+      { "matcher": "run_command",
+        "hooks": [ { "type": "command", "command": ".opencode/hooks/pre-pr-create.sh", "timeout": 10 } ] }
+    ]
+  }
+}
+```
+
+`.opencode/hooks/pre-pr-create.sh` reads stdin JSON, checks `toolCall.name=="run_command"` and `toolCall.args.CommandLine`
+matches `gh pr create`, runs validation, outputs `{"decision":"deny",...}` or `{"decision":"allow"}`. In agy, creating a
+PR is `run_command` running `gh pr create ...`; match `run_command`, not `gh pr create`.

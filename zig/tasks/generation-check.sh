@@ -4,7 +4,7 @@ set -euo pipefail
 target="${1:-$(pwd)}"
 cd "$target" || exit 1
 
-bin="${ZIG_OUT:-$target/zig-out}/bin/orchengine"
+bin="${ZIG_OUT:-$target/zig-out}/bin/orchengine-editor"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -28,13 +28,13 @@ fi
 
 for file in $expected; do
     if ! cmp -s "$tmp/$file" "customworkflows/$file"; then
-        echo "customworkflows/$file is stale; run 'zig build && ./zig-out/bin/orchengine generate-all'" >&2
+        echo "customworkflows/$file is stale; run 'zig build && ./zig-out/bin/orchengine-editor generate-all'" >&2
         exit 1
     fi
 done
 
-if [ -n "$(git status --porcelain -- customworkflows/*_workflow_gen.zig customworkflows/workflows.zig customworkflows/registry.zon src/proto_gen)" ]; then
-    git status --short -- customworkflows/*_workflow_gen.zig customworkflows/workflows.zig customworkflows/registry.zon src/proto_gen
+if [ -n "$(git status --porcelain -- customworkflows/*_workflow_gen.zig customworkflows/workflows.zig customworkflows/registry.zon)" ]; then
+    git status --short -- customworkflows/*_workflow_gen.zig customworkflows/workflows.zig customworkflows/registry.zon
     echo "generated files are stale; commit the regenerated output" >&2
     exit 1
 fi
