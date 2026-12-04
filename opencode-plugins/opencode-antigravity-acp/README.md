@@ -72,6 +72,9 @@ When `<workspace>/.opencode/agy-hooks.json` is present, this plugin mirrors its 
 CLI's native `<workspace>/.agents/hooks.json` so hooks you add/modify inside OpenCode also run in `agy acp` mode.
 
 - **Source:** `.opencode/agy-hooks.json`. **Output:** `.agents/hooks.json`.
+- **Relative paths:** agy runs hook commands with `.agents/` as the working directory, so a workspace-relative
+  `.opencode/...` reference is rewritten to `../.opencode/...` when synced. Absolute paths (and references already
+  starting with `../`) are left unchanged, so the same source works in every worktree.
 - **Non-destructive merge:** existing keys preserved; injected keys namespaced `opencode-antigravity-acp:<name>`, tracked in
   `.agents/.opencode-antigravity-acp-managed.json`, removed when removed from source, written atomically; no-op when source
   is absent. Failures are logged, never fatal; nothing is retried.
