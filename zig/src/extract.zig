@@ -1082,7 +1082,7 @@ fn hasComponent(path: []const u8, name: []const u8) bool {
 }
 
 const is_ident_char_tbl: [256]bool = blk: {
-    var t = std.mem.zeroes([256]bool);
+    var t = mem.zeroes([256]bool);
     var c: u8 = 'a';
     while (c <= 'z') : (c += 1) t[c] = true;
     c = 'A';
