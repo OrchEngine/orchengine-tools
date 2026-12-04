@@ -1,6 +1,6 @@
 export * as AntigravitySanitizer from "./session-sanitizer.js"
 
-import type { Message } from "@opencode/ai/effect"
+import { Message } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import { Effect } from "effect"
 import { AntigravityProvider } from "./provider.js"
@@ -97,9 +97,18 @@ export const sanitize = (messages: readonly Message[]): Message[] => {
     }
     if (content.length === 0 && notes.length === 0) continue
     if (notes.length > 0) content.push({ type: "text", text: notes.join("\n") })
-    const target = message.content as Part[]
-    target.splice(0, target.length, ...content)
-    clean.push(message)
+    // Copy instead of editing in place: the same message objects are the stored history, and a
+    // request for another provider must not strip parts Antigravity still needs on its next turn.
+    clean.push(
+      Message.make({
+        ...(message.id === undefined ? {} : { id: message.id }),
+        role: message.role,
+        content,
+        ...(message.metadata === undefined ? {} : { metadata: message.metadata }),
+        ...(message.providerMetadata === undefined ? {} : { providerMetadata: message.providerMetadata }),
+        ...(message.native === undefined ? {} : { native: message.native }),
+      }),
+    )
   }
   return clean
 }

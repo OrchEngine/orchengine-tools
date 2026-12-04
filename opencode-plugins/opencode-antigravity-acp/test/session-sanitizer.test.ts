@@ -53,6 +53,18 @@ test("keeps host-executed tool calls and results", () => {
   assert.deepEqual(clean[1].content, tool.content)
 })
 
+test("does not edit the stored message", () => {
+  const message = Message.assistant([call("t1"), result("t1")])
+
+  const [clean] = sanitize([message])
+
+  assert.equal(clean.content.length, 1)
+  assert.deepEqual(
+    message.content.map((part) => part.type),
+    ["tool-call", "tool-result"],
+  )
+})
+
 test("drops a tool message that only carried server results", () => {
   const tool = Message.make({ role: "tool", content: [result("t1")] })
 
