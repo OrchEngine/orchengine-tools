@@ -12,6 +12,10 @@
 // Merge is non-destructive: pre-existing keys in `.agents/hooks.json` are
 // preserved. Keys we inject are namespaced and tracked so they can be removed
 // when removed from the source. When the source file is absent this is a no-op.
+//
+// agy runs hook commands with `.agents/` as the working directory, while the
+// source is authored from the workspace root. Workspace-relative `.opencode/`
+// paths are therefore rebased to `../.opencode/` when they are written out.
 
 import fs from "node:fs"
 import path from "node:path"
@@ -58,6 +62,43 @@ export type SyncResult = {
   output: string
   /** Keys injected by this plugin. */
   managed: string[]
+}
+
+/**
+ * agy runs a hook command with `.agents/` as its working directory. The source is written from
+ * the workspace root, so a relative `.opencode/...` path would resolve to `.agents/.opencode/...`
+ * and never find the file. Rebase those references one level up.
+ *
+ * Absolute paths, `~/` paths, and references already starting with `../` are left alone.
+ */
+export function rebaseHookCommand(command: string): string {
+  // The leading character is kept so the reference can follow a space, a quote, `=`, or a shell
+  // operator. A `/` or `.` before `.opencode` means the path is already absolute or rebased.
+  return command.replace(/(^|[\s"'=(\`;&|])(?:\.\/)?\.opencode\//g, "$1../.opencode/")
+}
+
+const SHELL_HOOK_KEYS = ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] as const
+const TOOL_HOOK_KEYS = ["PreToolUse", "PostToolUse"] as const
+
+const rebaseShellHook = (hook: AgyShellHook): AgyShellHook =>
+  typeof hook.command === "string" ? { ...hook, command: rebaseHookCommand(hook.command) } : hook
+
+/** Copy a group, rebasing every command the group can run. */
+function rebaseGroup(group: AgyHookGroup): AgyHookGroup {
+  const next: AgyHookGroup = { ...group }
+  for (const key of SHELL_HOOK_KEYS) {
+    const hooks = group[key]
+    if (Array.isArray(hooks)) next[key] = hooks.map(rebaseShellHook)
+  }
+  for (const key of TOOL_HOOK_KEYS) {
+    const matches = group[key]
+    if (!Array.isArray(matches)) continue
+    next[key] = matches.map((match) => ({
+      ...match,
+      hooks: Array.isArray(match.hooks) ? match.hooks.map(rebaseShellHook) : match.hooks,
+    }))
+  }
+  return next
 }
 
 function readJsonSafe(file: string): unknown {
@@ -143,7 +184,7 @@ export function syncAgyHooks(workspace: string): SyncResult {
   for (const [name, group] of Object.entries(source)) {
     if (!isPlainObject(group)) continue
     const key = `${MANAGED_PREFIX}${name}`
-    next[key] = group as AgyHookGroup
+    next[key] = rebaseGroup(group as AgyHookGroup)
     managed.push(key)
   }
 

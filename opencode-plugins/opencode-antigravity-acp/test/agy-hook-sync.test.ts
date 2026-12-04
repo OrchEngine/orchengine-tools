@@ -128,6 +128,69 @@ describe("syncAgyHooks", () => {
     expect(after[`${MANAGED_PREFIX}a`]).toBeDefined()
   })
 
+  test("rebases workspace-relative .opencode paths for the .agents working directory", () => {
+    writeSource({
+      guard: {
+        PreToolUse: [
+          {
+            matcher: "run_command",
+            hooks: [{ type: "command", command: "node .opencode/hooks/open-pr-guardrail.mjs", timeout: 10 }],
+          },
+        ],
+        Stop: [
+          { type: "command", command: "./.opencode/hooks/stop.sh --config=./.opencode/stop.json" },
+          { type: "command", command: "sh -c 'node .opencode/hooks/quoted.mjs'" },
+        ],
+      },
+    })
+
+    syncAgyHooks(workspace)
+
+    const group = readOutput()[`${MANAGED_PREFIX}guard`] as {
+      PreToolUse: { hooks: { command: string; timeout?: number }[] }[]
+      Stop: { command: string }[]
+    }
+    expect(group.PreToolUse[0].hooks[0]).toEqual({
+      type: "command",
+      command: "node ../.opencode/hooks/open-pr-guardrail.mjs",
+      timeout: 10,
+    })
+    expect(group.Stop[0].command).toBe("../.opencode/hooks/stop.sh --config=../.opencode/stop.json")
+    expect(group.Stop[1].command).toBe("sh -c 'node ../.opencode/hooks/quoted.mjs'")
+  })
+
+  test("leaves absolute and already-rebased paths alone", () => {
+    writeSource({
+      paths: {
+        Stop: [
+          { type: "command", command: "node /opt/hooks/open-pr-guardrail.mjs" },
+          { type: "command", command: "node ../.opencode/hooks/open-pr-guardrail.mjs" },
+          { type: "command", command: "node ~/.opencode/hooks/open-pr-guardrail.mjs" },
+          { type: "command", command: "echo done" },
+        ],
+      },
+    })
+
+    syncAgyHooks(workspace)
+
+    const group = readOutput()[`${MANAGED_PREFIX}paths`] as { Stop: { command: string }[] }
+    expect(group.Stop.map((hook) => hook.command)).toEqual([
+      "node /opt/hooks/open-pr-guardrail.mjs",
+      "node ../.opencode/hooks/open-pr-guardrail.mjs",
+      "node ~/.opencode/hooks/open-pr-guardrail.mjs",
+      "echo done",
+    ])
+  })
+
+  test("rebases once and stays idempotent", () => {
+    writeSource({ guard: { Stop: [{ type: "command", command: "node .opencode/hooks/a.mjs" }] } })
+    expect(syncAgyHooks(workspace).synced).toBe(true)
+    expect(syncAgyHooks(workspace).synced).toBe(false)
+
+    const group = readOutput()[`${MANAGED_PREFIX}guard`] as { Stop: { command: string }[] }
+    expect(group.Stop[0].command).toBe("node ../.opencode/hooks/a.mjs")
+  })
+
   test("ignores malformed source json", () => {
     const file = path.join(workspace, AGY_HOOKS_SOURCE)
     fs.mkdirSync(path.dirname(file), { recursive: true })
