@@ -24,6 +24,11 @@
     let drag = null;
     let panning = null;
     let renderQueued = false;
+    let structMode = "auto";
+    let lastStructZoom = false;
+    let selectedTarget = null;
+    let diffFilter = "all";
+    let showRemoved = false;
 
     data.groups.forEach(function (group) {
         const entry = Object.assign({}, group, { children: [], directFiles: [] });
@@ -217,17 +222,18 @@
         return node ? externalBox(node) : null;
     }
 
-    function addEdge(map, from, to, cycle, generated, external) {
+    function addEdge(map, from, to, cycle, generated, external, added) {
         if (!from || !to || from === to) return;
         const key = from + "|" + to;
         let edge = map.get(key);
         if (!edge) {
-            edge = { from: from, to: to, count: 0, cycle: false, generated: true, external: Boolean(external) };
+            edge = { from: from, to: to, count: 0, cycle: false, generated: true, external: Boolean(external), added: false };
             map.set(key, edge);
         }
         edge.count += 1;
         if (cycle) edge.cycle = true;
         if (!generated) edge.generated = false;
+        if (added) edge.added = true;
     }
 
     function aggregateEdges() {
@@ -236,12 +242,12 @@
             const from = files.get(edge.from);
             const to = files.get(edge.to);
             if (!from || !to) return;
-            addEdge(map, endpoint(from), endpoint(to), edge.cycle, edge.generated, false);
+            addEdge(map, endpoint(from), endpoint(to), edge.cycle, edge.generated, false, edge.diff === "added");
         });
         data.externalEdges.forEach(function (edge) {
             const from = files.get(edge.from);
             if (!from) return;
-            addEdge(map, endpoint(from), "x:" + edge.to, false, false, true);
+            addEdge(map, endpoint(from), "x:" + edge.to, false, false, true, false);
         });
         return Array.from(map.values());
     }
@@ -266,9 +272,32 @@
         return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
     }
 
+    function screenScale() {
+        const rect = host.getBoundingClientRect();
+        const cw = rect.width > 0 ? rect.width : 1200;
+        const ch = rect.height > 0 ? rect.height : 800;
+        return Math.min(cw / Math.max(1, view.w), ch / Math.max(1, view.h));
+    }
+
+    function isZoomedForStructs() {
+        return screenScale() >= 1.15;
+    }
+
+    function shouldShowStructs(file) {
+        if (!file.structs || file.structs.length === 0) return false;
+        if (structMode === "off") return false;
+        if (structMode === "always") return true;
+        return isZoomedForStructs();
+    }
+
     function applyView() {
         if (!svg) return;
         svg.setAttribute("viewBox", view.x + " " + view.y + " " + view.w + " " + view.h);
+        const zoomed = isZoomedForStructs();
+        if (structMode === "auto" && zoomed !== lastStructZoom) {
+            lastStructZoom = zoomed;
+            scheduleRender();
+        }
     }
 
     function fitAll() {
@@ -366,7 +395,9 @@
             normal: "#5b6b7c",
             cycle: "#d93025",
             generated: "#8c959f",
-            external: "#e37400"
+            external: "#e37400",
+            added: "#1a7f37",
+            removed: "#d93025"
         };
         Object.keys(colors).forEach(function (kind) {
             const markerNode = element("marker", {
@@ -446,16 +477,24 @@
                 dash = "5 4";
             } else if (edge.cycle) {
                 kind = "cycle";
+            } else if (edge.added) {
+                kind = "added";
             } else if (edge.generated) {
                 kind = "generated";
                 dash = "4 3";
             }
+            let stroke = "#5b6b7c";
+            if (kind === "cycle") stroke = "#d93025";
+            else if (kind === "added") stroke = "#1a7f37";
+            else if (kind === "generated") stroke = "#8c959f";
+            else if (kind === "external") stroke = "#e37400";
+            const dimmed = diffFilter !== "all" && !edge.added;
             const path = element("path", {
                 d: edgePath(fromBox, toBox),
                 fill: "none",
-                stroke: kind === "normal" ? "#5b6b7c" : kind === "cycle" ? "#d93025" : kind === "generated" ? "#8c959f" : "#e37400",
-                "stroke-width": kind === "cycle" ? "1.8" : "1.2",
-                "stroke-opacity": "0.82",
+                stroke: stroke,
+                "stroke-width": kind === "cycle" || kind === "added" ? "1.8" : "1.2",
+                "stroke-opacity": dimmed ? "0.14" : "0.82",
                 "marker-end": marker(kind),
                 class: "graph-edge"
             });
@@ -478,36 +517,129 @@
                 layers.edges.appendChild(label);
             }
         });
+        if (showRemoved && data.diff && data.diff.removedFileEdges) {
+            const byPath = new Map();
+            files.forEach(function (f) { byPath.set(f.path, f); });
+            data.diff.removedFileEdges.forEach(function (re) {
+                const from = byPath.get(re.from);
+                const to = byPath.get(re.to);
+                if (!from || !to) return;
+                const fromBox = endpointBox(endpoint(from));
+                const toBox = endpointBox(endpoint(to));
+                if (!fromBox || !toBox) return;
+                const path = element("path", {
+                    d: edgePath(fromBox, toBox),
+                    fill: "none",
+                    stroke: "#d93025",
+                    "stroke-width": "1.5",
+                    "stroke-dasharray": "4 3",
+                    "stroke-opacity": "0.75",
+                    "marker-end": marker("removed"),
+                    class: "graph-edge"
+                });
+                path.appendChild(title("Removed import: " + re.from + " -> " + re.to));
+                layers.edges.appendChild(path);
+            });
+        }
+    }
+
+    function fileMatchesDiff(file) {
+        if (diffFilter === "all") return true;
+        if (diffFilter === "added") return file.diff === "added";
+        return file.diff === "added" || file.diff === "modified";
     }
 
     function renderFile(file) {
         if (!visibleFile(file)) return;
+        const isSelected = selectedTarget && selectedTarget.kind === "file" && selectedTarget.id === file.id;
+        const dimmed = !fileMatchesDiff(file);
         const node = element("g", {
             class: "graph-node graph-file",
             "data-drag-kind": "file",
-            "data-drag-id": String(file.id)
+            "data-drag-id": String(file.id),
+            opacity: dimmed ? "0.22" : "1"
         });
+        let fill = file.generated ? "#f6f8fa" : file.cycle ? "#fbe9e7" : "#f3e8fd";
+        let stroke = file.generated ? "#8c959f" : file.cycle ? "#d93025" : "#8250df";
+        let sw = file.cycle ? "1.6" : "1";
+        if (file.diff === "added") {
+            fill = "#dafbe1";
+            stroke = "#1a7f37";
+            sw = "1.8";
+        } else if (file.diff === "modified") {
+            fill = "#fff8c5";
+            stroke = "#9a6700";
+            sw = "1.5";
+        }
+        if (isSelected) {
+            stroke = "#8250df";
+            sw = "2.4";
+        }
         const rect = element("rect", {
             x: file.x,
             y: file.y,
             width: file.w,
             height: file.h,
             rx: 6,
-            fill: file.generated ? "#f6f8fa" : file.cycle ? "#fbe9e7" : "#f3e8fd",
-            stroke: file.generated ? "#8c959f" : file.cycle ? "#d93025" : "#8250df",
-            "stroke-width": file.cycle ? "1.6" : "1"
+            fill: fill,
+            stroke: stroke,
+            "stroke-width": sw
         });
         if (file.generated) rect.setAttribute("stroke-dasharray", "4 3");
         node.appendChild(rect);
-        node.appendChild(text(file.label, {
+        const prefix = file.diff === "added" ? "+ " : file.diff === "modified" ? "~ " : "";
+        node.appendChild(text(prefix + file.label, {
             x: file.x + file.w / 2,
             y: file.y + file.h / 2 + 1,
             "text-anchor": "middle",
             "dominant-baseline": "middle",
             "font-size": "10",
+            "font-weight": file.diff && file.diff !== "unchanged" ? "700" : "400",
             fill: "#1f2328"
         }));
-        node.appendChild(title(file.path + "\n" + file.functions + " functions · " + file.debt + " min debt"));
+        const structCount = file.structs ? file.structs.length : 0;
+        node.appendChild(title(file.path + "\n" + file.functions + " functions · " + structCount + " structs · " + file.debt + " min debt\nClick to inspect structs"));
+
+        if (shouldShowStructs(file)) {
+            const shown = file.structs.slice(0, 4);
+            const rowH = 14;
+            const extra = file.structs.length > 4 ? 1 : 0;
+            const drawerH = (shown.length + extra) * rowH + 6;
+            const drawer = element("rect", {
+                x: file.x + 2,
+                y: file.y + file.h + 2,
+                width: Math.max(file.w - 4, 148),
+                height: drawerH,
+                rx: 4,
+                fill: "#ffffff",
+                stroke: "#d8dee4",
+                "stroke-width": "0.9"
+            });
+            node.appendChild(drawer);
+            shown.forEach(function (st, idx) {
+                const ry = file.y + file.h + 13 + idx * rowH;
+                const badge = st.hasDeinit ? "●" : st.hasInit ? "○" : "▪";
+                const label = badge + " " + st.name + " (" + st.fields.length + ")";
+                const stText = text(label, {
+                    x: file.x + 8,
+                    y: ry,
+                    "font-size": "8.5",
+                    "font-family": "ui-monospace,SFMono-Regular,Menlo,monospace",
+                    fill: "#1f2328",
+                    "data-struct-name": st.name,
+                    style: "pointer-events:all;cursor:pointer"
+                });
+                node.appendChild(stText);
+            });
+            if (extra) {
+                node.appendChild(text("+" + (file.structs.length - 4) + " more structs…", {
+                    x: file.x + 8,
+                    y: file.y + file.h + 13 + shown.length * rowH,
+                    "font-size": "8",
+                    fill: "#6a737d"
+                }));
+            }
+        }
         layers.nodes.appendChild(node);
     }
 
@@ -536,12 +668,40 @@
             "font-weight": "700",
             fill: style.text
         }));
-        header.appendChild(text(group.kind + " · " + group.fileCount + (group.fileCount === 1 ? " file" : " files"), {
+        const gStructs = groupStructs(group);
+        header.appendChild(text(group.kind + " · " + group.fileCount + (group.fileCount === 1 ? " file" : " files") + (gStructs.length ? " · " + gStructs.length + " structs" : ""), {
             x: group.bounds.x + 14,
             y: group.bounds.y + 31,
             "font-size": "9",
             fill: "#6a737d"
         }));
+        if (gStructs.length > 0 && group.bounds.w > 130) {
+            const btnX = group.bounds.x + group.bounds.w - 78;
+            const btnY = group.bounds.y + 9;
+            const badge = element("g", {
+                "data-inspect-group": String(group.id),
+                style: "cursor:pointer"
+            });
+            badge.appendChild(element("rect", {
+                x: btnX,
+                y: btnY,
+                width: 48,
+                height: 18,
+                rx: 9,
+                fill: "#f3e8fd",
+                stroke: "#8250df",
+                "stroke-width": "0.9"
+            }));
+            badge.appendChild(text("Structs", {
+                x: btnX + 24,
+                y: btnY + 12,
+                "text-anchor": "middle",
+                "font-size": "9",
+                "font-weight": "600",
+                fill: "#5b3a8f"
+            }));
+            header.appendChild(badge);
+        }
         header.appendChild(text("−", {
             x: group.bounds.x + group.bounds.w - 18,
             y: group.bounds.y + 20,
@@ -966,12 +1126,164 @@
         return entry;
     }
 
+    function groupStructs(group) {
+        const out = [];
+        groupFiles(group).forEach(function (file) {
+            (file.structs || []).forEach(function (st) {
+                out.push({ file: file, st: st });
+            });
+        });
+        return out;
+    }
+
+    function escapeHtml(str) {
+        return String(str)
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;");
+    }
+
+    function focusBoxInView(box) {
+        if (!box || box.w <= 0 || box.h <= 0) return;
+        const pad = Math.max(box.w, box.h, 140) * 0.45;
+        const rect = host.getBoundingClientRect();
+        const cw = rect.width > 0 ? rect.width : 1200;
+        const ch = rect.height > 0 ? rect.height : 800;
+        const aspect = cw / ch;
+        let w = box.w + pad * 2;
+        let h = box.h + pad * 2;
+        if (w / h < aspect) w = h * aspect;
+        else h = w / aspect;
+        view = {
+            x: box.x + box.w / 2 - w / 2,
+            y: box.y + box.h / 2 - h / 2,
+            w: w,
+            h: h
+        };
+        applyView();
+    }
+
+    function renderStructCardHtml(file, st, highlightName) {
+        const isHi = highlightName && st.name === highlightName;
+        let html = '<div class="struct-card"' + (isHi ? ' style="border-color:#8250df;box-shadow:0 0 0 2px rgba(130,80,223,0.18)"' : '') + ' data-struct-card="' + escapeHtml(st.name) + '">';
+        html += '<div class="struct-card-head"><span class="mono">' + escapeHtml(st.name) + '</span><span>';
+        if (st.hasInit) html += '<span class="pill green">init</span>';
+        if (st.hasDeinit) html += '<span class="pill purple">deinit</span>';
+        html += '<span class="muted mono">:' + st.line + '</span></span></div>';
+        html += '<div class="struct-fields">';
+        if (!st.fields || st.fields.length === 0) {
+            html += '<div class="struct-field"><span class="muted">No fields</span></div>';
+        } else {
+            st.fields.forEach(function (f) {
+                html += '<div class="struct-field"><div><span class="struct-field-name mono">' + escapeHtml(f.name) + '</span> <span class="struct-field-type mono">: ' + escapeHtml(f.type) + '</span></div>';
+                html += '<div class="struct-field-meta">';
+                if (f.isAllocator) html += '<span class="pill blue">alloc</span>';
+                if (f.isIo) html += '<span class="pill orange">io</span>';
+                if (f.isPointer) html += '<span class="pill">ptr</span>';
+                if (f.isSlice) html += '<span class="pill">slice</span>';
+                if (f.reads || f.writes) html += '<span>' + f.reads + 'R/' + f.writes + 'W</span>';
+                html += '</div></div>';
+            });
+        }
+        html += '</div></div>';
+        return html;
+    }
+
+    function openInspector(target) {
+        const shellEl = host.closest(".graph-shell") || host.parentElement;
+        if (!shellEl) return;
+        const stage = shellEl.querySelector("[data-graph-stage]");
+        const panel = shellEl.querySelector("[data-struct-inspector]");
+        if (!panel) return;
+
+        selectedTarget = target;
+        let titleText = "";
+        let subtitleText = "";
+        let items = [];
+        let extraBtn = "";
+        let focusFn = null;
+
+        if (target.kind === "file") {
+            const file = files.get(target.id);
+            if (!file) return;
+            titleText = file.label;
+            subtitleText = file.path + " · " + (file.structs ? file.structs.length : 0) + " structs";
+            items = (file.structs || []).map(function (st) { return { file: file, st: st }; });
+            const grp = groupOf(file);
+            if (grp && grp.id !== ROOT) {
+                extraBtn = '<button type="button" class="struct-inspector-close" data-inspector-group="' + grp.id + '">Module: ' + escapeHtml(grp.name) + '</button>';
+            }
+            focusFn = function () { focusBoxInView(fileBox(file)); };
+        } else if (target.kind === "group") {
+            const group = groups.get(target.id);
+            if (!group) return;
+            titleText = group.name;
+            items = groupStructs(group);
+            subtitleText = group.kind + " · " + group.fileCount + " files · " + items.length + " structs";
+            focusFn = function () { if (group.bounds) focusBoxInView(group.bounds); };
+        }
+
+        let html = '<div class="struct-inspector-head"><div><h3>' + escapeHtml(titleText) + '</h3><div class="muted" style="font-size:11px">' + escapeHtml(subtitleText) + '</div></div>';
+        html += '<div style="display:flex;gap:4px;flex-wrap:wrap">' + extraBtn + '<button type="button" class="struct-inspector-close" data-inspector-focus>Zoom</button><button type="button" class="struct-inspector-close" data-inspector-close>Close</button></div></div>';
+        if (items.length === 0) {
+            html += '<p class="muted" style="font-size:12px">No structs or containers declared here.</p>';
+        } else {
+            let lastFileId = null;
+            items.forEach(function (entry) {
+                if (target.kind === "group" && entry.file.id !== lastFileId) {
+                    lastFileId = entry.file.id;
+                    html += '<div class="muted mono" style="font-size:11px;margin:8px 0 4px">' + escapeHtml(entry.file.path) + '</div>';
+                }
+                html += renderStructCardHtml(entry.file, entry.st, target.structName);
+            });
+        }
+        panel.innerHTML = html;
+        panel.hidden = false;
+        if (stage) stage.classList.add("has-inspector");
+
+        const closeBtn = panel.querySelector("[data-inspector-close]");
+        if (closeBtn) closeBtn.addEventListener("click", closeInspector);
+        const focusBtn = panel.querySelector("[data-inspector-focus]");
+        if (focusBtn && focusFn) focusBtn.addEventListener("click", focusFn);
+        const modBtn = panel.querySelector("[data-inspector-group]");
+        if (modBtn) {
+            modBtn.addEventListener("click", function () {
+                openInspector({ kind: "group", id: Number(modBtn.getAttribute("data-inspector-group")) });
+            });
+        }
+        if (target.structName) {
+            const cardEl = panel.querySelector('[data-struct-card="' + target.structName.replace(/"/g, '\\"') + '"]');
+            if (cardEl) cardEl.scrollIntoView({ block: "nearest" });
+        }
+        scheduleRender();
+    }
+
+    function closeInspector() {
+        const shellEl = host.closest(".graph-shell") || host.parentElement;
+        if (!shellEl) return;
+        const stage = shellEl.querySelector("[data-graph-stage]");
+        const panel = shellEl.querySelector("[data-struct-inspector]");
+        selectedTarget = null;
+        if (panel) panel.hidden = true;
+        if (stage) stage.classList.remove("has-inspector");
+        scheduleRender();
+    }
+
     function onPointerDown(event) {
         if (event.button !== 0) return;
+        const inspectGroup = event.target.closest("[data-inspect-group]");
+        if (inspectGroup) {
+            event.preventDefault();
+            openInspector({ kind: "group", id: Number(inspectGroup.getAttribute("data-inspect-group")) });
+            return;
+        }
         const target = event.target.closest("[data-drag-kind]");
         if (target) {
             event.preventDefault();
+            const structEl = event.target.closest("[data-struct-name]");
             drag = startDrag(target, event);
+            if (structEl) drag.structName = structEl.getAttribute("data-struct-name");
             svg.setPointerCapture(event.pointerId);
             return;
         }
@@ -1018,7 +1330,10 @@
 
     function onPointerUp(event) {
         if (drag) {
-            if (!drag.moved && drag.kind === "group") toggleGroup(drag.id);
+            if (!drag.moved) {
+                if (drag.kind === "group") toggleGroup(drag.id);
+                else if (drag.kind === "file") openInspector({ kind: "file", id: drag.id, structName: drag.structName || null });
+            }
             drag = null;
         }
         panning = null;
@@ -1057,16 +1372,38 @@
         } else if (action === "expand") {
             collapsed.clear();
             autoLayout(false);
+        } else if (action === "toggle-structs") {
+            structMode = structMode === "auto" ? "always" : structMode === "always" ? "off" : "auto";
+            const shellEl = host.closest(".graph-shell") || host.parentElement;
+            const btn = shellEl ? shellEl.querySelector('[data-graph-command="toggle-structs"]') : null;
+            if (btn) {
+                btn.textContent = structMode === "auto" ? "Structs: Auto" : structMode === "always" ? "Structs: On" : "Structs: Off";
+                btn.classList.toggle("active", structMode === "always");
+            }
+            scheduleRender();
+        } else if (action === "toggle-removed") {
+            showRemoved = !showRemoved;
+            const shellEl = host.closest(".graph-shell") || host.parentElement;
+            const btn = shellEl ? shellEl.querySelector('[data-graph-command="toggle-removed"]') : null;
+            if (btn) btn.classList.toggle("active", showRemoved);
+            scheduleRender();
         }
     }
 
-    const shell = host.parentElement;
+    const shell = host.closest(".graph-shell") || host.parentElement;
     if (shell) {
         shell.querySelectorAll("[data-graph-command]").forEach(function (button) {
             button.addEventListener("click", function () {
                 command(button.getAttribute("data-graph-command"));
             });
         });
+        const diffSel = shell.querySelector("[data-graph-diff-filter]");
+        if (diffSel) {
+            diffSel.addEventListener("change", function () {
+                diffFilter = diffSel.value || "all";
+                scheduleRender();
+            });
+        }
     }
 
     autoLayout(false);

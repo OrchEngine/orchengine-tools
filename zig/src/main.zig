@@ -9,6 +9,8 @@ const analyze = @import("analyze.zig");
 const report = @import("report.zig");
 const zlint = @import("zlint.zig");
 const check = @import("check.zig");
+const diff = @import("diff.zig");
+const graph = @import("graph.zig");
 
 const Model = model.Model;
 
@@ -35,6 +37,7 @@ const usage =
     \\      --check           print findings; exit nonzero on errors
     \\      --format <fmt>    check output: text or json (default: text)
     \\      --zlint-report <file>  read zlint JSONL findings
+    \\      --diff <ref|dir>  compare call stacks & imports against a git ref or directory
     \\  -h, --help            print this help
     \\
     \\Output: report.html, imports.dot/svg, calls.dot/svg, fields.dot/svg.
@@ -62,6 +65,7 @@ pub fn main(init: std.process.Init) !void {
     var check_mode = false;
     var check_format: check.Format = .text;
     var zlint_report: ?[]const u8 = null;
+    var diff_arg: ?[]const u8 = null;
     var exclude_args: std.ArrayList([]const u8) = .empty;
     var graph_exclude_args: std.ArrayList([]const u8) = .empty;
 
@@ -163,6 +167,13 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(2);
             }
             zlint_report = args[i];
+        } else if (mem.eql(u8, arg, "--diff")) {
+            i += 1;
+            if (i == args.len) {
+                std.debug.print("zigdepends: --diff requires a value\n", .{});
+                std.process.exit(2);
+            }
+            diff_arg = args[i];
         } else if (mem.startsWith(u8, arg, "-")) {
             std.debug.print("zigdepends: unknown option '{s}'\n\n{s}", .{ arg, usage });
             std.process.exit(2);
@@ -267,7 +278,27 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    const paths = try report.write(&m, io, out_dir, with_graphs);
+    var diff_report: ?diff.DiffReport = null;
+    if (diff_arg) |base_spec| {
+        diff_report = try runDiff(
+            arena,
+            io,
+            cwd,
+            root,
+            base_spec,
+            &m,
+            config_arg,
+            exclude_args.items,
+            graph_exclude_args.items,
+            include_generated,
+            track_capabilities,
+            track_fields,
+            debug_io,
+        );
+    }
+
+    const diff_ptr: ?*const diff.DiffReport = if (diff_report) |*d| d else null;
+    const paths = try report.write(&m, io, out_dir, with_graphs, diff_ptr);
 
     var source_files: u32 = 0;
     var generated_files: u32 = 0;
@@ -335,8 +366,138 @@ pub fn main(init: std.process.Init) !void {
         },
     );
     if (m.config.track_fields) std.debug.print("fields: {s}\n", .{paths.fields_dot});
+    if (diff_ptr) |d| {
+        std.debug.print(
+            "diff vs {s}: +{d}/-{d} fns, +{d}/-{d} calls, +{d}/-{d} stacks, +{d}/-{d} files, +{d}/-{d} imports, +{d}/-{d} mod-imports\n",
+            .{
+                d.base_label,
+                d.added_fns.items.len,
+                d.removed_fns.items.len,
+                d.added_calls.items.len,
+                d.removed_calls.items.len,
+                d.added_stacks.items.len,
+                d.removed_stacks.items.len,
+                d.added_files.items.len,
+                d.removed_files.items.len,
+                d.added_file_edges.items.len,
+                d.removed_file_edges.items.len,
+                d.added_module_edges.items.len,
+                d.removed_module_edges.items.len,
+            },
+        );
+    }
 
     if (open_report) openReport(io, arena, cwd, paths.html);
+}
+
+fn runDiff(
+    arena: model.Gpa,
+    io: Io,
+    cwd: []const u8,
+    head_root: []const u8,
+    base_spec: []const u8,
+    head_model: *const Model,
+    config_arg: ?[]const u8,
+    exclude_args: []const []const u8,
+    graph_exclude_args: []const []const u8,
+    include_generated: bool,
+    track_capabilities: bool,
+    track_fields: bool,
+    debug_io: bool,
+) !diff.DiffReport {
+    var tmp_dir_to_clean: ?[]const u8 = null;
+    defer if (tmp_dir_to_clean) |tmp| {
+        _ = std.process.run(arena, io, .{ .argv = &.{ "rm", "-rf", tmp } }) catch {};
+    };
+
+    const resolved_dir = if (std.Io.Dir.path.isAbsolute(base_spec))
+        try std.Io.Dir.path.resolveAlloc(arena, &.{base_spec})
+    else
+        try std.Io.Dir.path.resolveAlloc(arena, &.{ cwd, base_spec });
+
+    const base_root = blk: {
+        if (Io.Dir.cwd().statFile(io, resolved_dir, .{})) |stat| {
+            if (stat.kind == .directory) break :blk resolved_dir;
+        } else |_| {}
+
+        const rev_res = try std.process.run(arena, io, .{
+            .argv = &.{ "git", "-C", head_root, "rev-parse", "--show-toplevel" },
+        });
+        if (!rev_res.term.success()) {
+            std.debug.print("zigdepends: --diff '{s}' is not a directory and '{s}' is not a git repo\n", .{ base_spec, head_root });
+            std.process.exit(2);
+        }
+        const repo_root = mem.trimEnd(u8, rev_res.stdout, "\r\n ");
+        const rel_sub = if (mem.startsWith(u8, head_root, repo_root))
+            mem.trimStart(u8, head_root[repo_root.len..], "/")
+        else
+            "";
+
+        const mk_res = try std.process.run(arena, io, .{
+            .argv = &.{ "mktemp", "-d", "/tmp/zigdepends-diff.XXXXXX" },
+        });
+        if (!mk_res.term.success()) {
+            std.debug.print("zigdepends: cannot create temp directory for --diff\n", .{});
+            std.process.exit(2);
+        }
+        const tmp_dir = mem.trimEnd(u8, mk_res.stdout, "\r\n ");
+        tmp_dir_to_clean = tmp_dir;
+
+        const archive_res = try std.process.run(arena, io, .{
+            .argv = &.{
+                "sh",
+                "-c",
+                "git -C \"$1\" archive \"$2\" | tar -x -C \"$3\"",
+                "_",
+                repo_root,
+                base_spec,
+                tmp_dir,
+            },
+        });
+        if (!archive_res.term.success()) {
+            std.debug.print("zigdepends: cannot archive git ref '{s}': {s}\n", .{ base_spec, archive_res.stderr });
+            std.process.exit(2);
+        }
+        break :blk if (rel_sub.len == 0)
+            tmp_dir
+        else
+            try std.Io.Dir.path.join(arena, &.{ tmp_dir, rel_sub });
+    };
+
+    var base_model = Model{
+        .gpa = arena,
+        .root = base_root,
+        .title = head_model.title,
+        .settings = head_model.settings,
+        .list_files = false,
+    };
+
+    if (config_arg) |cfg_arg| {
+        const cfg_path = if (std.Io.Dir.path.isAbsolute(cfg_arg))
+            try std.Io.Dir.path.resolveAlloc(arena, &.{cfg_arg})
+        else
+            try std.Io.Dir.path.resolveAlloc(arena, &.{ cwd, cfg_arg });
+        config.load(&base_model, io, cfg_path) catch {};
+    } else {
+        const auto_path = try std.Io.Dir.path.join(arena, &.{ base_root, "zigdepends.json" });
+        if (Io.Dir.cwd().statFile(io, auto_path, .{})) |stat| {
+            if (stat.kind == .file) config.load(&base_model, io, auto_path) catch {};
+        } else |_| {}
+    }
+    for (exclude_args) |pattern| try base_model.config.exclude.append(arena, pattern);
+    for (graph_exclude_args) |pattern| try base_model.config.graph_exclude.append(arena, pattern);
+    if (include_generated) base_model.config.include_generated_metrics = true;
+    if (!track_capabilities) base_model.config.track_capabilities = false;
+    if (!track_fields) base_model.config.track_fields = false;
+    if (debug_io) base_model.config.debug_io = true;
+
+    std.debug.print("zigdepends: analyzing diff base {s}\n", .{base_spec});
+    try extract.addPath(&base_model, io, base_root);
+    try analyze.run(&base_model);
+
+    const base_h = try graph.build(&base_model);
+    const head_h = try graph.build(head_model);
+    return diff.compute(arena, &base_model, &base_h, head_model, &head_h, base_spec);
 }
 
 fn openReport(io: Io, arena: model.Gpa, cwd: []const u8, html_path: []const u8) void {
