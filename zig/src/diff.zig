@@ -76,22 +76,22 @@ pub const DiffReport = struct {
     }
 
     pub fn hasAddedEdge(self: *const DiffReport, gpa: Gpa, from_path: []const u8, to_path: []const u8) bool {
-        const key = std.fmt.allocPrint(gpa, "{s}->{s}", .{ from_path, to_path }) catch return false;
+        const key = gpa.print("{s}->{s}", .{ from_path, to_path }) catch return false;
         defer gpa.free(key);
         return self.added_edge_keys.contains(key);
     }
 };
 
 fn fnKey(gpa: Gpa, file_label: []const u8, fn_name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(gpa, "{s}::{s}", .{ file_label, fn_name });
+    return gpa.print("{s}::{s}", .{ file_label, fn_name });
 }
 
 fn edgeKey(gpa: Gpa, from: []const u8, to: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(gpa, "{s}->{s}", .{ from, to });
+    return gpa.print("{s}->{s}", .{ from, to });
 }
 
 fn callKey(gpa: Gpa, caller_file: []const u8, caller_name: []const u8, callee_file: []const u8, callee_name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(gpa, "{s}::{s}->{s}::{s}", .{ caller_file, caller_name, callee_file, callee_name });
+    return gpa.print("{s}::{s}->{s}::{s}", .{ caller_file, caller_name, callee_file, callee_name });
 }
 
 fn topModuleName(h: *const graph.Hierarchy, file_idx: u32) ?[]const u8 {
