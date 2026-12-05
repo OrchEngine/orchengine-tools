@@ -8,6 +8,7 @@ const std = @import("std");
 const mem = std.mem;
 const Io = std.Io;
 const model = @import("model.zig");
+const diff = @import("diff.zig");
 
 const Gpa = model.Gpa;
 const Model = model.Model;
@@ -658,6 +659,7 @@ pub fn writePayload(
     model_ptr: *const Model,
     h: *const Hierarchy,
     layout: *const Layout,
+    diff_opt: ?*const diff.DiffReport,
 ) !void {
     var externals = try Externals.collect(h.gpa, model_ptr, h);
     defer externals.deinit();
@@ -667,13 +669,17 @@ pub fn writePayload(
     try s.objectField("groups");
     try writeGroups(&s, h);
     try s.objectField("nodes");
-    try writeNodes(&s, model_ptr, h, layout);
+    try writeNodes(&s, model_ptr, h, layout, diff_opt);
     try s.objectField("externals");
     try writeExternals(&s, layout, &externals);
     try s.objectField("edges");
-    try writePayloadEdges(&s, model_ptr, h);
+    try writePayloadEdges(&s, model_ptr, h, diff_opt);
     try s.objectField("externalEdges");
     try writePayloadExternalEdges(&s, model_ptr, h, &externals);
+    if (diff_opt) |d| {
+        try s.objectField("diff");
+        try writeDiffPayload(&s, d);
+    }
     try s.endObject();
 }
 
@@ -712,7 +718,13 @@ fn groupKind(group: *const Group) []const u8 {
     return "module";
 }
 
-fn writeNodes(s: *std.json.Stringify, model_ptr: *const Model, h: *const Hierarchy, layout: *const Layout) !void {
+fn writeNodes(
+    s: *std.json.Stringify,
+    model_ptr: *const Model,
+    h: *const Hierarchy,
+    layout: *const Layout,
+    diff_opt: ?*const diff.DiffReport,
+) !void {
     try s.beginArray();
     for (model_ptr.files.items, 0..) |file, file_idx| {
         if (!h.file_visible[file_idx]) continue;
@@ -722,6 +734,13 @@ fn writeNodes(s: *std.json.Stringify, model_ptr: *const Model, h: *const Hierarc
             .w = 160.0,
             .h = 34.0,
         };
+        const file_label = model_ptr.fileLabel(@intCast(file_idx));
+        const diff_status: []const u8 = if (diff_opt) |d| switch (d.fileStatus(file_label)) {
+            .added => "added",
+            .modified => "modified",
+            .unchanged => "unchanged",
+        } else "unchanged";
+
         try s.beginObject();
         try s.objectField("id");
         try s.write(@as(u32, @intCast(file_idx)));
@@ -730,7 +749,7 @@ fn writeNodes(s: *std.json.Stringify, model_ptr: *const Model, h: *const Hierarc
         try s.objectField("label");
         try s.write(std.Io.Dir.path.basename(file.path));
         try s.objectField("path");
-        try s.write(model_ptr.fileLabel(@intCast(file_idx)));
+        try s.write(file_label);
         try s.objectField("x");
         try s.write(box.x);
         try s.objectField("y");
@@ -747,6 +766,54 @@ fn writeNodes(s: *std.json.Stringify, model_ptr: *const Model, h: *const Hierarc
         try s.write(@as(u32, @intCast(file.fns.items.len)));
         try s.objectField("debt");
         try s.write(file.debt_min);
+        try s.objectField("diff");
+        try s.write(diff_status);
+        try s.objectField("structs");
+        try writeFileStructs(s, model_ptr, @intCast(file_idx));
+        try s.endObject();
+    }
+    try s.endArray();
+}
+
+fn writeFileStructs(s: *std.json.Stringify, model_ptr: *const Model, file_idx: u32) !void {
+    try s.beginArray();
+    for (model_ptr.types.items, 0..) |t, type_idx| {
+        if (t.file != file_idx) continue;
+        try s.beginObject();
+        try s.objectField("id");
+        try s.write(@as(u32, @intCast(type_idx)));
+        try s.objectField("name");
+        try s.write(t.name);
+        try s.objectField("line");
+        try s.write(t.line);
+        try s.objectField("hasInit");
+        try s.write(t.has_init);
+        try s.objectField("hasDeinit");
+        try s.write(t.has_deinit);
+        try s.objectField("fields");
+        try s.beginArray();
+        for (t.fields.items) |field_id| {
+            const f = model_ptr.fields.items[field_id];
+            try s.beginObject();
+            try s.objectField("name");
+            try s.write(f.name);
+            try s.objectField("type");
+            try s.write(f.type_text);
+            try s.objectField("reads");
+            try s.write(f.reads);
+            try s.objectField("writes");
+            try s.write(f.writes);
+            try s.objectField("isPointer");
+            try s.write(f.is_pointer);
+            try s.objectField("isSlice");
+            try s.write(f.is_slice);
+            try s.objectField("isAllocator");
+            try s.write(f.is_allocator);
+            try s.objectField("isIo");
+            try s.write(f.is_io);
+            try s.endObject();
+        }
+        try s.endArray();
         try s.endObject();
     }
     try s.endArray();
@@ -779,21 +846,36 @@ fn writeExternals(s: *std.json.Stringify, layout: *const Layout, externals: *con
     try s.endArray();
 }
 
-fn writePayloadEdges(s: *std.json.Stringify, model_ptr: *const Model, h: *const Hierarchy) !void {
+fn writePayloadEdges(
+    s: *std.json.Stringify,
+    model_ptr: *const Model,
+    h: *const Hierarchy,
+    diff_opt: ?*const diff.DiffReport,
+) !void {
     try s.beginArray();
     for (model_ptr.files.items, 0..) |file, file_idx| {
         if (!h.file_visible[file_idx]) continue;
+        const from_label = model_ptr.fileLabel(@intCast(file_idx));
         for (file.imports.items) |imp| {
             if (imp.excluded) continue;
             const target = imp.resolved orelse continue;
             if (!h.file_visible[target]) continue;
-            try writePayloadEdge(s, @intCast(file_idx), target, file.cycle_id != null and file.cycle_id == model_ptr.files.items[target].cycle_id, model_ptr.files.items[target].generated);
+            const to_label = model_ptr.fileLabel(target);
+            const is_added = if (diff_opt) |d| d.hasAddedEdge(h.gpa, from_label, to_label) else false;
+            try writePayloadEdge(
+                s,
+                @intCast(file_idx),
+                target,
+                file.cycle_id != null and file.cycle_id == model_ptr.files.items[target].cycle_id,
+                model_ptr.files.items[target].generated,
+                is_added,
+            );
         }
     }
     try s.endArray();
 }
 
-fn writePayloadEdge(s: *std.json.Stringify, from: u32, to: u32, cycle: bool, generated: bool) !void {
+fn writePayloadEdge(s: *std.json.Stringify, from: u32, to: u32, cycle: bool, generated: bool, is_added: bool) !void {
     try s.beginObject();
     try s.objectField("from");
     try s.write(from);
@@ -803,6 +885,32 @@ fn writePayloadEdge(s: *std.json.Stringify, from: u32, to: u32, cycle: bool, gen
     try s.write(cycle);
     try s.objectField("generated");
     try s.write(generated);
+    try s.objectField("diff");
+    try s.write(if (is_added) "added" else "unchanged");
+    try s.endObject();
+}
+
+fn writeDiffPayload(s: *std.json.Stringify, d: *const diff.DiffReport) !void {
+    try s.beginObject();
+    try s.objectField("enabled");
+    try s.write(true);
+    try s.objectField("base");
+    try s.write(d.base_label);
+    try s.objectField("removedFiles");
+    try s.beginArray();
+    for (d.removed_files.items) |f| try s.write(f);
+    try s.endArray();
+    try s.objectField("removedFileEdges");
+    try s.beginArray();
+    for (d.removed_file_edges.items) |e| {
+        try s.beginObject();
+        try s.objectField("from");
+        try s.write(e.from);
+        try s.objectField("to");
+        try s.write(e.to);
+        try s.endObject();
+    }
+    try s.endArray();
     try s.endObject();
 }
 
@@ -1023,7 +1131,7 @@ test "payload embeds hierarchy and visible edges" {
 
     var aw = std.Io.Writer.Allocating.init(alloc);
     defer aw.deinit();
-    try writePayload(&aw.writer, &m, &h, &layout);
+    try writePayload(&aw.writer, &m, &h, &layout, null);
     const json = aw.written();
 
     try std.testing.expect(mem.find(u8, json, "\"groups\"") != null);

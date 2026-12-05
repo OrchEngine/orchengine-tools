@@ -3,6 +3,7 @@ const mem = std.mem;
 const Io = std.Io;
 const model = @import("model.zig");
 const graph = @import("graph.zig");
+const diff = @import("diff.zig");
 
 const graph_view_js = @embedFile("graph_view.js");
 
@@ -27,6 +28,7 @@ pub fn write(
     io: Io,
     out_dir: []const u8,
     with_graphs: bool,
+    diff_opt: ?*const diff.DiffReport,
 ) !Paths {
     const gpa = model_ptr.gpa;
     try Io.Dir.cwd().createDirPath(io, out_dir);
@@ -50,7 +52,7 @@ pub fn write(
     defer layout.deinit();
     var payload = std.Io.Writer.Allocating.init(gpa);
     defer payload.deinit();
-    try graph.writePayload(&payload.writer, model_ptr, &hierarchy, &layout);
+    try graph.writePayload(&payload.writer, model_ptr, &hierarchy, &layout, diff_opt);
 
     var imports_rendered = false;
     var calls_rendered = false;
@@ -68,7 +70,7 @@ pub fn write(
     defer aw.deinit();
     const w = &aw.writer;
 
-    try writeHtml(model_ptr, io, w, calls_svg, fields_svg, imports_rendered, calls_rendered, fields_rendered, payload.written());
+    try writeHtml(model_ptr, io, w, calls_svg, fields_svg, imports_rendered, calls_rendered, fields_rendered, payload.written(), diff_opt);
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = html_path, .data = aw.written() });
 
     return .{
@@ -372,6 +374,7 @@ fn writeHtml(
     calls_rendered: bool,
     fields_rendered: bool,
     dependency_json: []const u8,
+    diff_opt: ?*const diff.DiffReport,
 ) !void {
     const s = model_ptr.settings;
     var total_loc: u32 = 0;
@@ -429,7 +432,37 @@ fn writeHtml(
         \\.graph-tools{display:flex;align-items:center;gap:6px;margin-bottom:6px;flex-wrap:wrap}
         \\.graph-tools button{border:1px solid var(--line);background:#fff;color:var(--fg);border-radius:6px;padding:3px 9px;font:12px Helvetica,Arial,sans-serif;cursor:pointer}
         \\.graph-tools button:hover{background:var(--panel);border-color:#b6a2d8}
+        \\.graph-tools button.active{background:#f3e8fd;border-color:var(--accent);color:var(--accent);font-weight:600}
+        \\.graph-tools select{border:1px solid var(--line);background:#fff;color:var(--fg);border-radius:6px;padding:3px 7px;font:12px Helvetica,Arial,sans-serif}
         \\.graph-tools .hint{color:var(--muted);font-size:11px;margin-left:auto}
+        \\.graph-stage{display:grid;grid-template-columns:1fr;gap:12px;align-items:start}
+        \\.graph-stage.has-inspector{grid-template-columns:minmax(0,1fr) 360px}
+        \\.struct-inspector{border:1px solid var(--line);border-radius:8px;background:var(--panel);padding:12px;max-height:76vh;overflow:auto}
+        \\.struct-inspector[hidden]{display:none}
+        \\.struct-inspector-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+        \\.struct-inspector-head h3{margin:0;font-size:13px;word-break:break-word}
+        \\.struct-inspector-close{border:1px solid var(--line);background:#fff;border-radius:6px;padding:2px 7px;cursor:pointer;font-size:11px;color:var(--muted)}
+        \\.struct-card{border:1px solid var(--line);border-radius:8px;background:#fff;margin-bottom:10px;overflow:hidden}
+        \\.struct-card-head{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:7px 10px;background:#faf5ff;border-bottom:1px solid var(--line);font-weight:700;font-size:12px}
+        \\.struct-fields{padding:4px 0}
+        \\.struct-field{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:4px 10px;border-bottom:1px solid #f0f2f5;font-size:11.5px}
+        \\.struct-field:last-child{border-bottom:0}
+        \\.struct-field-name{font-weight:600;color:var(--fg)}
+        \\.struct-field-type{color:var(--muted);word-break:break-word}
+        \\.struct-field-meta{display:flex;gap:4px;align-items:center;flex-shrink:0;font-size:10px;color:var(--muted)}
+        \\.diff-tabs{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0}
+        \\.diff-tab{border:1px solid var(--line);background:#fff;color:var(--fg);border-radius:6px;padding:5px 10px;font:12px Helvetica,Arial,sans-serif;cursor:pointer}
+        \\.diff-tab.active{background:#f3e8fd;border-color:var(--accent);color:var(--accent);font-weight:600}
+        \\.diff-panel{display:none}
+        \\.diff-panel.active{display:block}
+        \\.stack-card{border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:8px 0;background:var(--panel)}
+        \\.stack-card.removed{background:#fff8f7;border-color:#f0c2bd}
+        \\.stack-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;font-size:11.5px}
+        \\.chain .node.added{background:#f0fff4;border-color:#2da44e;color:#116329;font-weight:600}
+        \\.chain .node.removed{background:#fff1f0;border-color:#d93025;color:#a40e26;text-decoration:line-through}
+        \\.chain .arrow.added{color:#1a7f37;font-weight:700}
+        \\.chain .arrow.removed{color:#d93025;font-weight:700}
+        \\@media(max-width:1020px){.graph-stage.has-inspector{grid-template-columns:1fr}}
         \\.graph{border:1px solid var(--line);border-radius:8px;background:#fff;overflow:hidden;padding:0;height:76vh;min-height:440px;position:relative;touch-action:none}
         \\.graph svg{width:100%;height:100%;display:block;cursor:grab;user-select:none}
         \\.graph.dragging svg{cursor:grabbing}
@@ -491,6 +524,10 @@ fn writeHtml(
     try w.writeAll(" dev-days</span></div>\n");
     try card(w, "Unresolved calls", model_ptr.unresolved_calls, false, false);
     try w.writeAll("</div>\n");
+
+    if (diff_opt) |d| {
+        try writeDiffSection(w, d);
+    }
 
     // Capabilities.
     if (model_ptr.config.track_capabilities) {
@@ -872,8 +909,13 @@ fn writeHtml(
     try w.writeAll("<button type=\"button\" data-graph-command=\"reset\" title=\"Reset to Graphviz positions\">Reset</button>\n");
     try w.writeAll("<button type=\"button\" data-graph-command=\"collapse\" title=\"Collapse every facade\">Collapse all</button>\n");
     try w.writeAll("<button type=\"button\" data-graph-command=\"expand\" title=\"Expand every facade\">Expand all</button>\n");
-    try w.writeAll("<span class=\"hint\">Auto layout flows left to right · click a facade header to collapse · drag nodes to arrange · wheel to zoom</span>\n");
-    try w.writeAll("</div><div class=\"graph graph-interactive\" data-dependency-graph></div></div>\n");
+    try w.writeAll("<button type=\"button\" data-graph-command=\"toggle-structs\" title=\"Show data structs inside file nodes (auto on zoom)\">Structs: Auto</button>\n");
+    if (diff_opt != null) {
+        try w.writeAll("<select data-graph-diff-filter title=\"Filter graph by diff status\"><option value=\"all\">Diff: All</option><option value=\"changed\">Diff: Changed &amp; Added</option><option value=\"added\">Diff: Added only</option></select>\n");
+        try w.writeAll("<button type=\"button\" data-graph-command=\"toggle-removed\" title=\"Show removed files and imports from base\">Show removed</button>\n");
+    }
+    try w.writeAll("<span class=\"hint\">Zoom in or click a file/module to inspect structs · click header to collapse · drag to arrange</span>\n");
+    try w.writeAll("</div><div class=\"graph-stage\" data-graph-stage><div class=\"graph graph-interactive\" data-dependency-graph></div><aside class=\"struct-inspector\" data-struct-inspector hidden></aside></div></div>\n");
     try w.writeAll("<p class=\"muted\">Red = import cycle, dashed gray = generated target, dashed amber = unresolved module import. Edge labels count aggregated imports when containers are collapsed.</p>\n");
     try w.writeAll("</section>\n<section><h2>Call graph</h2>\n<p class=\"graph-links\"><a href=\"calls.svg\">calls.svg</a><a href=\"calls.dot\">calls.dot</a></p>\n<p class=\"muted\">Top functions by debt, plus every recursion and call-stack node. Red = recursion, amber = high debt.</p>\n");
     try writeGraphBlock(w, io, calls_svg, calls_rendered);
@@ -1109,6 +1151,24 @@ fn writeHtml(
         \\  apply();
         \\}
         \\document.querySelectorAll('.graph[data-graph]').forEach(initGraph);
+        \\document.querySelectorAll('[data-diff-tabs]').forEach(root=>{
+        \\  const tabs=root.querySelectorAll('[data-diff-tab]');
+        \\  const panels=root.querySelectorAll('[data-diff-panel]');
+        \\  tabs.forEach(btn=>{
+        \\    btn.addEventListener('click',()=>{
+        \\      const id=btn.getAttribute('data-diff-tab');
+        \\      tabs.forEach(b=>b.classList.toggle('active',b===btn));
+        \\      panels.forEach(p=>p.classList.toggle('active',p.getAttribute('data-diff-panel')===id));
+        \\    });
+        \\  });
+        \\});
+        \\const stackFilter=document.getElementById('diff-stack-filter');
+        \\if(stackFilter)stackFilter.addEventListener('input',e=>{
+        \\  const q=e.target.value.trim().toLowerCase();
+        \\  document.querySelectorAll('[data-diff-stack]').forEach(card=>{
+        \\    card.style.display=card.textContent.toLowerCase().includes(q)?'':'none';
+        \\  });
+        \\});
         \\</script>
         \\<script>window.dependencyGraphData = 
     );
@@ -1177,6 +1237,194 @@ fn card(w: *std.Io.Writer, label: []const u8, value: anytype, hot: bool, warn: b
     try w.writeAll("</b><span>");
     try htmlEscape(w, label);
     try w.writeAll("</span></div>\n");
+}
+
+fn writeDiffSection(w: *std.Io.Writer, d: *const diff.DiffReport) !void {
+    try w.writeAll("<section id=\"diff-report\" data-diff-tabs><h2>Diff vs <code>");
+    try htmlEscape(w, d.base_label);
+    try w.writeAll("</code></h2>\n");
+    try w.writeAll("<p class=\"muted\">Call stacks, functions, and module/file import graph changes compared against <code>");
+    try htmlEscape(w, d.base_label);
+    try w.writeAll("</code>. <a href=\"#dependency-graph\">Jump to interactive import graph</a>.</p>\n");
+
+    try w.writeAll("<div class=\"cards\">\n");
+    try card(w, "Added functions", d.added_fns.items.len, false, false);
+    try card(w, "Removed functions", d.removed_fns.items.len, false, d.removed_fns.items.len > 0);
+    try card(w, "Added call edges", d.added_calls.items.len, false, false);
+    try card(w, "Removed call edges", d.removed_calls.items.len, false, d.removed_calls.items.len > 0);
+    try card(w, "Added call stacks", d.added_stacks.items.len, false, false);
+    try card(w, "Added files", d.added_files.items.len, false, false);
+    try card(w, "Added file imports", d.added_file_edges.items.len, false, false);
+    try card(w, "Added module imports", d.added_module_edges.items.len, false, false);
+    try w.writeAll("</div>\n");
+
+    try w.writeAll("<div class=\"diff-tabs\">\n");
+    try w.print("<button type=\"button\" class=\"diff-tab active\" data-diff-tab=\"stacks\">Added call stacks ({d})</button>\n", .{d.added_stacks.items.len});
+    try w.print("<button type=\"button\" class=\"diff-tab\" data-diff-tab=\"calls\">Call edge diff ({d})</button>\n", .{d.added_calls.items.len + d.removed_calls.items.len});
+    try w.print("<button type=\"button\" class=\"diff-tab\" data-diff-tab=\"imports\">Module &amp; file imports ({d})</button>\n", .{
+        d.added_module_edges.items.len + d.removed_module_edges.items.len + d.added_file_edges.items.len + d.removed_file_edges.items.len,
+    });
+    try w.print("<button type=\"button\" class=\"diff-tab\" data-diff-tab=\"removed\">Removed call stacks ({d})</button>\n", .{d.removed_stacks.items.len});
+    try w.writeAll("</div>\n");
+
+    // Panel 1: Added call stacks explorer.
+    try w.writeAll("<div class=\"diff-panel active\" data-diff-panel=\"stacks\">\n");
+    if (d.added_stacks.items.len == 0) {
+        try w.writeAll("<p class=\"muted\">No added call stacks detected.</p>\n");
+    } else {
+        try w.writeAll("<div class=\"toolbar\"><input type=\"search\" id=\"diff-stack-filter\" placeholder=\"filter added call stacks by function or file…\">");
+        try w.writeAll("<span class=\"muted\">Green nodes are newly added functions; green <code>→+</code> arrows are newly added call edges.</span></div>\n");
+        for (d.added_stacks.items) |stack| {
+            try w.writeAll("<div class=\"stack-card\" data-diff-stack>\n<div class=\"stack-meta\">");
+            try w.writeAll("<span class=\"pill purple\">");
+            try htmlEscape(w, stack.root_file);
+            try w.writeAll("</span>");
+            if (stack.is_new_root) try w.writeAll("<span class=\"pill green\">+ new root</span>");
+            if (stack.added_fn_count > 0) try w.print("<span class=\"pill green\">+{d} {s}</span>", .{ stack.added_fn_count, plural(stack.added_fn_count, "fn", "fns") });
+            if (stack.added_edge_count > 0) try w.print("<span class=\"pill blue\">+{d} {s}</span>", .{ stack.added_edge_count, plural(stack.added_edge_count, "call", "calls") });
+            try w.print("<span class=\"muted\">{d} calls deep</span></div>\n<div class=\"chain\">", .{stack.nodes.len - 1});
+            for (stack.nodes, 0..) |node, idx| {
+                if (idx != 0) {
+                    if (node.is_added_edge) {
+                        try w.writeAll("<span class=\"arrow added\">→+</span>");
+                    } else {
+                        try w.writeAll("<span class=\"arrow\">→</span>");
+                    }
+                }
+                try w.writeAll("<span class=\"node mono");
+                if (node.is_added_fn) try w.writeAll(" added");
+                try w.writeAll("\" title=\"");
+                try htmlEscape(w, node.file);
+                try w.print(":{d}\">", .{node.line});
+                if (node.is_added_fn) try w.writeAll("+ ");
+                try htmlEscape(w, node.name);
+                try w.writeAll(" <span class=\"muted\">");
+                try htmlEscape(w, std.Io.Dir.path.basename(node.file));
+                try w.print(":{d}</span></span>", .{node.line});
+            }
+            try w.writeAll("</div></div>\n");
+        }
+    }
+    try w.writeAll("</div>\n");
+
+    // Panel 2: Added & removed call edges.
+    try w.writeAll("<div class=\"diff-panel\" data-diff-panel=\"calls\">\n");
+    if (d.added_calls.items.len == 0 and d.removed_calls.items.len == 0) {
+        try w.writeAll("<p class=\"muted\">No call edge changes.</p>\n");
+    } else {
+        try w.writeAll("<div class=\"table-wrap\"><table><thead><tr><th>Change</th><th>Caller</th><th>Callee</th><th>Location</th></tr></thead><tbody>\n");
+        for (d.added_calls.items) |c| {
+            try w.writeAll("<tr><td><span class=\"pill green\">+ added</span></td><td class=\"mono\">");
+            try htmlEscape(w, c.caller_name);
+            try w.writeAll("</td><td class=\"mono\">");
+            try htmlEscape(w, c.callee_name);
+            try w.writeAll("</td><td class=\"mono muted\">");
+            try htmlEscape(w, c.caller_file);
+            try w.print(":{d}</td></tr>\n", .{c.line});
+        }
+        for (d.removed_calls.items) |c| {
+            try w.writeAll("<tr><td><span class=\"pill red\">&minus; removed</span></td><td class=\"mono\">");
+            try htmlEscape(w, c.caller_name);
+            try w.writeAll("</td><td class=\"mono\">");
+            try htmlEscape(w, c.callee_name);
+            try w.writeAll("</td><td class=\"mono muted\">");
+            try htmlEscape(w, c.caller_file);
+            try w.print(":{d}</td></tr>\n", .{c.line});
+        }
+        try w.writeAll("</tbody></table></div>\n");
+    }
+    try w.writeAll("</div>\n");
+
+    // Panel 3: Module & file imports diff.
+    try w.writeAll("<div class=\"diff-panel\" data-diff-panel=\"imports\">\n<div class=\"cols\"><div><h3>Module import changes</h3>\n");
+    if (d.added_module_edges.items.len == 0 and d.removed_module_edges.items.len == 0) {
+        try w.writeAll("<p class=\"muted\">No module-level import changes.</p>\n");
+    } else {
+        try w.writeAll("<div class=\"table-wrap\"><table><thead><tr><th>Change</th><th>From module</th><th>To module</th></tr></thead><tbody>\n");
+        for (d.added_module_edges.items) |e| {
+            try w.writeAll("<tr><td><span class=\"pill green\">+ added</span></td><td class=\"mono\">");
+            try htmlEscape(w, e.from);
+            try w.writeAll("</td><td class=\"mono\">");
+            try htmlEscape(w, e.to);
+            try w.writeAll("</td></tr>\n");
+        }
+        for (d.removed_module_edges.items) |e| {
+            try w.writeAll("<tr><td><span class=\"pill red\">&minus; removed</span></td><td class=\"mono\">");
+            try htmlEscape(w, e.from);
+            try w.writeAll("</td><td class=\"mono\">");
+            try htmlEscape(w, e.to);
+            try w.writeAll("</td></tr>\n");
+        }
+        try w.writeAll("</tbody></table></div>\n");
+    }
+    try w.writeAll("</div><div><h3>File import changes</h3>\n");
+    if (d.added_file_edges.items.len == 0 and d.removed_file_edges.items.len == 0) {
+        try w.writeAll("<p class=\"muted\">No file-level import changes.</p>\n");
+    } else {
+        try w.writeAll("<div class=\"table-wrap\"><table><thead><tr><th>Change</th><th>From file</th><th>To file</th></tr></thead><tbody>\n");
+        for (d.added_file_edges.items) |e| {
+            try w.writeAll("<tr><td><span class=\"pill green\">+ added</span></td><td class=\"mono\">");
+            try htmlEscape(w, e.from);
+            try w.writeAll("</td><td class=\"mono\">");
+            try htmlEscape(w, e.to);
+            try w.writeAll("</td></tr>\n");
+        }
+        for (d.removed_file_edges.items) |e| {
+            try w.writeAll("<tr><td><span class=\"pill red\">&minus; removed</span></td><td class=\"mono\">");
+            try htmlEscape(w, e.from);
+            try w.writeAll("</td><td class=\"mono\">");
+            try htmlEscape(w, e.to);
+            try w.writeAll("</td></tr>\n");
+        }
+        try w.writeAll("</tbody></table></div>\n");
+    }
+    try w.writeAll("</div></div>\n");
+    if (d.added_files.items.len > 0 or d.removed_files.items.len > 0) {
+        try w.writeAll("<h3>Files added / removed</h3><div class=\"chain\">");
+        for (d.added_files.items) |f| {
+            try w.writeAll("<span class=\"node mono added\">+ ");
+            try htmlEscape(w, f);
+            try w.writeAll("</span>");
+        }
+        for (d.removed_files.items) |f| {
+            try w.writeAll("<span class=\"node mono removed\">&minus; ");
+            try htmlEscape(w, f);
+            try w.writeAll("</span>");
+        }
+        try w.writeAll("</div>\n");
+    }
+    try w.writeAll("</div>\n");
+
+    // Panel 4: Removed call stacks.
+    try w.writeAll("<div class=\"diff-panel\" data-diff-panel=\"removed\">\n");
+    if (d.removed_stacks.items.len == 0) {
+        try w.writeAll("<p class=\"muted\">No removed call stacks.</p>\n");
+    } else {
+        for (d.removed_stacks.items) |stack| {
+            try w.writeAll("<div class=\"stack-card removed\">\n<div class=\"stack-meta\">");
+            try w.writeAll("<span class=\"pill red\">");
+            try htmlEscape(w, stack.root_file);
+            try w.writeAll("</span></div>\n<div class=\"chain\">");
+            for (stack.nodes, 0..) |node, idx| {
+                if (idx != 0) {
+                    if (node.is_added_edge) {
+                        try w.writeAll("<span class=\"arrow removed\">→×</span>");
+                    } else {
+                        try w.writeAll("<span class=\"arrow\">→</span>");
+                    }
+                }
+                try w.writeAll("<span class=\"node mono");
+                if (node.is_added_fn) try w.writeAll(" removed");
+                try w.writeAll("\" title=\"");
+                try htmlEscape(w, node.file);
+                try w.print(":{d}\">", .{node.line});
+                try htmlEscape(w, node.name);
+                try w.writeAll("</span>");
+            }
+            try w.writeAll("</div></div>\n");
+        }
+    }
+    try w.writeAll("</div>\n</section>\n");
 }
 
 fn writeGraphBlock(w: *std.Io.Writer, io: Io, svg_path: []const u8, rendered: bool) !void {
