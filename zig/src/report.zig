@@ -14,13 +14,13 @@ pub const Paths = struct {
     html: []const u8,
     imports_dot: []const u8,
     imports_svg: []const u8,
-    calls_dot: []const u8,
-    calls_svg: []const u8,
-    fields_dot: []const u8,
-    fields_svg: []const u8,
+    calls_dot: ?[]const u8 = null,
+    calls_svg: ?[]const u8 = null,
+    fields_dot: ?[]const u8 = null,
+    fields_svg: ?[]const u8 = null,
     imports_rendered: bool,
-    calls_rendered: bool,
-    fields_rendered: bool,
+    calls_rendered: bool = false,
+    fields_rendered: bool = false,
 };
 
 pub fn write(
@@ -32,21 +32,24 @@ pub fn write(
 ) !Paths {
     const gpa = model_ptr.gpa;
     try Io.Dir.cwd().createDirPath(io, out_dir);
+    const trimmed_diff = if (diff_opt) |d| !d.full_report else false;
 
     const html_path = try std.Io.Dir.path.join(gpa, &.{ out_dir, "report.html" });
     const imports_dot = try std.Io.Dir.path.join(gpa, &.{ out_dir, "imports.dot" });
     const imports_svg = try std.Io.Dir.path.join(gpa, &.{ out_dir, "imports.svg" });
-    const calls_dot = try std.Io.Dir.path.join(gpa, &.{ out_dir, "calls.dot" });
-    const calls_svg = try std.Io.Dir.path.join(gpa, &.{ out_dir, "calls.svg" });
-    const fields_dot = try std.Io.Dir.path.join(gpa, &.{ out_dir, "fields.dot" });
-    const fields_svg = try std.Io.Dir.path.join(gpa, &.{ out_dir, "fields.svg" });
+    const calls_dot: ?[]const u8 = if (trimmed_diff) null else try std.Io.Dir.path.join(gpa, &.{ out_dir, "calls.dot" });
+    const calls_svg: ?[]const u8 = if (trimmed_diff) null else try std.Io.Dir.path.join(gpa, &.{ out_dir, "calls.svg" });
+    const fields_dot: ?[]const u8 = if (trimmed_diff) null else try std.Io.Dir.path.join(gpa, &.{ out_dir, "fields.dot" });
+    const fields_svg: ?[]const u8 = if (trimmed_diff) null else try std.Io.Dir.path.join(gpa, &.{ out_dir, "fields.svg" });
 
     var hierarchy = try graph.build(model_ptr);
     defer hierarchy.deinit();
 
-    try writeImportDot(model_ptr, &hierarchy, io, imports_dot);
-    try writeCallDot(model_ptr, io, calls_dot);
-    if (model_ptr.config.track_fields) try writeFieldDot(model_ptr, io, fields_dot);
+    try writeImportDot(model_ptr, &hierarchy, io, imports_dot, diff_opt);
+    if (calls_dot) |cd| try writeCallDot(model_ptr, io, cd);
+    if (fields_dot) |fd| {
+        if (model_ptr.config.track_fields) try writeFieldDot(model_ptr, io, fd);
+    }
 
     var layout = graph.Layout.load(gpa, io, imports_dot) catch graph.Layout.empty(gpa);
     defer layout.deinit();
@@ -59,18 +62,35 @@ pub fn write(
     var fields_rendered = false;
     if (with_graphs) {
         imports_rendered = renderSvg(io, imports_dot, imports_svg);
-        calls_rendered = renderSvg(io, calls_dot, calls_svg);
-        if (model_ptr.config.track_fields) fields_rendered = renderSvgEngine(io, "sfdp", fields_dot, fields_svg);
         if (!imports_rendered) std.debug.print("zigdepends: graphviz failed for {s}\n", .{imports_dot});
-        if (!calls_rendered) std.debug.print("zigdepends: graphviz failed for {s}\n", .{calls_dot});
-        if (model_ptr.config.track_fields and !fields_rendered) std.debug.print("zigdepends: graphviz failed for {s}\n", .{fields_dot});
+        if (calls_dot) |cd| {
+            calls_rendered = renderSvg(io, cd, calls_svg.?);
+            if (!calls_rendered) std.debug.print("zigdepends: graphviz failed for {s}\n", .{cd});
+        }
+        if (fields_dot) |fd| {
+            if (model_ptr.config.track_fields) {
+                fields_rendered = renderSvgEngine(io, "sfdp", fd, fields_svg.?);
+                if (!fields_rendered) std.debug.print("zigdepends: graphviz failed for {s}\n", .{fd});
+            }
+        }
     }
 
     var aw = std.Io.Writer.Allocating.init(gpa);
     defer aw.deinit();
     const w = &aw.writer;
 
-    try writeHtml(model_ptr, io, w, calls_svg, fields_svg, imports_rendered, calls_rendered, fields_rendered, payload.written(), diff_opt);
+    try writeHtml(
+        model_ptr,
+        io,
+        w,
+        calls_svg orelse "",
+        fields_svg orelse "",
+        imports_rendered,
+        calls_rendered,
+        fields_rendered,
+        payload.written(),
+        diff_opt,
+    );
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = html_path, .data = aw.written() });
 
     return .{
@@ -117,10 +137,10 @@ fn dotStr(w: *std.Io.Writer, s: []const u8) !void {
     try w.writeByte('"');
 }
 
-fn writeImportDot(model_ptr: *Model, hierarchy: *const graph.Hierarchy, io: Io, path: []const u8) !void {
+fn writeImportDot(model_ptr: *Model, hierarchy: *const graph.Hierarchy, io: Io, path: []const u8, diff_opt: ?*const diff.DiffReport) !void {
     var aw = std.Io.Writer.Allocating.init(model_ptr.gpa);
     defer aw.deinit();
-    try graph.writeDetailed(&aw.writer, model_ptr, hierarchy);
+    try graph.writeDetailed(&aw.writer, model_ptr, hierarchy, diff_opt);
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = aw.written() });
 }
 
@@ -462,6 +482,21 @@ fn writeHtml(
         \\.chain .node.removed{background:#fff1f0;border-color:#d93025;color:#a40e26;text-decoration:line-through}
         \\.chain .arrow.added{color:#1a7f37;font-weight:700}
         \\.chain .arrow.removed{color:#d93025;font-weight:700}
+        \\.diff-tree,.diff-tree ul{list-style:none;margin:0;padding:0}
+        \\.diff-tree ul{margin-left:18px;padding-left:12px;border-left:1px solid var(--line)}
+        \\.diff-tree li{position:relative;margin:4px 0}
+        \\.diff-tree ul>li::before{content:'';position:absolute;left:-12px;top:12px;width:10px;height:1px;background:var(--line)}
+        \\.tree-row{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;padding:2px 0;font-size:12px}
+        \\.tree-row .node{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:2px 7px}
+        \\.tree-row .node.added{background:#f0fff4;border-color:#2da44e;color:#116329;font-weight:600}
+        \\.tree-row .node.removed{background:#fff1f0;border-color:#d93025;color:#a40e26;text-decoration:line-through}
+        \\.tree-row .arrow{color:var(--muted)}
+        \\.tree-row .arrow.added{color:#1a7f37;font-weight:700}
+        \\.tree-row .arrow.removed{color:#d93025;font-weight:700}
+        \\.diff-details{margin-top:12px;border:1px solid var(--line);border-radius:8px;padding:8px 12px;background:var(--panel)}
+        \\.diff-details summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--fg)}
+        \\.mod-edge-group{border:1px solid var(--line);border-radius:8px;padding:8px 12px;margin:8px 0;background:var(--panel)}
+        \\.mod-edge-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;font-weight:600}
         \\@media(max-width:1020px){.graph-stage.has-inspector{grid-template-columns:1fr}}
         \\.graph{border:1px solid var(--line);border-radius:8px;background:#fff;overflow:hidden;padding:0;height:76vh;min-height:440px;position:relative;touch-action:none}
         \\.graph svg{width:100%;height:100%;display:block;cursor:grab;user-select:none}
@@ -485,405 +520,410 @@ fn writeHtml(
     try htmlEscape(w, model_ptr.root);
     try w.writeAll("</p>\n</header>\n<main>\n");
 
-    // Cards.
+    const trimmed_diff = if (diff_opt) |d| !d.full_report else false;
     var source_files: usize = 0;
     var generated_files: usize = 0;
     for (model_ptr.files.items) |file| {
         if (file.generated) generated_files += 1 else source_files += 1;
     }
-    try w.writeAll("<div class=\"cards\">\n");
-    try card(w, "Source files", source_files, false, false);
-    try card(w, "Generated", generated_files, false, false);
-    try card(w, "Functions", model_ptr.fns.items.len, false, false);
-    try card(w, "Function LOC", total_loc, false, false);
-    try w.writeAll("<div class=\"card");
-    if (model_ptr.import_cycles.items.len > 0) try w.writeAll(" hot");
-    try w.writeAll("\"><b>");
-    try w.print("{d}</b><span>{s}</span></div>\n", .{
-        model_ptr.import_cycles.items.len,
-        if (model_ptr.import_cycles.items.len == 1) "import cycle" else "import cycles",
-    });
-    try w.writeAll("<div class=\"card");
-    if (model_ptr.module_cycles.items.len > 0) try w.writeAll(" warn");
-    try w.writeAll("\"><b>");
-    try w.print("{d}</b><span>{s}</span></div>\n", .{
-        model_ptr.module_cycles.items.len,
-        if (model_ptr.module_cycles.items.len == 1) "module cycle" else "module cycles",
-    });
-    try w.writeAll("<div class=\"card");
-    if (model_ptr.call_cycles.items.len > 0) try w.writeAll(" warn");
-    try w.writeAll("\"><b>");
-    try w.print("{d}</b><span>{s}</span></div>\n", .{
-        model_ptr.call_cycles.items.len,
-        if (model_ptr.call_cycles.items.len == 1) "recursion group" else "recursion groups",
-    });
-    try w.writeAll("<div class=\"card warn\"><b>");
-    try w.print("{d:.1}h", .{hours});
-    try w.writeAll("</b><span>debt · ");
-    try w.print("{d:.1}", .{days});
-    try w.writeAll(" dev-days</span></div>\n");
-    try card(w, "Unresolved calls", model_ptr.unresolved_calls, false, false);
-    try w.writeAll("</div>\n");
+    if (!trimmed_diff) {
+        // Cards.
+        try w.writeAll("<div class=\"cards\">\n");
+        try card(w, "Source files", source_files, false, false);
+        try card(w, "Generated", generated_files, false, false);
+        try card(w, "Functions", model_ptr.fns.items.len, false, false);
+        try card(w, "Function LOC", total_loc, false, false);
+        try w.writeAll("<div class=\"card");
+        if (model_ptr.import_cycles.items.len > 0) try w.writeAll(" hot");
+        try w.writeAll("\"><b>");
+        try w.print("{d}</b><span>{s}</span></div>\n", .{
+            model_ptr.import_cycles.items.len,
+            if (model_ptr.import_cycles.items.len == 1) "import cycle" else "import cycles",
+        });
+        try w.writeAll("<div class=\"card");
+        if (model_ptr.module_cycles.items.len > 0) try w.writeAll(" warn");
+        try w.writeAll("\"><b>");
+        try w.print("{d}</b><span>{s}</span></div>\n", .{
+            model_ptr.module_cycles.items.len,
+            if (model_ptr.module_cycles.items.len == 1) "module cycle" else "module cycles",
+        });
+        try w.writeAll("<div class=\"card");
+        if (model_ptr.call_cycles.items.len > 0) try w.writeAll(" warn");
+        try w.writeAll("\"><b>");
+        try w.print("{d}</b><span>{s}</span></div>\n", .{
+            model_ptr.call_cycles.items.len,
+            if (model_ptr.call_cycles.items.len == 1) "recursion group" else "recursion groups",
+        });
+        try w.writeAll("<div class=\"card warn\"><b>");
+        try w.print("{d:.1}h", .{hours});
+        try w.writeAll("</b><span>debt · ");
+        try w.print("{d:.1}", .{days});
+        try w.writeAll(" dev-days</span></div>\n");
+        try card(w, "Unresolved calls", model_ptr.unresolved_calls, false, false);
+        try w.writeAll("</div>\n");
+    }
 
     if (diff_opt) |d| {
-        try writeDiffSection(w, d);
+        try writeDiffSection(w, model_ptr.gpa, d);
     }
 
-    // Capabilities.
-    if (model_ptr.config.track_capabilities) {
-        var direct_alloc: u32 = 0;
-        var direct_io: u32 = 0;
-        var inherited_caps: u32 = 0;
-        var pure: u32 = 0;
-        var hidden: u32 = 0;
-        var debug_prints: u32 = 0;
-        for (model_ptr.fns.items) |f| {
-            if (f.sig_allocator or f.direct_allocator) direct_alloc += 1;
-            if (f.sig_io or f.direct_io) direct_io += 1;
-            if (f.inherited_allocator or f.inherited_io) inherited_caps += 1;
-            if (!f.needs_allocator and !f.needs_io) pure += 1;
-            if ((f.needs_allocator and f.alloc_source == .inherited) or
-                (f.needs_io and f.io_source == .inherited)) hidden += 1;
-            if (f.debug_io) debug_prints += 1;
-        }
+    if (!trimmed_diff) {
+        // Capabilities.
+        if (model_ptr.config.track_capabilities) {
+            var direct_alloc: u32 = 0;
+            var direct_io: u32 = 0;
+            var inherited_caps: u32 = 0;
+            var pure: u32 = 0;
+            var hidden: u32 = 0;
+            var debug_prints: u32 = 0;
+            for (model_ptr.fns.items) |f| {
+                if (f.sig_allocator or f.direct_allocator) direct_alloc += 1;
+                if (f.sig_io or f.direct_io) direct_io += 1;
+                if (f.inherited_allocator or f.inherited_io) inherited_caps += 1;
+                if (!f.needs_allocator and !f.needs_io) pure += 1;
+                if ((f.needs_allocator and f.alloc_source == .inherited) or
+                    (f.needs_io and f.io_source == .inherited)) hidden += 1;
+                if (f.debug_io) debug_prints += 1;
+            }
 
-        try w.writeAll("<section><h2>Capabilities</h2>\n");
-        try w.writeAll("<p class=\"muted\">Direct requirements come from signatures and allocator/Io calls; inherited requirements are propagated through the call graph (callee → caller). Debug prints are tracked separately and only count as Io with <code>--debug-io</code>.</p>\n");
-        try w.writeAll("<div class=\"cards\">\n");
-        try card(w, "Direct allocator", direct_alloc, false, false);
-        try card(w, "Direct Io", direct_io, false, false);
-        try card(w, "Inherited", inherited_caps, false, false);
-        try card(w, "Pure", pure, false, false);
-        try card(w, "Unattributed", hidden, false, true);
-        try card(w, "Debug prints", debug_prints, false, false);
-        try w.writeAll("</div>\n");
+            try w.writeAll("<section><h2>Capabilities</h2>\n");
+            try w.writeAll("<p class=\"muted\">Direct requirements come from signatures and allocator/Io calls; inherited requirements are propagated through the call graph (callee → caller). Debug prints are tracked separately and only count as Io with <code>--debug-io</code>.</p>\n");
+            try w.writeAll("<div class=\"cards\">\n");
+            try card(w, "Direct allocator", direct_alloc, false, false);
+            try card(w, "Direct Io", direct_io, false, false);
+            try card(w, "Inherited", inherited_caps, false, false);
+            try card(w, "Pure", pure, false, false);
+            try card(w, "Unattributed", hidden, false, true);
+            try card(w, "Debug prints", debug_prints, false, false);
+            try w.writeAll("</div>\n");
 
-        try w.writeAll("<div class=\"cols\"><div><h3>Entry points</h3>\n");
-        if (model_ptr.chains.items.len == 0) {
-            try w.writeAll("<p class=\"muted\">No entry points detected.</p>\n");
-        } else {
-            for (model_ptr.chains.items) |chain| {
-                const f = model_ptr.fns.items[chain.root];
-                try w.writeAll("<div class=\"chain\"><span class=\"node mono\">");
-                try htmlEscape(w, model_ptr.fileLabel(f.file));
-                try w.writeAll(" / ");
+            try w.writeAll("<div class=\"cols\"><div><h3>Entry points</h3>\n");
+            if (model_ptr.chains.items.len == 0) {
+                try w.writeAll("<p class=\"muted\">No entry points detected.</p>\n");
+            } else {
+                for (model_ptr.chains.items) |chain| {
+                    const f = model_ptr.fns.items[chain.root];
+                    try w.writeAll("<div class=\"chain\"><span class=\"node mono\">");
+                    try htmlEscape(w, model_ptr.fileLabel(f.file));
+                    try w.writeAll(" / ");
+                    try htmlEscape(w, f.name);
+                    try w.writeAll("</span>");
+                    try capabilityPills(w, f);
+                    try w.writeAll("</div>\n");
+                }
+            }
+            try w.writeAll("</div><div><h3>Unattributed requirements</h3>\n");
+            if (hidden == 0) {
+                try w.writeAll("<p class=\"muted\">None. Every inherited requirement has a visible parameter, field, or local source.</p>\n");
+            } else {
+                try w.writeAll("<p class=\"muted\">Needs allocator/Io through calls, but the source is not a direct parameter, known field, or local. This is an analysis gap, not a Zig runtime feature — check context structs, nested fields, generics, and external types.</p>\n");
+                var hidden_shown: u32 = 0;
+                for (model_ptr.fns.items, 0..) |f, idx| {
+                    if (hidden_shown >= 40) break;
+                    const alloc_hidden = f.needs_allocator and f.alloc_source == .inherited;
+                    const io_hidden = f.needs_io and f.io_source == .inherited;
+                    if (!alloc_hidden and !io_hidden) continue;
+                    hidden_shown += 1;
+                    try w.writeAll("<div class=\"chain\"><span class=\"mono\">");
+                    try htmlEscape(w, f.name);
+                    try w.writeAll("</span><span class=\"muted mono\">");
+                    try htmlEscape(w, model_ptr.fileLabel(f.file));
+                    try w.print(":{d}", .{f.line});
+                    try w.writeAll("</span>");
+                    if (alloc_hidden) try w.writeAll("<span class=\"pill blue\">alloc*</span>");
+                    if (io_hidden) try w.writeAll("<span class=\"pill orange\">io*</span>");
+                    try w.writeAll("</div>\n");
+                    _ = idx;
+                }
+            }
+            try w.writeAll("</div></div>\n");
+
+            // Capability table, highest debt first.
+            try w.writeAll("<h3>Functions with requirements</h3>\n<div class=\"table-wrap\"><table><thead><tr><th>Function</th><th>Location</th><th>Allocator</th><th>Io</th><th>Source</th></tr></thead><tbody>\n");
+            var cap_order = try model_ptr.gpa.alloc(u32, model_ptr.fns.items.len);
+            for (0..cap_order.len) |idx| cap_order[idx] = @intCast(idx);
+            mem.sort(u32, cap_order, model_ptr, lessDebt);
+            var cap_shown: usize = 0;
+            for (cap_order) |fn_idx| {
+                const f = model_ptr.fns.items[fn_idx];
+                if (!f.needs_allocator and !f.needs_io) continue;
+                if (cap_shown >= 250) break;
+                cap_shown += 1;
+                try w.writeAll("<tr><td class=\"mono\">");
                 try htmlEscape(w, f.name);
-                try w.writeAll("</span>");
-                try capabilityPills(w, f);
-                try w.writeAll("</div>\n");
-            }
-        }
-        try w.writeAll("</div><div><h3>Unattributed requirements</h3>\n");
-        if (hidden == 0) {
-            try w.writeAll("<p class=\"muted\">None. Every inherited requirement has a visible parameter, field, or local source.</p>\n");
-        } else {
-            try w.writeAll("<p class=\"muted\">Needs allocator/Io through calls, but the source is not a direct parameter, known field, or local. This is an analysis gap, not a Zig runtime feature — check context structs, nested fields, generics, and external types.</p>\n");
-            var hidden_shown: u32 = 0;
-            for (model_ptr.fns.items, 0..) |f, idx| {
-                if (hidden_shown >= 40) break;
-                const alloc_hidden = f.needs_allocator and f.alloc_source == .inherited;
-                const io_hidden = f.needs_io and f.io_source == .inherited;
-                if (!alloc_hidden and !io_hidden) continue;
-                hidden_shown += 1;
-                try w.writeAll("<div class=\"chain\"><span class=\"mono\">");
-                try htmlEscape(w, f.name);
-                try w.writeAll("</span><span class=\"muted mono\">");
+                try w.writeAll("</td><td class=\"mono muted\">");
                 try htmlEscape(w, model_ptr.fileLabel(f.file));
-                try w.print(":{d}", .{f.line});
-                try w.writeAll("</span>");
-                if (alloc_hidden) try w.writeAll("<span class=\"pill blue\">alloc*</span>");
-                if (io_hidden) try w.writeAll("<span class=\"pill orange\">io*</span>");
-                try w.writeAll("</div>\n");
-                _ = idx;
+                try w.print(":{d}</td><td>", .{f.line});
+                try capabilityCell(w, f, true);
+                try w.writeAll("</td><td>");
+                try capabilityCell(w, f, false);
+                try w.writeAll("</td><td class=\"muted\">");
+                var wrote_source = false;
+                if (f.needs_allocator) {
+                    try htmlEscape(w, sourceLabel(f.alloc_source));
+                    wrote_source = true;
+                }
+                if (f.needs_io) {
+                    if (wrote_source) try w.writeAll(" / ");
+                    try htmlEscape(w, sourceLabel(f.io_source));
+                    wrote_source = true;
+                }
+                if (!wrote_source) try w.writeAll("<span class=\"muted\">—</span>");
+                try w.writeAll("</td></tr>\n");
             }
-        }
-        try w.writeAll("</div></div>\n");
-
-        // Capability table, highest debt first.
-        try w.writeAll("<h3>Functions with requirements</h3>\n<div class=\"table-wrap\"><table><thead><tr><th>Function</th><th>Location</th><th>Allocator</th><th>Io</th><th>Source</th></tr></thead><tbody>\n");
-        var cap_order = try model_ptr.gpa.alloc(u32, model_ptr.fns.items.len);
-        for (0..cap_order.len) |idx| cap_order[idx] = @intCast(idx);
-        mem.sort(u32, cap_order, model_ptr, lessDebt);
-        var cap_shown: usize = 0;
-        for (cap_order) |fn_idx| {
-            const f = model_ptr.fns.items[fn_idx];
-            if (!f.needs_allocator and !f.needs_io) continue;
-            if (cap_shown >= 250) break;
-            cap_shown += 1;
-            try w.writeAll("<tr><td class=\"mono\">");
-            try htmlEscape(w, f.name);
-            try w.writeAll("</td><td class=\"mono muted\">");
-            try htmlEscape(w, model_ptr.fileLabel(f.file));
-            try w.print(":{d}</td><td>", .{f.line});
-            try capabilityCell(w, f, true);
-            try w.writeAll("</td><td>");
-            try capabilityCell(w, f, false);
-            try w.writeAll("</td><td class=\"muted\">");
-            var wrote_source = false;
-            if (f.needs_allocator) {
-                try htmlEscape(w, sourceLabel(f.alloc_source));
-                wrote_source = true;
-            }
-            if (f.needs_io) {
-                if (wrote_source) try w.writeAll(" / ");
-                try htmlEscape(w, sourceLabel(f.io_source));
-                wrote_source = true;
-            }
-            if (!wrote_source) try w.writeAll("<span class=\"muted\">—</span>");
-            try w.writeAll("</td></tr>\n");
-        }
-        if (cap_shown == 0) try w.writeAll("<tr><td colspan=\"5\" class=\"muted\">No functions require allocator or Io.</td></tr>\n");
-        try w.writeAll("</tbody></table></div></section>\n");
-    }
-
-    if (model_ptr.config.track_fields) {
-        var allocator_types: u32 = 0;
-        var io_types: u32 = 0;
-        var pointer_types: u32 = 0;
-        var no_deinit: u32 = 0;
-        for (model_ptr.types.items) |t| {
-            var has_alloc_field = false;
-            var has_io_field = false;
-            var has_pointer = false;
-            for (t.fields.items) |field_id| {
-                const field = model_ptr.fields.items[field_id];
-                if (field.is_allocator) has_alloc_field = true;
-                if (field.is_io) has_io_field = true;
-                if (field.is_pointer or field.is_slice) has_pointer = true;
-            }
-            if (has_alloc_field) allocator_types += 1;
-            if (has_io_field) io_types += 1;
-            if (has_pointer) pointer_types += 1;
-            if ((has_alloc_field or has_io_field) and !t.has_deinit) no_deinit += 1;
+            if (cap_shown == 0) try w.writeAll("<tr><td colspan=\"5\" class=\"muted\">No functions require allocator or Io.</td></tr>\n");
+            try w.writeAll("</tbody></table></div></section>\n");
         }
 
-        try w.writeAll("<section><h2>Object ownership &amp; field access</h2>\n");
-        try w.writeAll("<p class=\"muted\">Field access is resolved through <code>self</code>, typed parameters/locals, and nested fields. Ownership markers are signals, not verification: allocator/Io fields, pointer/slice fields, and init/deinit candidates.</p>\n");
-        try w.writeAll("<div class=\"cards\">\n");
-        try card(w, "Types", model_ptr.types.items.len, false, false);
-        try card(w, "Fields", model_ptr.fields.items.len, false, false);
-        try card(w, "Field accesses", model_ptr.field_accesses.items.len, false, false);
-        try card(w, "Allocator types", allocator_types, false, false);
-        try card(w, "Io types", io_types, false, false);
-        try card(w, "No deinit", no_deinit, false, true);
-        try w.writeAll("</div>\n");
-
-        // Ownership signals.
-        if (no_deinit > 0) {
-            try w.writeAll("<h3>Ownership signals</h3><p class=\"muted\">Types with an allocator/Io field but no detected <code>deinit</code>/<code>destroy</code>/<code>free</code> method.</p><div class=\"chain\">\n");
-            var shown_signals: u32 = 0;
+        if (model_ptr.config.track_fields) {
+            var allocator_types: u32 = 0;
+            var io_types: u32 = 0;
+            var pointer_types: u32 = 0;
+            var no_deinit: u32 = 0;
             for (model_ptr.types.items) |t| {
-                if (shown_signals >= 30) break;
                 var has_alloc_field = false;
                 var has_io_field = false;
+                var has_pointer = false;
                 for (t.fields.items) |field_id| {
                     const field = model_ptr.fields.items[field_id];
                     if (field.is_allocator) has_alloc_field = true;
                     if (field.is_io) has_io_field = true;
+                    if (field.is_pointer or field.is_slice) has_pointer = true;
                 }
-                if (!(has_alloc_field or has_io_field) or t.has_deinit) continue;
-                shown_signals += 1;
-                try w.writeAll("<span class=\"node mono\">");
-                try htmlEscape(w, t.name);
-                try w.writeAll(" <span class=\"muted\">");
-                try htmlEscape(w, model_ptr.fileLabel(t.file));
-                try w.print(":{d}</span></span>", .{t.line});
+                if (has_alloc_field) allocator_types += 1;
+                if (has_io_field) io_types += 1;
+                if (has_pointer) pointer_types += 1;
+                if ((has_alloc_field or has_io_field) and !t.has_deinit) no_deinit += 1;
             }
+
+            try w.writeAll("<section><h2>Object ownership &amp; field access</h2>\n");
+            try w.writeAll("<p class=\"muted\">Field access is resolved through <code>self</code>, typed parameters/locals, and nested fields. Ownership markers are signals, not verification: allocator/Io fields, pointer/slice fields, and init/deinit candidates.</p>\n");
+            try w.writeAll("<div class=\"cards\">\n");
+            try card(w, "Types", model_ptr.types.items.len, false, false);
+            try card(w, "Fields", model_ptr.fields.items.len, false, false);
+            try card(w, "Field accesses", model_ptr.field_accesses.items.len, false, false);
+            try card(w, "Allocator types", allocator_types, false, false);
+            try card(w, "Io types", io_types, false, false);
+            try card(w, "No deinit", no_deinit, false, true);
             try w.writeAll("</div>\n");
-        }
 
-        // Type table.
-        try w.writeAll("<h3>Types</h3><div class=\"table-wrap\"><table><thead><tr><th>Type</th><th>Location</th><th data-sort=\"num\">Fields</th><th data-sort=\"num\">Reads</th><th data-sort=\"num\">Writes</th><th>Lifecycle</th></tr></thead><tbody>\n");
-        for (model_ptr.types.items) |t| {
-            var reads: u32 = 0;
-            var writes: u32 = 0;
-            var has_alloc_field = false;
-            var has_io_field = false;
-            var has_pointer = false;
-            for (t.fields.items) |field_id| {
-                const field = model_ptr.fields.items[field_id];
-                reads += field.reads;
-                writes += field.writes;
-                if (field.is_allocator) has_alloc_field = true;
-                if (field.is_io) has_io_field = true;
-                if (field.is_pointer or field.is_slice) has_pointer = true;
+            // Ownership signals.
+            if (no_deinit > 0) {
+                try w.writeAll("<h3>Ownership signals</h3><p class=\"muted\">Types with an allocator/Io field but no detected <code>deinit</code>/<code>destroy</code>/<code>free</code> method.</p><div class=\"chain\">\n");
+                var shown_signals: u32 = 0;
+                for (model_ptr.types.items) |t| {
+                    if (shown_signals >= 30) break;
+                    var has_alloc_field = false;
+                    var has_io_field = false;
+                    for (t.fields.items) |field_id| {
+                        const field = model_ptr.fields.items[field_id];
+                        if (field.is_allocator) has_alloc_field = true;
+                        if (field.is_io) has_io_field = true;
+                    }
+                    if (!(has_alloc_field or has_io_field) or t.has_deinit) continue;
+                    shown_signals += 1;
+                    try w.writeAll("<span class=\"node mono\">");
+                    try htmlEscape(w, t.name);
+                    try w.writeAll(" <span class=\"muted\">");
+                    try htmlEscape(w, model_ptr.fileLabel(t.file));
+                    try w.print(":{d}</span></span>", .{t.line});
+                }
+                try w.writeAll("</div>\n");
             }
-            try w.writeAll("<tr><td class=\"mono\">");
-            try htmlEscape(w, t.name);
+
+            // Type table.
+            try w.writeAll("<h3>Types</h3><div class=\"table-wrap\"><table><thead><tr><th>Type</th><th>Location</th><th data-sort=\"num\">Fields</th><th data-sort=\"num\">Reads</th><th data-sort=\"num\">Writes</th><th>Lifecycle</th></tr></thead><tbody>\n");
+            for (model_ptr.types.items) |t| {
+                var reads: u32 = 0;
+                var writes: u32 = 0;
+                var has_alloc_field = false;
+                var has_io_field = false;
+                var has_pointer = false;
+                for (t.fields.items) |field_id| {
+                    const field = model_ptr.fields.items[field_id];
+                    reads += field.reads;
+                    writes += field.writes;
+                    if (field.is_allocator) has_alloc_field = true;
+                    if (field.is_io) has_io_field = true;
+                    if (field.is_pointer or field.is_slice) has_pointer = true;
+                }
+                try w.writeAll("<tr><td class=\"mono\">");
+                try htmlEscape(w, t.name);
+                try w.writeAll("</td><td class=\"mono muted\">");
+                try htmlEscape(w, model_ptr.fileLabel(t.file));
+                try w.print(":{d}</td><td>{d}</td><td>{d}</td><td>{d}</td><td>", .{ t.line, t.fields.items.len, reads, writes });
+                if (t.has_init) try w.writeAll("<span class=\"pill green\">init</span>");
+                if (t.has_deinit) try w.writeAll("<span class=\"pill purple\">deinit</span>");
+                if (has_alloc_field) try w.writeAll("<span class=\"pill blue\">alloc field</span>");
+                if (has_io_field) try w.writeAll("<span class=\"pill orange\">io field</span>");
+                if (has_pointer) try w.writeAll("<span class=\"pill\">pointer/slice</span>");
+                try w.writeAll("</td></tr>\n");
+            }
+            try w.writeAll("</tbody></table></div>\n");
+
+            // Top fields.
+            var field_order = try model_ptr.gpa.alloc(u32, model_ptr.fields.items.len);
+            for (0..field_order.len) |i| field_order[i] = @intCast(i);
+            mem.sort(u32, field_order, model_ptr, lessFieldActivity);
+            try w.writeAll("<h3>Most accessed fields</h3><div class=\"table-wrap\"><table><thead><tr><th>Field</th><th>Type</th><th data-sort=\"num\">Reads</th><th data-sort=\"num\">Writes</th><th>Shape</th></tr></thead><tbody>\n");
+            var field_shown: usize = 0;
+            for (field_order) |field_id| {
+                const field = model_ptr.fields.items[field_id];
+                if (field.reads + field.writes == 0) break;
+                if (field_shown >= 100) break;
+                field_shown += 1;
+                try w.writeAll("<tr><td class=\"mono\">");
+                try htmlEscape(w, field.name);
+                try w.writeAll("</td><td class=\"mono muted\">");
+                try htmlEscape(w, field.container);
+                try w.print("</td><td>{d}</td><td>{d}</td><td>", .{ field.reads, field.writes });
+                if (field.is_allocator) try w.writeAll("<span class=\"pill blue\">allocator</span>");
+                if (field.is_io) try w.writeAll("<span class=\"pill orange\">io</span>");
+                if (field.is_pointer) try w.writeAll("<span class=\"pill\">pointer</span>");
+                if (field.is_slice) try w.writeAll("<span class=\"pill\">slice</span>");
+                try w.writeAll("</td></tr>\n");
+            }
+            if (field_shown == 0) try w.writeAll("<tr><td colspan=\"5\" class=\"muted\">No resolved field accesses.</td></tr>\n");
+            try w.writeAll("</tbody></table></div>\n");
+
+            try w.writeAll("<h3>Field access graph</h3><p class=\"graph-links\"><a href=\"fields.svg\">fields.svg</a><a href=\"fields.dot\">fields.dot</a></p>\n<p class=\"muted\">Blue = read, red = write, purple = read+write. Types with allocator/Io fields are green.</p>\n");
+            try writeGraphBlock(w, io, fields_svg, fields_rendered);
+            try w.writeAll("</section>\n");
+        }
+
+        // Debt table.
+        try w.writeAll("<section><h2>Technical debt</h2>\n");
+        try w.print("<p class=\"muted\">Findings estimate: {d} minutes total — {d} zlint, {d} project. Assumes 6 productive hours per dev-day.</p>\n", .{
+            model_ptr.total_debt,
+            model_ptr.zlint_debt,
+            model_ptr.project_debt,
+        });
+        try w.writeAll("<div class=\"toolbar\"><input type=\"search\" id=\"debt-filter\" placeholder=\"filter functions…\"><span class=\"muted\">Click a header to sort. Showing up to 250 highest-debt functions.</span></div>\n");
+        try w.writeAll("<div class=\"table-wrap\"><table id=\"debt-table\"><thead><tr><th data-sort=\"num\">Score</th><th>Function</th><th>Location</th><th data-sort=\"num\">LOC</th><th data-sort=\"num\">Cx</th><th data-sort=\"num\">Nest</th><th data-sort=\"num\">Params</th><th>Flags</th></tr></thead><tbody>\n");
+
+        var order = try model_ptr.gpa.alloc(u32, model_ptr.fns.items.len);
+        for (0..order.len) |i| order[i] = @intCast(i);
+        mem.sort(u32, order, model_ptr, lessDebt);
+        var shown: usize = 0;
+        for (order) |fn_idx| {
+            const f = model_ptr.fns.items[fn_idx];
+            if (f.debt_min < s.min_debt) continue;
+            if (f.debt_min == 0 and shown >= 40) break;
+            if (shown >= 250) break;
+            shown += 1;
+            try w.writeAll("<tr><td class=\"score");
+            if (f.debt_min >= 120) try w.writeAll(" red") else if (f.debt_min >= 60) try w.writeAll(" orange");
+            try w.print("\">{d}</td><td class=\"mono\">", .{f.debt_min});
+            try htmlEscape(w, f.name);
             try w.writeAll("</td><td class=\"mono muted\">");
-            try htmlEscape(w, model_ptr.fileLabel(t.file));
-            try w.print(":{d}</td><td>{d}</td><td>{d}</td><td>{d}</td><td>", .{ t.line, t.fields.items.len, reads, writes });
-            if (t.has_init) try w.writeAll("<span class=\"pill green\">init</span>");
-            if (t.has_deinit) try w.writeAll("<span class=\"pill purple\">deinit</span>");
-            if (has_alloc_field) try w.writeAll("<span class=\"pill blue\">alloc field</span>");
-            if (has_io_field) try w.writeAll("<span class=\"pill orange\">io field</span>");
-            if (has_pointer) try w.writeAll("<span class=\"pill\">pointer/slice</span>");
+            try htmlEscape(w, model_ptr.fileLabel(f.file));
+            try w.print(":{d}</td><td>{d}</td><td>{d}</td><td>{d}</td><td>{d}</td><td>", .{
+                f.line,
+                f.loc,
+                f.complexity,
+                f.nesting,
+                f.params,
+            });
+            if (f.in_call_cycle) try w.writeAll("<span class=\"pill red\">call cycle</span>");
+            if (model_ptr.config.track_capabilities) try capabilityPills(w, f);
+            if (f.is_pub) try w.writeAll("<span class=\"pill purple\">pub</span>");
             try w.writeAll("</td></tr>\n");
         }
-        try w.writeAll("</tbody></table></div>\n");
+        if (shown == 0) try w.writeAll("<tr><td colspan=\"8\" class=\"muted\">No debt above the current threshold.</td></tr>\n");
+        try w.writeAll("</tbody></table></div></section>\n");
 
-        // Top fields.
-        var field_order = try model_ptr.gpa.alloc(u32, model_ptr.fields.items.len);
-        for (0..field_order.len) |i| field_order[i] = @intCast(i);
-        mem.sort(u32, field_order, model_ptr, lessFieldActivity);
-        try w.writeAll("<h3>Most accessed fields</h3><div class=\"table-wrap\"><table><thead><tr><th>Field</th><th>Type</th><th data-sort=\"num\">Reads</th><th data-sort=\"num\">Writes</th><th>Shape</th></tr></thead><tbody>\n");
-        var field_shown: usize = 0;
-        for (field_order) |field_id| {
-            const field = model_ptr.fields.items[field_id];
-            if (field.reads + field.writes == 0) break;
-            if (field_shown >= 100) break;
-            field_shown += 1;
-            try w.writeAll("<tr><td class=\"mono\">");
-            try htmlEscape(w, field.name);
-            try w.writeAll("</td><td class=\"mono muted\">");
-            try htmlEscape(w, field.container);
-            try w.print("</td><td>{d}</td><td>{d}</td><td>", .{ field.reads, field.writes });
-            if (field.is_allocator) try w.writeAll("<span class=\"pill blue\">allocator</span>");
-            if (field.is_io) try w.writeAll("<span class=\"pill orange\">io</span>");
-            if (field.is_pointer) try w.writeAll("<span class=\"pill\">pointer</span>");
-            if (field.is_slice) try w.writeAll("<span class=\"pill\">slice</span>");
-            try w.writeAll("</td></tr>\n");
+        try writeFindings(model_ptr, w);
+
+        // Cycles.
+        try w.writeAll("<section><h2>Circular references</h2>\n<p class=\"muted\">Import cycles usually indicate architectural coupling. Module cycles aggregate imports between top-level facades and are advisory debt, not a hard gate. Call cycles are recursion; self-recursion is normal, mutual recursion is worth reviewing.</p>\n<div class=\"cols\"><div><h3>Import cycles</h3>\n");
+        if (model_ptr.import_cycles.items.len == 0) {
+            try w.writeAll("<p class=\"muted\">None found.</p>\n");
+        } else {
+            for (model_ptr.import_cycles.items, 0..) |cycle, i| {
+                try w.writeAll("<div class=\"cycle import\"><strong>Import cycle ");
+                try w.print("{d}</strong> <span class=\"muted\">({d} {s})</span><br>", .{ i + 1, cycle.nodes.len, plural(cycle.nodes.len, "file", "files") });
+                for (cycle.nodes, 0..) |file_idx, j| {
+                    if (j != 0) try w.writeAll(", ");
+                    try w.writeAll("<span class=\"mono\">");
+                    try htmlEscape(w, model_ptr.fileLabel(file_idx));
+                    try w.writeAll("</span>");
+                }
+                try w.writeAll("</div>\n");
+            }
         }
-        if (field_shown == 0) try w.writeAll("<tr><td colspan=\"5\" class=\"muted\">No resolved field accesses.</td></tr>\n");
-        try w.writeAll("</tbody></table></div>\n");
+        try w.writeAll("<h3>Module cycles</h3>\n");
+        if (model_ptr.module_cycles.items.len == 0) {
+            try w.writeAll("<p class=\"muted\">None found.</p>\n");
+        } else {
+            for (model_ptr.module_cycles.items, 0..) |cycle, i| {
+                try w.writeAll("<div class=\"cycle import\"><strong>Module cycle ");
+                try w.print("{d}</strong> <span class=\"muted\">({d} {s})</span><br>", .{ i + 1, cycle.modules.len, plural(cycle.modules.len, "module", "modules") });
+                for (cycle.modules, 0..) |module_path, j| {
+                    if (j != 0) try w.writeAll(", ");
+                    try w.writeAll("<span class=\"mono\">");
+                    try htmlEscape(w, module_path);
+                    try w.writeAll("</span>");
+                }
+                try w.writeAll(" <span class=\"muted mono\">");
+                try htmlEscape(w, cycle.path);
+                if (cycle.line > 0) try w.print(":{d}", .{cycle.line});
+                try w.writeAll("</span></div>\n");
+            }
+        }
+        try w.writeAll("</div><div><h3>Call cycles</h3>\n");
+        if (model_ptr.call_cycles.items.len == 0) {
+            try w.writeAll("<p class=\"muted\">None found.</p>\n");
+        } else {
+            for (model_ptr.call_cycles.items, 0..) |cycle, i| {
+                try w.writeAll("<div class=\"cycle\"><strong>");
+                if (cycle.nodes.len == 1) {
+                    try w.writeAll("Self-recursion");
+                } else {
+                    try w.writeAll("Mutual recursion");
+                }
+                try w.writeAll(" ");
+                try w.print("{d}</strong> <span class=\"muted\">({d} {s})</span><br>", .{ i + 1, cycle.nodes.len, plural(cycle.nodes.len, "function", "functions") });
+                for (cycle.nodes, 0..) |fn_idx, j| {
+                    const f = model_ptr.fns.items[fn_idx];
+                    if (j != 0) try w.writeAll(", ");
+                    try w.writeAll("<span class=\"mono\">");
+                    try htmlEscape(w, f.name);
+                    try w.writeAll("</span> <span class=\"muted mono\">");
+                    try htmlEscape(w, model_ptr.fileLabel(f.file));
+                    try w.print(":{d}", .{f.line});
+                    try w.writeAll("</span>");
+                }
+                try w.writeAll("</div>\n");
+            }
+        }
+        try w.writeAll("</div></div></section>\n");
 
-        try w.writeAll("<h3>Field access graph</h3><p class=\"graph-links\"><a href=\"fields.svg\">fields.svg</a><a href=\"fields.dot\">fields.dot</a></p>\n<p class=\"muted\">Blue = read, red = write, purple = read+write. Types with allocator/Io fields are green.</p>\n");
-        try writeGraphBlock(w, io, fields_svg, fields_rendered);
+        // Chains.
+        try w.writeAll("<section><h2>Call stacks</h2>\n");
+        if (model_ptr.chains.items.len == 0) {
+            try w.writeAll("<p class=\"muted\">No entry points found (looked for <code>main</code>, then pub functions with no callers).</p>\n");
+        } else {
+            try w.writeAll("<p class=\"muted\">Longest simple call chains from entry points. Static resolution only; dynamic calls are omitted.</p>\n");
+            for (model_ptr.chains.items) |chain| {
+                const root = model_ptr.fns.items[chain.root];
+                try w.writeAll("<div class=\"chain\"><span class=\"pill purple\">");
+                try htmlEscape(w, model_ptr.fileLabel(root.file));
+                try w.writeAll("</span>");
+                for (chain.nodes, 0..) |fn_idx, i| {
+                    if (i != 0) try w.writeAll("<span class=\"arrow\">→</span>");
+                    const f = model_ptr.fns.items[fn_idx];
+                    try w.writeAll("<span class=\"node mono\" title=\"");
+                    try htmlEscape(w, model_ptr.fileLabel(f.file));
+                    try w.print(":{d}", .{f.line});
+                    try w.writeAll("\">");
+                    try htmlEscape(w, f.name);
+                    try w.writeAll("</span>");
+                }
+                try w.print("<span class=\"muted\">({d} calls deep)</span></div>\n", .{chain.nodes.len - 1});
+            }
+        }
         try w.writeAll("</section>\n");
     }
-
-    // Debt table.
-    try w.writeAll("<section><h2>Technical debt</h2>\n");
-    try w.print("<p class=\"muted\">Findings estimate: {d} minutes total — {d} zlint, {d} project. Assumes 6 productive hours per dev-day.</p>\n", .{
-        model_ptr.total_debt,
-        model_ptr.zlint_debt,
-        model_ptr.project_debt,
-    });
-    try w.writeAll("<div class=\"toolbar\"><input type=\"search\" id=\"debt-filter\" placeholder=\"filter functions…\"><span class=\"muted\">Click a header to sort. Showing up to 250 highest-debt functions.</span></div>\n");
-    try w.writeAll("<div class=\"table-wrap\"><table id=\"debt-table\"><thead><tr><th data-sort=\"num\">Score</th><th>Function</th><th>Location</th><th data-sort=\"num\">LOC</th><th data-sort=\"num\">Cx</th><th data-sort=\"num\">Nest</th><th data-sort=\"num\">Params</th><th>Flags</th></tr></thead><tbody>\n");
-
-    var order = try model_ptr.gpa.alloc(u32, model_ptr.fns.items.len);
-    for (0..order.len) |i| order[i] = @intCast(i);
-    mem.sort(u32, order, model_ptr, lessDebt);
-    var shown: usize = 0;
-    for (order) |fn_idx| {
-        const f = model_ptr.fns.items[fn_idx];
-        if (f.debt_min < s.min_debt) continue;
-        if (f.debt_min == 0 and shown >= 40) break;
-        if (shown >= 250) break;
-        shown += 1;
-        try w.writeAll("<tr><td class=\"score");
-        if (f.debt_min >= 120) try w.writeAll(" red") else if (f.debt_min >= 60) try w.writeAll(" orange");
-        try w.print("\">{d}</td><td class=\"mono\">", .{f.debt_min});
-        try htmlEscape(w, f.name);
-        try w.writeAll("</td><td class=\"mono muted\">");
-        try htmlEscape(w, model_ptr.fileLabel(f.file));
-        try w.print(":{d}</td><td>{d}</td><td>{d}</td><td>{d}</td><td>{d}</td><td>", .{
-            f.line,
-            f.loc,
-            f.complexity,
-            f.nesting,
-            f.params,
-        });
-        if (f.in_call_cycle) try w.writeAll("<span class=\"pill red\">call cycle</span>");
-        if (model_ptr.config.track_capabilities) try capabilityPills(w, f);
-        if (f.is_pub) try w.writeAll("<span class=\"pill purple\">pub</span>");
-        try w.writeAll("</td></tr>\n");
-    }
-    if (shown == 0) try w.writeAll("<tr><td colspan=\"8\" class=\"muted\">No debt above the current threshold.</td></tr>\n");
-    try w.writeAll("</tbody></table></div></section>\n");
-
-    try writeFindings(model_ptr, w);
-
-    // Cycles.
-    try w.writeAll("<section><h2>Circular references</h2>\n<p class=\"muted\">Import cycles usually indicate architectural coupling. Module cycles aggregate imports between top-level facades and are advisory debt, not a hard gate. Call cycles are recursion; self-recursion is normal, mutual recursion is worth reviewing.</p>\n<div class=\"cols\"><div><h3>Import cycles</h3>\n");
-    if (model_ptr.import_cycles.items.len == 0) {
-        try w.writeAll("<p class=\"muted\">None found.</p>\n");
-    } else {
-        for (model_ptr.import_cycles.items, 0..) |cycle, i| {
-            try w.writeAll("<div class=\"cycle import\"><strong>Import cycle ");
-            try w.print("{d}</strong> <span class=\"muted\">({d} {s})</span><br>", .{ i + 1, cycle.nodes.len, plural(cycle.nodes.len, "file", "files") });
-            for (cycle.nodes, 0..) |file_idx, j| {
-                if (j != 0) try w.writeAll(", ");
-                try w.writeAll("<span class=\"mono\">");
-                try htmlEscape(w, model_ptr.fileLabel(file_idx));
-                try w.writeAll("</span>");
-            }
-            try w.writeAll("</div>\n");
-        }
-    }
-    try w.writeAll("<h3>Module cycles</h3>\n");
-    if (model_ptr.module_cycles.items.len == 0) {
-        try w.writeAll("<p class=\"muted\">None found.</p>\n");
-    } else {
-        for (model_ptr.module_cycles.items, 0..) |cycle, i| {
-            try w.writeAll("<div class=\"cycle import\"><strong>Module cycle ");
-            try w.print("{d}</strong> <span class=\"muted\">({d} {s})</span><br>", .{ i + 1, cycle.modules.len, plural(cycle.modules.len, "module", "modules") });
-            for (cycle.modules, 0..) |module_path, j| {
-                if (j != 0) try w.writeAll(", ");
-                try w.writeAll("<span class=\"mono\">");
-                try htmlEscape(w, module_path);
-                try w.writeAll("</span>");
-            }
-            try w.writeAll(" <span class=\"muted mono\">");
-            try htmlEscape(w, cycle.path);
-            if (cycle.line > 0) try w.print(":{d}", .{cycle.line});
-            try w.writeAll("</span></div>\n");
-        }
-    }
-    try w.writeAll("</div><div><h3>Call cycles</h3>\n");
-    if (model_ptr.call_cycles.items.len == 0) {
-        try w.writeAll("<p class=\"muted\">None found.</p>\n");
-    } else {
-        for (model_ptr.call_cycles.items, 0..) |cycle, i| {
-            try w.writeAll("<div class=\"cycle\"><strong>");
-            if (cycle.nodes.len == 1) {
-                try w.writeAll("Self-recursion");
-            } else {
-                try w.writeAll("Mutual recursion");
-            }
-            try w.writeAll(" ");
-            try w.print("{d}</strong> <span class=\"muted\">({d} {s})</span><br>", .{ i + 1, cycle.nodes.len, plural(cycle.nodes.len, "function", "functions") });
-            for (cycle.nodes, 0..) |fn_idx, j| {
-                const f = model_ptr.fns.items[fn_idx];
-                if (j != 0) try w.writeAll(", ");
-                try w.writeAll("<span class=\"mono\">");
-                try htmlEscape(w, f.name);
-                try w.writeAll("</span> <span class=\"muted mono\">");
-                try htmlEscape(w, model_ptr.fileLabel(f.file));
-                try w.print(":{d}", .{f.line});
-                try w.writeAll("</span>");
-            }
-            try w.writeAll("</div>\n");
-        }
-    }
-    try w.writeAll("</div></div></section>\n");
-
-    // Chains.
-    try w.writeAll("<section><h2>Call stacks</h2>\n");
-    if (model_ptr.chains.items.len == 0) {
-        try w.writeAll("<p class=\"muted\">No entry points found (looked for <code>main</code>, then pub functions with no callers).</p>\n");
-    } else {
-        try w.writeAll("<p class=\"muted\">Longest simple call chains from entry points. Static resolution only; dynamic calls are omitted.</p>\n");
-        for (model_ptr.chains.items) |chain| {
-            const root = model_ptr.fns.items[chain.root];
-            try w.writeAll("<div class=\"chain\"><span class=\"pill purple\">");
-            try htmlEscape(w, model_ptr.fileLabel(root.file));
-            try w.writeAll("</span>");
-            for (chain.nodes, 0..) |fn_idx, i| {
-                if (i != 0) try w.writeAll("<span class=\"arrow\">→</span>");
-                const f = model_ptr.fns.items[fn_idx];
-                try w.writeAll("<span class=\"node mono\" title=\"");
-                try htmlEscape(w, model_ptr.fileLabel(f.file));
-                try w.print(":{d}", .{f.line});
-                try w.writeAll("\">");
-                try htmlEscape(w, f.name);
-                try w.writeAll("</span>");
-            }
-            try w.print("<span class=\"muted\">({d} calls deep)</span></div>\n", .{chain.nodes.len - 1});
-        }
-    }
-    try w.writeAll("</section>\n");
 
     // Graphs.
     try w.writeAll("<section id=\"dependency-graph\"><h2>Dependency graph</h2>\n");
@@ -917,90 +957,93 @@ fn writeHtml(
     try w.writeAll("<span class=\"hint\">Zoom in or click a file/module to inspect structs · click header to collapse · drag to arrange</span>\n");
     try w.writeAll("</div><div class=\"graph-stage\" data-graph-stage><div class=\"graph graph-interactive\" data-dependency-graph></div><aside class=\"struct-inspector\" data-struct-inspector hidden></aside></div></div>\n");
     try w.writeAll("<p class=\"muted\">Red = import cycle, dashed gray = generated target, dashed amber = unresolved module import. Edge labels count aggregated imports when containers are collapsed.</p>\n");
-    try w.writeAll("</section>\n<section><h2>Call graph</h2>\n<p class=\"graph-links\"><a href=\"calls.svg\">calls.svg</a><a href=\"calls.dot\">calls.dot</a></p>\n<p class=\"muted\">Top functions by debt, plus every recursion and call-stack node. Red = recursion, amber = high debt.</p>\n");
-    try writeGraphBlock(w, io, calls_svg, calls_rendered);
     try w.writeAll("</section>\n");
+    if (!trimmed_diff) {
+        try w.writeAll("<section><h2>Call graph</h2>\n<p class=\"graph-links\"><a href=\"calls.svg\">calls.svg</a><a href=\"calls.dot\">calls.dot</a></p>\n<p class=\"muted\">Top functions by debt, plus every recursion and call-stack node. Red = recursion, amber = high debt.</p>\n");
+        try writeGraphBlock(w, io, calls_svg, calls_rendered);
+        try w.writeAll("</section>\n");
 
-    // Files.
-    try w.writeAll("<section><h2>Files</h2>\n<table><thead><tr><th>File</th><th data-sort=\"num\">Functions</th><th data-sort=\"num\">Debt</th><th data-sort=\"num\">Imports</th></tr></thead><tbody>\n");
-    var file_order = try model_ptr.gpa.alloc(u32, model_ptr.files.items.len);
-    for (0..file_order.len) |i| file_order[i] = @intCast(i);
-    mem.sort(u32, file_order, model_ptr, lessFileDebt);
-    for (file_order) |file_idx| {
-        const file = model_ptr.files.items[file_idx];
-        if (file.generated and !model_ptr.config.include_generated_metrics) continue;
-        try w.writeAll("<tr><td class=\"mono\">");
-        try htmlEscape(w, model_ptr.fileLabel(file_idx));
-        if (file.generated) try w.writeAll(" <span class=\"pill\">generated</span>");
-        try w.print("</td><td>{d}</td><td>{d}</td><td>{d}</td></tr>\n", .{
-            file.fns.items.len,
-            file.debt_min,
-            file.imports.items.len,
-        });
-    }
-    try w.writeAll("</tbody></table></section>\n");
+        // Files.
+        try w.writeAll("<section><h2>Files</h2>\n<table><thead><tr><th>File</th><th data-sort=\"num\">Functions</th><th data-sort=\"num\">Debt</th><th data-sort=\"num\">Imports</th></tr></thead><tbody>\n");
+        var file_order = try model_ptr.gpa.alloc(u32, model_ptr.files.items.len);
+        for (0..file_order.len) |i| file_order[i] = @intCast(i);
+        mem.sort(u32, file_order, model_ptr, lessFileDebt);
+        for (file_order) |file_idx| {
+            const file = model_ptr.files.items[file_idx];
+            if (file.generated and !model_ptr.config.include_generated_metrics) continue;
+            try w.writeAll("<tr><td class=\"mono\">");
+            try htmlEscape(w, model_ptr.fileLabel(file_idx));
+            if (file.generated) try w.writeAll(" <span class=\"pill\">generated</span>");
+            try w.print("</td><td>{d}</td><td>{d}</td><td>{d}</td></tr>\n", .{
+                file.fns.items.len,
+                file.debt_min,
+                file.imports.items.len,
+            });
+        }
+        try w.writeAll("</tbody></table></section>\n");
 
-    // Generated / excluded files.
-    try w.writeAll("<section><h2>Generated and excluded files</h2>\n");
-    if (generated_files == 0 and model_ptr.excluded_files.items.len == 0) {
-        try w.writeAll("<p class=\"muted\">None.</p>\n");
-    } else {
-        if (model_ptr.config.include_generated_metrics) {
-            try w.writeAll("<p class=\"muted\">Generated files are marked, but their function bodies are included because generated analysis is enabled.</p>\n");
+        // Generated / excluded files.
+        try w.writeAll("<section><h2>Generated and excluded files</h2>\n");
+        if (generated_files == 0 and model_ptr.excluded_files.items.len == 0) {
+            try w.writeAll("<p class=\"muted\">None.</p>\n");
         } else {
-            try w.writeAll("<p class=\"muted\">Generated files contribute imports but are excluded from function, debt, capability, and field-access metrics. Use <code>--include-generated</code> to analyze their bodies.</p>\n");
-        }
-        try w.writeAll("<table><thead><tr><th>File</th><th>Status</th><th>Reason</th></tr></thead><tbody>\n");
-        for (model_ptr.files.items, 0..) |file, file_idx| {
-            if (!file.generated) continue;
-            try w.writeAll("<tr><td class=\"mono\">");
-            try htmlEscape(w, model_ptr.fileLabel(@intCast(file_idx)));
-            try w.writeAll("</td><td>");
             if (model_ptr.config.include_generated_metrics) {
-                try w.writeAll("<span class=\"pill purple\">analyzed</span>");
+                try w.writeAll("<p class=\"muted\">Generated files are marked, but their function bodies are included because generated analysis is enabled.</p>\n");
             } else {
-                try w.writeAll("<span class=\"pill\">boundary</span>");
+                try w.writeAll("<p class=\"muted\">Generated files contribute imports but are excluded from function, debt, capability, and field-access metrics. Use <code>--include-generated</code> to analyze their bodies.</p>\n");
             }
-            try w.writeAll("</td><td class=\"muted\">");
-            try htmlEscape(w, file.generated_reason orelse "generated");
-            try w.writeAll("</td></tr>\n");
+            try w.writeAll("<table><thead><tr><th>File</th><th>Status</th><th>Reason</th></tr></thead><tbody>\n");
+            for (model_ptr.files.items, 0..) |file, file_idx| {
+                if (!file.generated) continue;
+                try w.writeAll("<tr><td class=\"mono\">");
+                try htmlEscape(w, model_ptr.fileLabel(@intCast(file_idx)));
+                try w.writeAll("</td><td>");
+                if (model_ptr.config.include_generated_metrics) {
+                    try w.writeAll("<span class=\"pill purple\">analyzed</span>");
+                } else {
+                    try w.writeAll("<span class=\"pill\">boundary</span>");
+                }
+                try w.writeAll("</td><td class=\"muted\">");
+                try htmlEscape(w, file.generated_reason orelse "generated");
+                try w.writeAll("</td></tr>\n");
+            }
+            for (model_ptr.excluded_files.items) |skipped| {
+                try w.writeAll("<tr><td class=\"mono\">");
+                try htmlEscape(w, skipped.path);
+                try w.writeAll("</td><td><span class=\"pill orange\">excluded</span></td><td class=\"muted\">");
+                try htmlEscape(w, skipped.reason);
+                try w.writeAll("</td></tr>\n");
+            }
+            try w.writeAll("</tbody></table>\n");
         }
-        for (model_ptr.excluded_files.items) |skipped| {
-            try w.writeAll("<tr><td class=\"mono\">");
-            try htmlEscape(w, skipped.path);
-            try w.writeAll("</td><td><span class=\"pill orange\">excluded</span></td><td class=\"muted\">");
-            try htmlEscape(w, skipped.reason);
-            try w.writeAll("</td></tr>\n");
-        }
-        try w.writeAll("</tbody></table>\n");
-    }
-    try w.writeAll("</section>\n");
+        try w.writeAll("</section>\n");
 
-    // Unresolved.
-    try w.writeAll("<section><h2>Resolution limits</h2>\n<div class=\"cols\"><div><h3>Unresolved module imports</h3>\n");
-    if (model_ptr.module_imports.items.len == 0) {
-        try w.writeAll("<p class=\"muted\">None. All imports are relative files or std/builtin.</p>\n");
-    } else {
-        try w.writeAll("<p class=\"muted\">Module names require build.zig mapping; they are treated as external boundaries.</p><table><thead><tr><th>Module</th><th>File</th></tr></thead><tbody>\n");
-        for (model_ptr.module_imports.items) |mi| {
-            try w.writeAll("<tr><td class=\"mono\">");
-            try htmlEscape(w, mi.raw);
-            try w.writeAll("</td><td class=\"mono muted\">");
-            try htmlEscape(w, model_ptr.fileLabel(mi.file));
-            try w.print(":{d}</td></tr>\n", .{mi.line});
+        // Unresolved.
+        try w.writeAll("<section><h2>Resolution limits</h2>\n<div class=\"cols\"><div><h3>Unresolved module imports</h3>\n");
+        if (model_ptr.module_imports.items.len == 0) {
+            try w.writeAll("<p class=\"muted\">None. All imports are relative files or std/builtin.</p>\n");
+        } else {
+            try w.writeAll("<p class=\"muted\">Module names require build.zig mapping; they are treated as external boundaries.</p><table><thead><tr><th>Module</th><th>File</th></tr></thead><tbody>\n");
+            for (model_ptr.module_imports.items) |mi| {
+                try w.writeAll("<tr><td class=\"mono\">");
+                try htmlEscape(w, mi.raw);
+                try w.writeAll("</td><td class=\"mono muted\">");
+                try htmlEscape(w, model_ptr.fileLabel(mi.file));
+                try w.print(":{d}</td></tr>\n", .{mi.line});
+            }
+            try w.writeAll("</tbody></table>\n");
         }
-        try w.writeAll("</tbody></table>\n");
+        try w.writeAll("</div><div><h3>Calls</h3>\n<p class=\"muted\">Resolved ");
+        try w.print("{d}", .{model_ptr.resolved_calls});
+        try w.writeAll(", unresolved internal ");
+        try w.print("{d}", .{model_ptr.unresolved_calls});
+        try w.writeAll(", external ");
+        try w.print("{d}", .{model_ptr.external_calls});
+        try w.writeAll(", ambiguous global names ");
+        try w.print("{d}</p>\n", .{model_ptr.ambiguous_names});
+        try w.writeAll("<p class=\"muted\">Comptime dispatch, function pointers, and calls through interface-like values are expected to remain unresolved.</p>\n");
+        try w.writeAll("</div></div></section>\n");
     }
-    try w.writeAll("</div><div><h3>Calls</h3>\n<p class=\"muted\">Resolved ");
-    try w.print("{d}", .{model_ptr.resolved_calls});
-    try w.writeAll(", unresolved internal ");
-    try w.print("{d}", .{model_ptr.unresolved_calls});
-    try w.writeAll(", external ");
-    try w.print("{d}", .{model_ptr.external_calls});
-    try w.writeAll(", ambiguous global names ");
-    try w.print("{d}</p>\n", .{model_ptr.ambiguous_names});
-    try w.writeAll("<p class=\"muted\">Comptime dispatch, function pointers, and calls through interface-like values are expected to remain unresolved.</p>\n");
-    try w.writeAll("</div></div></section>\n");
 
     try w.writeAll("</main>\n<footer>Generated by zigdepends. Debt is computed from zlint and project findings. Weights are configurable, not measurements.</footer>\n");
 
@@ -1165,8 +1208,20 @@ fn writeHtml(
         \\const stackFilter=document.getElementById('diff-stack-filter');
         \\if(stackFilter)stackFilter.addEventListener('input',e=>{
         \\  const q=e.target.value.trim().toLowerCase();
-        \\  document.querySelectorAll('[data-diff-stack]').forEach(card=>{
-        \\    card.style.display=card.textContent.toLowerCase().includes(q)?'':'none';
+        \\  document.querySelectorAll('.diff-tree').forEach(tree=>{
+        \\    const matchLi=li=>{
+        \\      const row=li.querySelector(':scope > .tree-row');
+        \\      const selfMatch=!q||(row&&row.textContent.toLowerCase().includes(q));
+        \\      let childMatch=false;
+        \\      const sub=li.querySelector(':scope > ul');
+        \\      if(sub){
+        \\        sub.querySelectorAll(':scope > li').forEach(ch=>{if(matchLi(ch))childMatch=true;});
+        \\      }
+        \\      const show=selfMatch||childMatch;
+        \\      li.style.display=show?'':'none';
+        \\      return show;
+        \\    };
+        \\    tree.querySelectorAll(':scope > li').forEach(matchLi);
         \\  });
         \\});
         \\</script>
@@ -1239,11 +1294,193 @@ fn card(w: *std.Io.Writer, label: []const u8, value: anytype, hot: bool, warn: b
     try w.writeAll("</span></div>\n");
 }
 
-fn writeDiffSection(w: *std.Io.Writer, d: *const diff.DiffReport) !void {
+const StackTrieNode = struct {
+    file: []const u8,
+    name: []const u8,
+    line: u32,
+    is_added_fn: bool,
+    is_added_edge: bool,
+    stack_count: u32 = 0,
+    added_weight: u32 = 0,
+    children: std.ArrayList(u32) = .empty,
+};
+
+const StackTrie = struct {
+    nodes: std.ArrayList(StackTrieNode) = .empty,
+    roots: std.ArrayList(u32) = .empty,
+
+    fn build(gpa: Gpa, stacks: []const diff.CallStackDiff) !StackTrie {
+        var trie = StackTrie{};
+        var child_map: std.StringHashMapUnmanaged(u32) = .empty;
+        for (stacks) |stack| {
+            if (stack.nodes.len == 0) continue;
+            var parent_opt: ?u32 = null;
+            for (stack.nodes) |sn| {
+                const key = if (parent_opt) |p|
+                    try gpa.print("{d}:{s}::{s}", .{ p, sn.file, sn.name })
+                else
+                    try gpa.print("root:{s}::{s}", .{ sn.file, sn.name });
+                const gop = try child_map.getOrPut(gpa, key);
+                const node_idx: u32 = if (gop.found_existing)
+                    gop.value_ptr.*
+                else blk: {
+                    const idx: u32 = @intCast(trie.nodes.items.len);
+                    try trie.nodes.append(gpa, .{
+                        .file = sn.file,
+                        .name = sn.name,
+                        .line = sn.line,
+                        .is_added_fn = sn.is_added_fn,
+                        .is_added_edge = sn.is_added_edge,
+                    });
+                    gop.value_ptr.* = idx;
+                    if (parent_opt) |p| {
+                        try trie.nodes.items[p].children.append(gpa, idx);
+                    } else {
+                        try trie.roots.append(gpa, idx);
+                    }
+                    break :blk idx;
+                };
+                trie.nodes.items[node_idx].stack_count += 1;
+                parent_opt = node_idx;
+            }
+        }
+        for (trie.roots.items) |r| _ = computeWeight(&trie, r);
+        sortTrieSlice(&trie, trie.roots.items);
+        for (trie.nodes.items) |*n| sortTrieSlice(&trie, n.children.items);
+        return trie;
+    }
+
+    fn computeWeight(trie: *StackTrie, idx: u32) u32 {
+        const node = &trie.nodes.items[idx];
+        var w: u32 = @as(u32, @intFromBool(node.is_added_fn)) + @as(u32, @intFromBool(node.is_added_edge));
+        for (node.children.items) |ch| {
+            w += computeWeight(trie, ch);
+        }
+        trie.nodes.items[idx].added_weight = w;
+        return w;
+    }
+
+    fn sortTrieSlice(trie: *const StackTrie, indices: []u32) void {
+        mem.sort(u32, indices, trie, struct {
+            fn less(t: *const StackTrie, a_idx: u32, b_idx: u32) bool {
+                const a = t.nodes.items[a_idx];
+                const b = t.nodes.items[b_idx];
+                if (a.added_weight != b.added_weight) return a.added_weight > b.added_weight;
+                const nc = mem.order(u8, a.name, b.name);
+                if (nc != .eq) return nc == .lt;
+                return mem.order(u8, a.file, b.file) == .lt;
+            }
+        }.less);
+    }
+};
+
+fn writeStackTree(
+    w: *std.Io.Writer,
+    gpa: Gpa,
+    stacks: []const diff.CallStackDiff,
+    is_removed: bool,
+) !void {
+    var trie = try StackTrie.build(gpa, stacks);
+    try w.writeAll("<ul class=\"diff-tree\">\n");
+    for (trie.roots.items) |root_idx| {
+        try writeStackTrieNode(w, &trie, root_idx, true, is_removed);
+    }
+    try w.writeAll("</ul>\n");
+}
+
+fn writeStackTrieNode(
+    w: *std.Io.Writer,
+    trie: *const StackTrie,
+    idx: u32,
+    is_root: bool,
+    is_removed: bool,
+) !void {
+    const node = trie.nodes.items[idx];
+    try w.writeAll("<li><div class=\"tree-row\" data-diff-stack>");
+    if (!is_root) {
+        if (node.is_added_edge) {
+            if (is_removed) {
+                try w.writeAll("<span class=\"arrow removed\">→×</span>");
+            } else {
+                try w.writeAll("<span class=\"arrow added\">→+</span>");
+            }
+        } else {
+            try w.writeAll("<span class=\"arrow\">→</span>");
+        }
+    }
+    try w.writeAll("<span class=\"node mono");
+    if (node.is_added_fn) {
+        try w.writeAll(if (is_removed) " removed" else " added");
+    }
+    try w.writeAll("\" title=\"");
+    try htmlEscape(w, node.file);
+    try w.print(":{d}\">", .{node.line});
+    if (node.is_added_fn and !is_removed) try w.writeAll("+ ");
+    try htmlEscape(w, node.name);
+    try w.writeAll(" <span class=\"muted\">");
+    try htmlEscape(w, std.Io.Dir.path.basename(node.file));
+    try w.print(":{d}</span></span>", .{node.line});
+    if (node.stack_count > 1) {
+        try w.print("<span class=\"pill\">×{d}</span>", .{node.stack_count});
+    }
+    try w.writeAll("</div>");
+    if (node.children.items.len > 0) {
+        try w.writeAll("\n<ul>\n");
+        for (node.children.items) |child_idx| {
+            try writeStackTrieNode(w, trie, child_idx, false, is_removed);
+        }
+        try w.writeAll("</ul>\n");
+    }
+    try w.writeAll("</li>\n");
+}
+
+fn callEdgeKey(gpa: Gpa, caller_file: []const u8, caller_name: []const u8, callee_file: []const u8, callee_name: []const u8) ![]const u8 {
+    return gpa.print("{s}::{s}->{s}::{s}", .{ caller_file, caller_name, callee_file, callee_name });
+}
+
+fn collectStackEdgeKeys(gpa: Gpa, stacks: []const diff.CallStackDiff, seen: *std.StringHashMapUnmanaged(void)) !void {
+    for (stacks) |stack| {
+        if (stack.nodes.len < 2) continue;
+        for (0..stack.nodes.len - 1) |i| {
+            const a = stack.nodes[i];
+            const b = stack.nodes[i + 1];
+            const k = try callEdgeKey(gpa, a.file, a.name, b.file, b.name);
+            try seen.put(gpa, k, {});
+        }
+    }
+}
+
+fn writeCallEdgeTable(w: *std.Io.Writer, added: []const diff.CallEdgeDiff, removed: []const diff.CallEdgeDiff) !void {
+    try w.writeAll("<div class=\"table-wrap\"><table><thead><tr><th>Change</th><th>Caller</th><th>Callee</th><th>Location</th></tr></thead><tbody>\n");
+    for (added) |c| {
+        try w.writeAll("<tr><td><span class=\"pill green\">+ added</span></td><td class=\"mono\">");
+        try htmlEscape(w, c.caller_name);
+        try w.writeAll("</td><td class=\"mono\">");
+        try htmlEscape(w, c.callee_name);
+        try w.writeAll("</td><td class=\"mono muted\">");
+        try htmlEscape(w, c.caller_file);
+        try w.print(":{d}</td></tr>\n", .{c.line});
+    }
+    for (removed) |c| {
+        try w.writeAll("<tr><td><span class=\"pill red\">&minus; removed</span></td><td class=\"mono\">");
+        try htmlEscape(w, c.caller_name);
+        try w.writeAll("</td><td class=\"mono\">");
+        try htmlEscape(w, c.callee_name);
+        try w.writeAll("</td><td class=\"mono muted\">");
+        try htmlEscape(w, c.caller_file);
+        try w.print(":{d}</td></tr>\n", .{c.line});
+    }
+    try w.writeAll("</tbody></table></div>\n");
+}
+
+fn writeDiffSection(w: *std.Io.Writer, gpa: Gpa, d: *const diff.DiffReport) !void {
     try w.writeAll("<section id=\"diff-report\" data-diff-tabs><h2>Diff vs <code>");
     try htmlEscape(w, d.base_label);
     try w.writeAll("</code></h2>\n");
-    try w.writeAll("<p class=\"muted\">Call stacks, functions, and module/file import graph changes compared against <code>");
+    try w.print(
+        "<p class=\"muted\">Call stacks, functions, and {d}-hop focused import graph changes compared against <code>",
+        .{d.focus_depth},
+    );
     try htmlEscape(w, d.base_label);
     try w.writeAll("</code>. <a href=\"#dependency-graph\">Jump to interactive import graph</a>.</p>\n");
 
@@ -1267,118 +1504,139 @@ fn writeDiffSection(w: *std.Io.Writer, d: *const diff.DiffReport) !void {
     try w.print("<button type=\"button\" class=\"diff-tab\" data-diff-tab=\"removed\">Removed call stacks ({d})</button>\n", .{d.removed_stacks.items.len});
     try w.writeAll("</div>\n");
 
-    // Panel 1: Added call stacks explorer.
+    // Panel 1: Added call stacks tree.
     try w.writeAll("<div class=\"diff-panel active\" data-diff-panel=\"stacks\">\n");
     if (d.added_stacks.items.len == 0) {
         try w.writeAll("<p class=\"muted\">No added call stacks detected.</p>\n");
     } else {
         try w.writeAll("<div class=\"toolbar\"><input type=\"search\" id=\"diff-stack-filter\" placeholder=\"filter added call stacks by function or file…\">");
-        try w.writeAll("<span class=\"muted\">Green nodes are newly added functions; green <code>→+</code> arrows are newly added call edges.</span></div>\n");
-        for (d.added_stacks.items) |stack| {
-            try w.writeAll("<div class=\"stack-card\" data-diff-stack>\n<div class=\"stack-meta\">");
-            try w.writeAll("<span class=\"pill purple\">");
-            try htmlEscape(w, stack.root_file);
-            try w.writeAll("</span>");
-            if (stack.is_new_root) try w.writeAll("<span class=\"pill green\">+ new root</span>");
-            if (stack.added_fn_count > 0) try w.print("<span class=\"pill green\">+{d} {s}</span>", .{ stack.added_fn_count, plural(stack.added_fn_count, "fn", "fns") });
-            if (stack.added_edge_count > 0) try w.print("<span class=\"pill blue\">+{d} {s}</span>", .{ stack.added_edge_count, plural(stack.added_edge_count, "call", "calls") });
-            try w.print("<span class=\"muted\">{d} calls deep</span></div>\n<div class=\"chain\">", .{stack.nodes.len - 1});
-            for (stack.nodes, 0..) |node, idx| {
-                if (idx != 0) {
-                    if (node.is_added_edge) {
-                        try w.writeAll("<span class=\"arrow added\">→+</span>");
-                    } else {
-                        try w.writeAll("<span class=\"arrow\">→</span>");
-                    }
-                }
-                try w.writeAll("<span class=\"node mono");
-                if (node.is_added_fn) try w.writeAll(" added");
-                try w.writeAll("\" title=\"");
-                try htmlEscape(w, node.file);
-                try w.print(":{d}\">", .{node.line});
-                if (node.is_added_fn) try w.writeAll("+ ");
-                try htmlEscape(w, node.name);
-                try w.writeAll(" <span class=\"muted\">");
-                try htmlEscape(w, std.Io.Dir.path.basename(node.file));
-                try w.print(":{d}</span></span>", .{node.line});
-            }
-            try w.writeAll("</div></div>\n");
-        }
+        try w.writeAll("<span class=\"muted\">Green nodes are newly added functions; green <code>→+</code> arrows are newly added call edges; <code>×N</code> shows merged stacks.</span></div>\n");
+        try writeStackTree(w, gpa, d.added_stacks.items, false);
     }
     try w.writeAll("</div>\n");
 
-    // Panel 2: Added & removed call edges.
+    // Panel 2: Deduplicated call edges.
     try w.writeAll("<div class=\"diff-panel\" data-diff-panel=\"calls\">\n");
     if (d.added_calls.items.len == 0 and d.removed_calls.items.len == 0) {
         try w.writeAll("<p class=\"muted\">No call edge changes.</p>\n");
     } else {
-        try w.writeAll("<div class=\"table-wrap\"><table><thead><tr><th>Change</th><th>Caller</th><th>Callee</th><th>Location</th></tr></thead><tbody>\n");
+        var stack_edges: std.StringHashMapUnmanaged(void) = .empty;
+        try collectStackEdgeKeys(gpa, d.added_stacks.items, &stack_edges);
+        try collectStackEdgeKeys(gpa, d.removed_stacks.items, &stack_edges);
+
+        var extra_added: std.ArrayList(diff.CallEdgeDiff) = .empty;
         for (d.added_calls.items) |c| {
-            try w.writeAll("<tr><td><span class=\"pill green\">+ added</span></td><td class=\"mono\">");
-            try htmlEscape(w, c.caller_name);
-            try w.writeAll("</td><td class=\"mono\">");
-            try htmlEscape(w, c.callee_name);
-            try w.writeAll("</td><td class=\"mono muted\">");
-            try htmlEscape(w, c.caller_file);
-            try w.print(":{d}</td></tr>\n", .{c.line});
+            const k = try callEdgeKey(gpa, c.caller_file, c.caller_name, c.callee_file, c.callee_name);
+            if (!stack_edges.contains(k)) try extra_added.append(gpa, c);
         }
+        var extra_removed: std.ArrayList(diff.CallEdgeDiff) = .empty;
         for (d.removed_calls.items) |c| {
-            try w.writeAll("<tr><td><span class=\"pill red\">&minus; removed</span></td><td class=\"mono\">");
-            try htmlEscape(w, c.caller_name);
-            try w.writeAll("</td><td class=\"mono\">");
-            try htmlEscape(w, c.callee_name);
-            try w.writeAll("</td><td class=\"mono muted\">");
-            try htmlEscape(w, c.caller_file);
-            try w.print(":{d}</td></tr>\n", .{c.line});
+            const k = try callEdgeKey(gpa, c.caller_file, c.caller_name, c.callee_file, c.callee_name);
+            if (!stack_edges.contains(k)) try extra_removed.append(gpa, c);
         }
-        try w.writeAll("</tbody></table></div>\n");
+
+        if (extra_added.items.len > 0 or extra_removed.items.len > 0) {
+            try w.writeAll("<p class=\"muted\">Call edges not already shown in the call-stack trees:</p>\n");
+            try writeCallEdgeTable(w, extra_added.items, extra_removed.items);
+        } else {
+            try w.writeAll("<p class=\"muted\">All call edge changes are already shown in the call-stack trees.</p>\n");
+        }
+
+        if (extra_added.items.len < d.added_calls.items.len or extra_removed.items.len < d.removed_calls.items.len) {
+            try w.print("<details class=\"diff-details\"><summary>All call edge changes ({d})</summary>\n", .{
+                d.added_calls.items.len + d.removed_calls.items.len,
+            });
+            try writeCallEdgeTable(w, d.added_calls.items, d.removed_calls.items);
+            try w.writeAll("</details>\n");
+        }
     }
     try w.writeAll("</div>\n");
 
-    // Panel 3: Module & file imports diff.
-    try w.writeAll("<div class=\"diff-panel\" data-diff-panel=\"imports\">\n<div class=\"cols\"><div><h3>Module import changes</h3>\n");
-    if (d.added_module_edges.items.len == 0 and d.removed_module_edges.items.len == 0) {
-        try w.writeAll("<p class=\"muted\">No module-level import changes.</p>\n");
+    // Panel 3: Nested module & file imports diff.
+    try w.writeAll("<div class=\"diff-panel\" data-diff-panel=\"imports\">\n");
+    if (d.added_module_edges.items.len == 0 and d.removed_module_edges.items.len == 0 and
+        d.added_file_edges.items.len == 0 and d.removed_file_edges.items.len == 0)
+    {
+        try w.writeAll("<p class=\"muted\">No module or file import changes.</p>\n");
     } else {
-        try w.writeAll("<div class=\"table-wrap\"><table><thead><tr><th>Change</th><th>From module</th><th>To module</th></tr></thead><tbody>\n");
-        for (d.added_module_edges.items) |e| {
-            try w.writeAll("<tr><td><span class=\"pill green\">+ added</span></td><td class=\"mono\">");
-            try htmlEscape(w, e.from);
-            try w.writeAll("</td><td class=\"mono\">");
-            try htmlEscape(w, e.to);
-            try w.writeAll("</td></tr>\n");
+        var matched_added = try gpa.alloc(bool, d.added_file_edges.items.len);
+        @memset(matched_added, false);
+        var matched_removed = try gpa.alloc(bool, d.removed_file_edges.items.len);
+        @memset(matched_removed, false);
+
+        for (d.added_module_edges.items) |me| {
+            try w.writeAll("<div class=\"mod-edge-group\"><div class=\"mod-edge-head\"><span class=\"pill green\">+ added module</span><span class=\"mono\">");
+            try htmlEscape(w, me.from);
+            try w.writeAll(" → ");
+            try htmlEscape(w, me.to);
+            try w.writeAll("</span></div>\n<ul class=\"diff-tree\">");
+            for (d.added_file_edges.items, 0..) |fe, idx| {
+                const fm = fe.from_mod orelse continue;
+                const tm = fe.to_mod orelse continue;
+                if (mem.eql(u8, fm, me.from) and mem.eql(u8, tm, me.to)) {
+                    matched_added[idx] = true;
+                    try w.writeAll("<li><div class=\"tree-row\"><span class=\"pill green\">+</span><span class=\"mono\">");
+                    try htmlEscape(w, fe.from);
+                    try w.writeAll(" → ");
+                    try htmlEscape(w, fe.to);
+                    try w.writeAll("</span></div></li>\n");
+                }
+            }
+            try w.writeAll("</ul></div>\n");
         }
-        for (d.removed_module_edges.items) |e| {
-            try w.writeAll("<tr><td><span class=\"pill red\">&minus; removed</span></td><td class=\"mono\">");
-            try htmlEscape(w, e.from);
-            try w.writeAll("</td><td class=\"mono\">");
-            try htmlEscape(w, e.to);
-            try w.writeAll("</td></tr>\n");
+        for (d.removed_module_edges.items) |me| {
+            try w.writeAll("<div class=\"mod-edge-group\"><div class=\"mod-edge-head\"><span class=\"pill red\">&minus; removed module</span><span class=\"mono\">");
+            try htmlEscape(w, me.from);
+            try w.writeAll(" → ");
+            try htmlEscape(w, me.to);
+            try w.writeAll("</span></div>\n<ul class=\"diff-tree\">");
+            for (d.removed_file_edges.items, 0..) |fe, idx| {
+                const fm = fe.from_mod orelse continue;
+                const tm = fe.to_mod orelse continue;
+                if (mem.eql(u8, fm, me.from) and mem.eql(u8, tm, me.to)) {
+                    matched_removed[idx] = true;
+                    try w.writeAll("<li><div class=\"tree-row\"><span class=\"pill red\">&minus;</span><span class=\"mono\">");
+                    try htmlEscape(w, fe.from);
+                    try w.writeAll(" → ");
+                    try htmlEscape(w, fe.to);
+                    try w.writeAll("</span></div></li>\n");
+                }
+            }
+            try w.writeAll("</ul></div>\n");
         }
-        try w.writeAll("</tbody></table></div>\n");
+
+        var has_unmatched = false;
+        for (matched_added) |m| if (!m) {
+            has_unmatched = true;
+            break;
+        };
+        if (!has_unmatched) {
+            for (matched_removed) |m| if (!m) {
+                has_unmatched = true;
+                break;
+            };
+        }
+        if (has_unmatched) {
+            try w.writeAll("<h3>Intra-module &amp; other file import changes</h3>\n<div class=\"table-wrap\"><table><thead><tr><th>Change</th><th>From file</th><th>To file</th></tr></thead><tbody>\n");
+            for (d.added_file_edges.items, 0..) |fe, idx| {
+                if (matched_added[idx]) continue;
+                try w.writeAll("<tr><td><span class=\"pill green\">+ added</span></td><td class=\"mono\">");
+                try htmlEscape(w, fe.from);
+                try w.writeAll("</td><td class=\"mono\">");
+                try htmlEscape(w, fe.to);
+                try w.writeAll("</td></tr>\n");
+            }
+            for (d.removed_file_edges.items, 0..) |fe, idx| {
+                if (matched_removed[idx]) continue;
+                try w.writeAll("<tr><td><span class=\"pill red\">&minus; removed</span></td><td class=\"mono\">");
+                try htmlEscape(w, fe.from);
+                try w.writeAll("</td><td class=\"mono\">");
+                try htmlEscape(w, fe.to);
+                try w.writeAll("</td></tr>\n");
+            }
+            try w.writeAll("</tbody></table></div>\n");
+        }
     }
-    try w.writeAll("</div><div><h3>File import changes</h3>\n");
-    if (d.added_file_edges.items.len == 0 and d.removed_file_edges.items.len == 0) {
-        try w.writeAll("<p class=\"muted\">No file-level import changes.</p>\n");
-    } else {
-        try w.writeAll("<div class=\"table-wrap\"><table><thead><tr><th>Change</th><th>From file</th><th>To file</th></tr></thead><tbody>\n");
-        for (d.added_file_edges.items) |e| {
-            try w.writeAll("<tr><td><span class=\"pill green\">+ added</span></td><td class=\"mono\">");
-            try htmlEscape(w, e.from);
-            try w.writeAll("</td><td class=\"mono\">");
-            try htmlEscape(w, e.to);
-            try w.writeAll("</td></tr>\n");
-        }
-        for (d.removed_file_edges.items) |e| {
-            try w.writeAll("<tr><td><span class=\"pill red\">&minus; removed</span></td><td class=\"mono\">");
-            try htmlEscape(w, e.from);
-            try w.writeAll("</td><td class=\"mono\">");
-            try htmlEscape(w, e.to);
-            try w.writeAll("</td></tr>\n");
-        }
-        try w.writeAll("</tbody></table></div>\n");
-    }
-    try w.writeAll("</div></div>\n");
     if (d.added_files.items.len > 0 or d.removed_files.items.len > 0) {
         try w.writeAll("<h3>Files added / removed</h3><div class=\"chain\">");
         for (d.added_files.items) |f| {
@@ -1395,34 +1653,12 @@ fn writeDiffSection(w: *std.Io.Writer, d: *const diff.DiffReport) !void {
     }
     try w.writeAll("</div>\n");
 
-    // Panel 4: Removed call stacks.
+    // Panel 4: Removed call stacks tree.
     try w.writeAll("<div class=\"diff-panel\" data-diff-panel=\"removed\">\n");
     if (d.removed_stacks.items.len == 0) {
         try w.writeAll("<p class=\"muted\">No removed call stacks.</p>\n");
     } else {
-        for (d.removed_stacks.items) |stack| {
-            try w.writeAll("<div class=\"stack-card removed\">\n<div class=\"stack-meta\">");
-            try w.writeAll("<span class=\"pill red\">");
-            try htmlEscape(w, stack.root_file);
-            try w.writeAll("</span></div>\n<div class=\"chain\">");
-            for (stack.nodes, 0..) |node, idx| {
-                if (idx != 0) {
-                    if (node.is_added_edge) {
-                        try w.writeAll("<span class=\"arrow removed\">→×</span>");
-                    } else {
-                        try w.writeAll("<span class=\"arrow\">→</span>");
-                    }
-                }
-                try w.writeAll("<span class=\"node mono");
-                if (node.is_added_fn) try w.writeAll(" removed");
-                try w.writeAll("\" title=\"");
-                try htmlEscape(w, node.file);
-                try w.print(":{d}\">", .{node.line});
-                try htmlEscape(w, node.name);
-                try w.writeAll("</span>");
-            }
-            try w.writeAll("</div></div>\n");
-        }
+        try writeStackTree(w, gpa, d.removed_stacks.items, true);
     }
     try w.writeAll("</div>\n</section>\n");
 }

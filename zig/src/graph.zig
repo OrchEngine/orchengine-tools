@@ -428,9 +428,56 @@ fn appendModuleCycle(
     });
 }
 
-pub fn writeDetailed(w: *std.Io.Writer, model_ptr: *const Model, h: *const Hierarchy) !void {
-    var externals = try Externals.collect(h.gpa, model_ptr, h);
+const GroupScopeStats = struct {
+    file_count: u32 = 0,
+    generated_count: u32 = 0,
+    cycle_files: u32 = 0,
+};
+
+fn fileInScope(model_ptr: *const Model, h: *const Hierarchy, file_idx: usize, diff_opt: ?*const diff.DiffReport) bool {
+    if (!h.file_visible[file_idx]) return false;
+    const d = diff_opt orelse return true;
+    return d.inFocus(model_ptr.fileLabel(@intCast(file_idx)));
+}
+
+fn computeScopeStats(model_ptr: *const Model, h: *const Hierarchy, diff_opt: ?*const diff.DiffReport) ![]GroupScopeStats {
+    const stats = try h.gpa.alloc(GroupScopeStats, h.groups.items.len);
+    @memset(stats, .{});
+    if (h.groups.items.len > 0) {
+        accumulateScopeStats(model_ptr, h, diff_opt, root_group, stats);
+    }
+    return stats;
+}
+
+fn accumulateScopeStats(
+    model_ptr: *const Model,
+    h: *const Hierarchy,
+    diff_opt: ?*const diff.DiffReport,
+    group_idx: u32,
+    stats: []GroupScopeStats,
+) void {
+    const group = &h.groups.items[group_idx];
+    var st = GroupScopeStats{};
+    for (group.files.items) |file_idx| {
+        if (!fileInScope(model_ptr, h, file_idx, diff_opt)) continue;
+        st.file_count += 1;
+        if (model_ptr.files.items[file_idx].generated) st.generated_count += 1;
+        if (model_ptr.files.items[file_idx].in_import_cycle) st.cycle_files += 1;
+    }
+    for (group.children.items) |child| {
+        accumulateScopeStats(model_ptr, h, diff_opt, child, stats);
+        st.file_count += stats[child].file_count;
+        st.generated_count += stats[child].generated_count;
+        st.cycle_files += stats[child].cycle_files;
+    }
+    stats[group_idx] = st;
+}
+
+pub fn writeDetailed(w: *std.Io.Writer, model_ptr: *const Model, h: *const Hierarchy, diff_opt: ?*const diff.DiffReport) !void {
+    var externals = try Externals.collect(h.gpa, model_ptr, h, diff_opt);
     defer externals.deinit();
+    const scope_stats = try computeScopeStats(model_ptr, h, diff_opt);
+    defer h.gpa.free(scope_stats);
 
     try w.writeAll("digraph imports {\n");
     try w.writeAll("  compound=true;\n");
@@ -438,45 +485,57 @@ pub fn writeDetailed(w: *std.Io.Writer, model_ptr: *const Model, h: *const Hiera
     try w.writeAll("  node [fontname=\"Helvetica\", fontsize=9];\n");
     try w.writeAll("  edge [fontname=\"Helvetica\", fontsize=7, arrowsize=0.7, color=\"#5b6b7c\"];\n");
 
-    try writeGroup(w, model_ptr, h, root_group);
+    try writeGroup(w, model_ptr, h, diff_opt, scope_stats, root_group);
     try externals.writeNodes(w);
-    try writeFileEdges(w, model_ptr, h);
-    try writeExternalEdges(w, model_ptr, h, &externals);
+    try writeFileEdges(w, model_ptr, h, diff_opt);
+    try writeExternalEdges(w, model_ptr, h, diff_opt, &externals);
     try w.writeAll("}\n");
 }
 
-fn writeGroup(w: *std.Io.Writer, model_ptr: *const Model, h: *const Hierarchy, group_idx: u32) !void {
+fn writeGroup(
+    w: *std.Io.Writer,
+    model_ptr: *const Model,
+    h: *const Hierarchy,
+    diff_opt: ?*const diff.DiffReport,
+    scope_stats: []const GroupScopeStats,
+    group_idx: u32,
+) !void {
     const group = &h.groups.items[group_idx];
+    const st = scope_stats[group_idx];
     if (group_idx != root_group) {
+        if (st.file_count == 0) return;
         try w.print("  subgraph cluster_g{d} {{\n", .{group_idx});
-        try writeClusterAttrs(w, h, group);
+        try writeClusterAttrs(w, h, group, st);
     }
-    for (group.files.items) |file_idx| try writeFileNode(w, model_ptr, file_idx);
+    for (group.files.items) |file_idx| {
+        if (!fileInScope(model_ptr, h, file_idx, diff_opt)) continue;
+        try writeFileNode(w, model_ptr, file_idx);
+    }
     for (group.children.items) |child| {
-        if (h.groups.items[child].file_count == 0) continue;
-        try writeGroup(w, model_ptr, h, child);
+        if (scope_stats[child].file_count == 0) continue;
+        try writeGroup(w, model_ptr, h, diff_opt, scope_stats, child);
     }
     if (group_idx != root_group) try w.writeAll("  }\n");
 }
 
-fn writeClusterAttrs(w: *std.Io.Writer, h: *const Hierarchy, group: *const Group) !void {
+fn writeClusterAttrs(w: *std.Io.Writer, h: *const Hierarchy, group: *const Group, st: GroupScopeStats) !void {
     try w.writeAll("    labeljust=\"l\";\n    fontname=\"Helvetica\";\n    fontsize=11;\n    margin=12;\n    style=\"rounded,filled\";\n");
-    if (group.cycle_files > 0) {
+    if (st.cycle_files > 0) {
         try w.writeAll("    fillcolor=\"#fffafa\";\n    color=\"#d93025\";\n    fontcolor=\"#a52714\";\n    penwidth=1.6;\n");
-    } else if (group.file_count > 0 and group.generated_count == group.file_count) {
+    } else if (st.file_count > 0 and st.generated_count == st.file_count) {
         try w.writeAll("    fillcolor=\"#f6f8fa\";\n    color=\"#8c959f\";\n    style=\"rounded,filled,dashed\";\n    fontcolor=\"#57606a\";\n");
     } else {
         try w.writeAll("    fillcolor=\"#fcfaff\";\n    color=\"#d8c2f5\";\n    fontcolor=\"#5b3a8f\";\n");
     }
     const kind = groupKind(group);
     var suffix: []const u8 = "";
-    if (group.cycle_files > 0) suffix = " · cycle";
-    if (group.file_count > 0 and group.generated_count == group.file_count) suffix = " · generated";
+    if (st.cycle_files > 0) suffix = " · cycle";
+    if (st.file_count > 0 and st.generated_count == st.file_count) suffix = " · generated";
     const label = try h.gpa.print("{s}\n{s} · {d} {s}{s}", .{
         group.name,
         kind,
-        group.file_count,
-        plural(group.file_count, "file", "files"),
+        st.file_count,
+        plural(st.file_count, "file", "files"),
         suffix,
     });
     try w.writeAll("    label=");
@@ -509,14 +568,14 @@ fn writeFileNode(w: *std.Io.Writer, model_ptr: *const Model, file_idx: u32) !voi
     try w.writeAll("];\n");
 }
 
-fn writeFileEdges(w: *std.Io.Writer, model_ptr: *const Model, h: *const Hierarchy) !void {
+fn writeFileEdges(w: *std.Io.Writer, model_ptr: *const Model, h: *const Hierarchy, diff_opt: ?*const diff.DiffReport) !void {
     const gpa = model_ptr.gpa;
     for (model_ptr.files.items, 0..) |file, file_idx| {
-        if (!h.file_visible[file_idx]) continue;
+        if (!fileInScope(model_ptr, h, file_idx, diff_opt)) continue;
         for (file.imports.items) |imp| {
             if (imp.excluded) continue;
             const target = imp.resolved orelse continue;
-            if (!h.file_visible[target]) continue;
+            if (!fileInScope(model_ptr, h, target, diff_opt)) continue;
             const target_file = model_ptr.files.items[target];
             try w.print("  f{d} -> f{d} [", .{ file_idx, target });
             if (target_file.generated) {
@@ -539,10 +598,10 @@ fn writeFileEdges(w: *std.Io.Writer, model_ptr: *const Model, h: *const Hierarch
     }
 }
 
-fn writeExternalEdges(w: *std.Io.Writer, model_ptr: *const Model, h: *const Hierarchy, externals: *const Externals) !void {
+fn writeExternalEdges(w: *std.Io.Writer, model_ptr: *const Model, h: *const Hierarchy, diff_opt: ?*const diff.DiffReport, externals: *const Externals) !void {
     const gpa = model_ptr.gpa;
     for (model_ptr.files.items, 0..) |file, file_idx| {
-        if (!h.file_visible[file_idx]) continue;
+        if (!fileInScope(model_ptr, h, file_idx, diff_opt)) continue;
         for (file.imports.items) |imp| {
             if (imp.excluded or imp.resolved != null) continue;
             if (Model.isExternalImport(imp.raw)) continue;
@@ -661,13 +720,15 @@ pub fn writePayload(
     layout: *const Layout,
     diff_opt: ?*const diff.DiffReport,
 ) !void {
-    var externals = try Externals.collect(h.gpa, model_ptr, h);
+    var externals = try Externals.collect(h.gpa, model_ptr, h, diff_opt);
     defer externals.deinit();
+    const scope_stats = try computeScopeStats(model_ptr, h, diff_opt);
+    defer h.gpa.free(scope_stats);
 
     var s: std.json.Stringify = .{ .writer = w };
     try s.beginObject();
     try s.objectField("groups");
-    try writeGroups(&s, h);
+    try writeGroups(&s, h, scope_stats);
     try s.objectField("nodes");
     try writeNodes(&s, model_ptr, h, layout, diff_opt);
     try s.objectField("externals");
@@ -675,7 +736,7 @@ pub fn writePayload(
     try s.objectField("edges");
     try writePayloadEdges(&s, model_ptr, h, diff_opt);
     try s.objectField("externalEdges");
-    try writePayloadExternalEdges(&s, model_ptr, h, &externals);
+    try writePayloadExternalEdges(&s, model_ptr, h, diff_opt, &externals);
     if (diff_opt) |d| {
         try s.objectField("diff");
         try writeDiffPayload(&s, d);
@@ -683,10 +744,11 @@ pub fn writePayload(
     try s.endObject();
 }
 
-fn writeGroups(s: *std.json.Stringify, h: *const Hierarchy) !void {
+fn writeGroups(s: *std.json.Stringify, h: *const Hierarchy, scope_stats: []const GroupScopeStats) !void {
     try s.beginArray();
     for (h.groups.items, 0..) |group, group_idx| {
-        if (group_idx != root_group and group.file_count == 0) continue;
+        const st = scope_stats[group_idx];
+        if (group_idx != root_group and st.file_count == 0) continue;
         try s.beginObject();
         try s.objectField("id");
         try s.write(@as(u32, @intCast(group_idx)));
@@ -699,11 +761,11 @@ fn writeGroups(s: *std.json.Stringify, h: *const Hierarchy) !void {
         try s.objectField("kind");
         try s.write(groupKind(&group));
         try s.objectField("fileCount");
-        try s.write(group.file_count);
+        try s.write(st.file_count);
         try s.objectField("generated");
-        try s.write(group.file_count > 0 and group.generated_count == group.file_count);
+        try s.write(st.file_count > 0 and st.generated_count == st.file_count);
         try s.objectField("cycle");
-        try s.write(group.cycle_files > 0);
+        try s.write(st.cycle_files > 0);
         try s.objectField("facade");
         try s.write(group.is_facade);
         try s.endObject();
@@ -727,7 +789,7 @@ fn writeNodes(
 ) !void {
     try s.beginArray();
     for (model_ptr.files.items, 0..) |file, file_idx| {
-        if (!h.file_visible[file_idx]) continue;
+        if (!fileInScope(model_ptr, h, file_idx, diff_opt)) continue;
         const box = layout.fileBox(@intCast(file_idx)) orelse Box{
             .x = @as(f64, @floatFromInt(file_idx % 10)) * 190.0,
             .y = @as(f64, @floatFromInt(file_idx / 10)) * 90.0,
@@ -854,12 +916,12 @@ fn writePayloadEdges(
 ) !void {
     try s.beginArray();
     for (model_ptr.files.items, 0..) |file, file_idx| {
-        if (!h.file_visible[file_idx]) continue;
+        if (!fileInScope(model_ptr, h, file_idx, diff_opt)) continue;
         const from_label = model_ptr.fileLabel(@intCast(file_idx));
         for (file.imports.items) |imp| {
             if (imp.excluded) continue;
             const target = imp.resolved orelse continue;
-            if (!h.file_visible[target]) continue;
+            if (!fileInScope(model_ptr, h, target, diff_opt)) continue;
             const to_label = model_ptr.fileLabel(target);
             const is_added = if (diff_opt) |d| d.hasAddedEdge(h.gpa, from_label, to_label) else false;
             try writePayloadEdge(
@@ -914,10 +976,10 @@ fn writeDiffPayload(s: *std.json.Stringify, d: *const diff.DiffReport) !void {
     try s.endObject();
 }
 
-fn writePayloadExternalEdges(s: *std.json.Stringify, model_ptr: *const Model, h: *const Hierarchy, externals: *const Externals) !void {
+fn writePayloadExternalEdges(s: *std.json.Stringify, model_ptr: *const Model, h: *const Hierarchy, diff_opt: ?*const diff.DiffReport, externals: *const Externals) !void {
     try s.beginArray();
     for (model_ptr.files.items, 0..) |file, file_idx| {
-        if (!h.file_visible[file_idx]) continue;
+        if (!fileInScope(model_ptr, h, file_idx, diff_opt)) continue;
         for (file.imports.items) |imp| {
             if (imp.excluded or imp.resolved != null) continue;
             if (Model.isExternalImport(imp.raw)) continue;
@@ -938,11 +1000,11 @@ const Externals = struct {
     names: std.ArrayList([]const u8) = .empty,
     by_name: std.StringHashMapUnmanaged(u32) = .empty,
 
-    fn collect(gpa: Gpa, model_ptr: *const Model, h: *const Hierarchy) !Externals {
+    fn collect(gpa: Gpa, model_ptr: *const Model, h: *const Hierarchy, diff_opt: ?*const diff.DiffReport) !Externals {
         var externals = Externals{ .gpa = gpa };
         errdefer externals.deinit();
         for (model_ptr.files.items, 0..) |file, file_idx| {
-            if (!h.file_visible[file_idx]) continue;
+            if (!fileInScope(model_ptr, h, file_idx, diff_opt)) continue;
             for (file.imports.items) |imp| {
                 if (imp.excluded or imp.resolved != null) continue;
                 if (Model.isExternalImport(imp.raw)) continue;
@@ -1073,7 +1135,7 @@ test "detailed graph nests submodules inside facades" {
 
     var aw = std.Io.Writer.Allocating.init(alloc);
     defer aw.deinit();
-    try writeDetailed(&aw.writer, &m, &h);
+    try writeDetailed(&aw.writer, &m, &h, null);
     const dot = aw.written();
 
     try std.testing.expect(mem.find(u8, dot, "digraph imports") != null);
@@ -1206,4 +1268,44 @@ test "module cycles ignore test-only imports" {
     // The same import becomes a production edge once a non-test reference exists.
     m.files.items[b].imports.items[0].prod_refs = 1;
     try std.testing.expectEqual(@as(usize, 1), (try detectModuleCycles(alloc, &m, &hierarchy)).len);
+}
+
+test "writeDetailed and writePayload prune files outside diff focus" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var m = Model{ .gpa = alloc, .root = "", .title = "test", .settings = .{} };
+    const a = try m.addFile("src/mod_a/a.zig", "");
+    const b = try m.addFile("src/mod_b/b.zig", "");
+    const c = try m.addFile("src/mod_c/c.zig", "");
+    try m.files.items[a].imports.append(alloc, .{ .raw = "../mod_b/b.zig", .line = 1, .resolved = b });
+    try m.files.items[b].imports.append(alloc, .{ .raw = "../mod_c/c.zig", .line = 1, .resolved = c });
+
+    var h = try build(&m);
+    defer h.deinit();
+
+    var d = diff.DiffReport{ .base_label = "main", .focus_depth = 1 };
+    try d.focus.put(alloc, "src/mod_a/a.zig", {});
+    try d.focus.put(alloc, "src/mod_b/b.zig", {});
+
+    var dot_aw = std.Io.Writer.Allocating.init(alloc);
+    defer dot_aw.deinit();
+    try writeDetailed(&dot_aw.writer, &m, &h, &d);
+    const dot = dot_aw.written();
+    try std.testing.expect(mem.find(u8, dot, "a.zig") != null);
+    try std.testing.expect(mem.find(u8, dot, "b.zig") != null);
+    try std.testing.expect(mem.find(u8, dot, "c.zig") == null);
+    try std.testing.expect(mem.find(u8, dot, "mod_c") == null);
+
+    var layout = Layout.empty(alloc);
+    defer layout.deinit();
+    var json_aw = std.Io.Writer.Allocating.init(alloc);
+    defer json_aw.deinit();
+    try writePayload(&json_aw.writer, &m, &h, &layout, &d);
+    const json = json_aw.written();
+    try std.testing.expect(mem.find(u8, json, "src/mod_a/a.zig") != null);
+    try std.testing.expect(mem.find(u8, json, "src/mod_b/b.zig") != null);
+    try std.testing.expect(mem.find(u8, json, "src/mod_c/c.zig") == null);
+    try std.testing.expect(mem.find(u8, json, "mod_c") == null);
 }
