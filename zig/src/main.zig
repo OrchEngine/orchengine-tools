@@ -38,6 +38,8 @@ const usage =
     \\      --format <fmt>    check output: text or json (default: text)
     \\      --zlint-report <file>  read zlint JSONL findings
     \\      --diff <ref|dir>  compare call stacks & imports against a git ref or directory
+    \\      --diff-depth <n>  import-graph focus depth for --diff (default: 2)
+    \\      --diff-full       include full general report sections in --diff mode
     \\  -h, --help            print this help
     \\
     \\Output: report.html, imports.dot/svg, calls.dot/svg, fields.dot/svg.
@@ -66,6 +68,8 @@ pub fn main(init: std.process.Init) !void {
     var check_format: check.Format = .text;
     var zlint_report: ?[]const u8 = null;
     var diff_arg: ?[]const u8 = null;
+    var diff_depth: u32 = 2;
+    var diff_full = false;
     var exclude_args: std.ArrayList([]const u8) = .empty;
     var graph_exclude_args: std.ArrayList([]const u8) = .empty;
 
@@ -174,6 +178,18 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(2);
             }
             diff_arg = args[i];
+        } else if (mem.eql(u8, arg, "--diff-depth")) {
+            i += 1;
+            if (i == args.len) {
+                std.debug.print("zigdepends: --diff-depth requires a value\n", .{});
+                std.process.exit(2);
+            }
+            diff_depth = std.fmt.parseInt(u32, args[i], 10) catch {
+                std.debug.print("zigdepends: invalid --diff-depth '{s}'\n", .{args[i]});
+                std.process.exit(2);
+            };
+        } else if (mem.eql(u8, arg, "--diff-full")) {
+            diff_full = true;
         } else if (mem.startsWith(u8, arg, "-")) {
             std.debug.print("zigdepends: unknown option '{s}'\n\n{s}", .{ arg, usage });
             std.process.exit(2);
@@ -294,81 +310,21 @@ pub fn main(init: std.process.Init) !void {
             track_capabilities,
             track_fields,
             debug_io,
+            diff_depth,
+            diff_full,
         );
     }
 
     const diff_ptr: ?*const diff.DiffReport = if (diff_report) |*d| d else null;
     const paths = try report.write(&m, io, out_dir, with_graphs, diff_ptr);
 
-    var source_files: u32 = 0;
-    var generated_files: u32 = 0;
-    var direct_caps: u32 = 0;
-    var inherited_caps: u32 = 0;
-    var pure: u32 = 0;
-    var hidden: u32 = 0;
-    for (m.files.items) |file| {
-        if (file.generated) generated_files += 1 else source_files += 1;
-    }
-    for (m.fns.items) |f| {
-        if (!f.needs_allocator and !f.needs_io) pure += 1;
-        if ((f.sig_allocator or f.direct_allocator) or (f.sig_io or f.direct_io)) direct_caps += 1;
-        if (f.inherited_allocator or f.inherited_io) inherited_caps += 1;
-        if ((f.needs_allocator and f.alloc_source == .inherited) or
-            (f.needs_io and f.io_source == .inherited)) hidden += 1;
-    }
-
-    std.debug.print(
-        "files: {d} source + {d} generated ({d} excluded)  functions: {d}\n" ++
-            "calls: {d}  unresolved: {d}\n",
-        .{
-            source_files,
-            generated_files,
-            m.excluded_files.items.len,
-            m.fns.items.len,
-            m.calls.items.len,
-            m.unresolved_calls,
-        },
-    );
-    if (m.config.track_capabilities) {
-        std.debug.print("capabilities: {d} direct, {d} inherited, {d} pure, {d} unattributed\n", .{
-            direct_caps,
-            inherited_caps,
-            pure,
-            hidden,
-        });
-    }
-    if (m.config.track_fields) {
-        std.debug.print("fields: {d} types, {d} fields, {d} accesses\n", .{
-            m.types.items.len,
-            m.fields.items.len,
-            m.field_accesses.items.len,
-        });
-    }
-    std.debug.print("findings: {d}  debt: {d} zlint + {d} project minutes\n", .{
-        m.findings.items.len,
-        m.zlint_debt,
-        m.project_debt,
-    });
-    std.debug.print(
-        "import cycles: {d}  module cycles: {d}  recursion: {d}  debt: {d} min (~{d:.1} h)\n" ++
-            "report: {s}\n" ++
-            "dot:    {s}\n" ++
-            "dot:    {s}\n",
-        .{
-            m.import_cycles.items.len,
-            m.module_cycles.items.len,
-            m.call_cycles.items.len,
-            m.total_debt,
-            @as(f64, @floatFromInt(m.total_debt)) / 60.0,
-            paths.html,
-            paths.imports_dot,
-            paths.calls_dot,
-        },
-    );
-    if (m.config.track_fields) std.debug.print("fields: {s}\n", .{paths.fields_dot});
-    if (diff_ptr) |d| {
+    if (diff_ptr != null and !diff_full) {
+        const d = diff_ptr.?;
         std.debug.print(
-            "diff vs {s}: +{d}/-{d} fns, +{d}/-{d} calls, +{d}/-{d} stacks, +{d}/-{d} files, +{d}/-{d} imports, +{d}/-{d} mod-imports\n",
+            "diff vs {s}: +{d}/-{d} fns, +{d}/-{d} calls, +{d}/-{d} stacks, +{d}/-{d} files, +{d}/-{d} imports, +{d}/-{d} mod-imports\n" ++
+                "focus:  {d} files (depth {d})\n" ++
+                "report: {s}\n" ++
+                "dot:    {s}\n",
             .{
                 d.base_label,
                 d.added_fns.items.len,
@@ -383,8 +339,100 @@ pub fn main(init: std.process.Init) !void {
                 d.removed_file_edges.items.len,
                 d.added_module_edges.items.len,
                 d.removed_module_edges.items.len,
+                d.focus.count(),
+                d.focus_depth,
+                paths.html,
+                paths.imports_dot,
             },
         );
+    } else {
+        var source_files: u32 = 0;
+        var generated_files: u32 = 0;
+        var direct_caps: u32 = 0;
+        var inherited_caps: u32 = 0;
+        var pure: u32 = 0;
+        var hidden: u32 = 0;
+        for (m.files.items) |file| {
+            if (file.generated) generated_files += 1 else source_files += 1;
+        }
+        for (m.fns.items) |f| {
+            if (!f.needs_allocator and !f.needs_io) pure += 1;
+            if ((f.sig_allocator or f.direct_allocator) or (f.sig_io or f.direct_io)) direct_caps += 1;
+            if (f.inherited_allocator or f.inherited_io) inherited_caps += 1;
+            if ((f.needs_allocator and f.alloc_source == .inherited) or
+                (f.needs_io and f.io_source == .inherited)) hidden += 1;
+        }
+
+        std.debug.print(
+            "files: {d} source + {d} generated ({d} excluded)  functions: {d}\n" ++
+                "calls: {d}  unresolved: {d}\n",
+            .{
+                source_files,
+                generated_files,
+                m.excluded_files.items.len,
+                m.fns.items.len,
+                m.calls.items.len,
+                m.unresolved_calls,
+            },
+        );
+        if (m.config.track_capabilities) {
+            std.debug.print("capabilities: {d} direct, {d} inherited, {d} pure, {d} unattributed\n", .{
+                direct_caps,
+                inherited_caps,
+                pure,
+                hidden,
+            });
+        }
+        if (m.config.track_fields) {
+            std.debug.print("fields: {d} types, {d} fields, {d} accesses\n", .{
+                m.types.items.len,
+                m.fields.items.len,
+                m.field_accesses.items.len,
+            });
+        }
+        std.debug.print("findings: {d}  debt: {d} zlint + {d} project minutes\n", .{
+            m.findings.items.len,
+            m.zlint_debt,
+            m.project_debt,
+        });
+        std.debug.print(
+            "import cycles: {d}  module cycles: {d}  recursion: {d}  debt: {d} min (~{d:.1} h)\n" ++
+                "report: {s}\n" ++
+                "dot:    {s}\n",
+            .{
+                m.import_cycles.items.len,
+                m.module_cycles.items.len,
+                m.call_cycles.items.len,
+                m.total_debt,
+                @as(f64, @floatFromInt(m.total_debt)) / 60.0,
+                paths.html,
+                paths.imports_dot,
+            },
+        );
+        if (paths.calls_dot) |cd| std.debug.print("dot:    {s}\n", .{cd});
+        if (m.config.track_fields) {
+            if (paths.fields_dot) |fd| std.debug.print("fields: {s}\n", .{fd});
+        }
+        if (diff_ptr) |d| {
+            std.debug.print(
+                "diff vs {s}: +{d}/-{d} fns, +{d}/-{d} calls, +{d}/-{d} stacks, +{d}/-{d} files, +{d}/-{d} imports, +{d}/-{d} mod-imports\n",
+                .{
+                    d.base_label,
+                    d.added_fns.items.len,
+                    d.removed_fns.items.len,
+                    d.added_calls.items.len,
+                    d.removed_calls.items.len,
+                    d.added_stacks.items.len,
+                    d.removed_stacks.items.len,
+                    d.added_files.items.len,
+                    d.removed_files.items.len,
+                    d.added_file_edges.items.len,
+                    d.removed_file_edges.items.len,
+                    d.added_module_edges.items.len,
+                    d.removed_module_edges.items.len,
+                },
+            );
+        }
     }
 
     if (open_report) openReport(io, arena, cwd, paths.html);
@@ -404,12 +452,15 @@ fn runDiff(
     track_capabilities: bool,
     track_fields: bool,
     debug_io: bool,
+    diff_depth: u32,
+    diff_full: bool,
 ) !diff.DiffReport {
     var tmp_dir_to_clean: ?[]const u8 = null;
     defer if (tmp_dir_to_clean) |tmp| {
         _ = std.process.run(arena, io, .{ .argv = &.{ "rm", "-rf", tmp } }) catch {};
     };
 
+    var extra_changed: std.ArrayList([]const u8) = .empty;
     const resolved_dir = if (std.Io.Dir.path.isAbsolute(base_spec))
         try std.Io.Dir.path.resolveAlloc(arena, &.{base_spec})
     else
@@ -458,6 +509,25 @@ fn runDiff(
             std.debug.print("zigdepends: cannot archive git ref '{s}': {s}\n", .{ base_spec, archive_res.stderr });
             std.process.exit(2);
         }
+
+        const gd_res = std.process.run(arena, io, .{
+            .argv = &.{ "git", "-C", repo_root, "diff", "--name-only", base_spec, "--", "*.zig" },
+        }) catch null;
+        if (gd_res) |res| {
+            if (res.term.success()) {
+                var lines = mem.splitScalar(u8, res.stdout, '\n');
+                while (lines.next()) |raw_line| {
+                    const line = mem.trimEnd(u8, raw_line, "\r ");
+                    if (line.len == 0) continue;
+                    if (rel_sub.len == 0) {
+                        try extra_changed.append(arena, line);
+                    } else if (mem.startsWith(u8, line, rel_sub) and line.len > rel_sub.len and line[rel_sub.len] == '/') {
+                        try extra_changed.append(arena, line[rel_sub.len + 1 ..]);
+                    }
+                }
+            }
+        }
+
         break :blk if (rel_sub.len == 0)
             tmp_dir
         else
@@ -497,7 +567,11 @@ fn runDiff(
 
     const base_h = try graph.build(&base_model);
     const head_h = try graph.build(head_model);
-    return diff.compute(arena, &base_model, &base_h, head_model, &head_h, base_spec);
+    return diff.compute(arena, &base_model, &base_h, head_model, &head_h, base_spec, .{
+        .focus_depth = diff_depth,
+        .full_report = diff_full,
+        .extra_changed_files = extra_changed.items,
+    });
 }
 
 fn openReport(io: Io, arena: model.Gpa, cwd: []const u8, html_path: []const u8) void {

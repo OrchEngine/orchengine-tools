@@ -40,6 +40,8 @@ pub const CallStackDiff = struct {
 pub const FileEdgeDiff = struct {
     from: []const u8,
     to: []const u8,
+    from_mod: ?[]const u8 = null,
+    to_mod: ?[]const u8 = null,
 };
 
 pub const ModuleEdgeDiff = struct {
@@ -71,8 +73,16 @@ pub const DiffReport = struct {
     file_status: std.StringHashMapUnmanaged(FileDiffStatus) = .empty,
     added_edge_keys: std.StringHashMapUnmanaged(void) = .empty,
 
+    focus_depth: u32 = 2,
+    full_report: bool = false,
+    focus: std.StringHashMapUnmanaged(void) = .empty,
+
     pub fn fileStatus(self: *const DiffReport, file_path: []const u8) FileDiffStatus {
         return self.file_status.get(file_path) orelse .unchanged;
+    }
+
+    pub fn inFocus(self: *const DiffReport, file_path: []const u8) bool {
+        return self.focus.contains(file_path);
     }
 
     pub fn hasAddedEdge(self: *const DiffReport, gpa: Gpa, from_path: []const u8, to_path: []const u8) bool {
@@ -107,6 +117,12 @@ fn topModuleName(h: *const graph.Hierarchy, file_idx: u32) ?[]const u8 {
     return null;
 }
 
+pub const ComputeOptions = struct {
+    focus_depth: u32 = 2,
+    full_report: bool = false,
+    extra_changed_files: []const []const u8 = &.{},
+};
+
 pub fn compute(
     gpa: Gpa,
     base_model: *const Model,
@@ -114,8 +130,13 @@ pub fn compute(
     head_model: *const Model,
     head_h: *const graph.Hierarchy,
     base_label: []const u8,
+    opts: ComputeOptions,
 ) !DiffReport {
-    var out = DiffReport{ .base_label = base_label };
+    var out = DiffReport{
+        .base_label = base_label,
+        .focus_depth = opts.focus_depth,
+        .full_report = opts.full_report,
+    };
 
     // 1. Files diff.
     var base_files: std.StringHashMapUnmanaged(u32) = .empty;
@@ -272,12 +293,47 @@ pub fn compute(
         }
     }
 
+    for (opts.extra_changed_files) |fl| {
+        try changed_files.put(gpa, fl, {});
+    }
+
     var it_cf = changed_files.keyIterator();
     while (it_cf.next()) |file_ptr| {
         const fl = file_ptr.*;
         if (head_files.contains(fl) and !out.file_status.contains(fl)) {
             try out.file_status.put(gpa, fl, .modified);
             try out.modified_files.append(gpa, fl);
+        }
+    }
+
+    // 4b. Focus set: seed with added/modified head files, BFS forward over resolved imports up to focus_depth.
+    const FocusItem = struct { idx: u32, depth: u32 };
+    var focus_queue: std.ArrayList(FocusItem) = .empty;
+    for (out.added_files.items) |fl| {
+        if (head_files.get(fl)) |idx| {
+            if (head_h.file_visible[idx] and !(try out.focus.getOrPut(gpa, fl)).found_existing) {
+                try focus_queue.append(gpa, .{ .idx = idx, .depth = 0 });
+            }
+        }
+    }
+    for (out.modified_files.items) |fl| {
+        if (head_files.get(fl)) |idx| {
+            if (head_h.file_visible[idx] and !(try out.focus.getOrPut(gpa, fl)).found_existing) {
+                try focus_queue.append(gpa, .{ .idx = idx, .depth = 0 });
+            }
+        }
+    }
+    var q_head: usize = 0;
+    while (q_head < focus_queue.items.len) : (q_head += 1) {
+        const cur = focus_queue.items[q_head];
+        if (cur.depth >= opts.focus_depth) continue;
+        for (head_model.files.items[cur.idx].imports.items) |imp| {
+            if (imp.excluded) continue;
+            const target = imp.resolved orelse continue;
+            if (!head_h.file_visible[target]) continue;
+            const target_label = head_model.fileLabel(target);
+            if ((try out.focus.getOrPut(gpa, target_label)).found_existing) continue;
+            try focus_queue.append(gpa, .{ .idx = target, .depth = cur.depth + 1 });
         }
     }
 
@@ -314,11 +370,17 @@ fn collectImportEdges(
             const target = imp.resolved orelse continue;
             if (!h.file_visible[target]) continue;
             const to_label = m.fileLabel(target);
+            const to_mod = topModuleName(h, target);
             const fk = try edgeKey(gpa, from_label, to_label);
-            try file_edges.put(gpa, fk, .{ .from = from_label, .to = to_label });
+            try file_edges.put(gpa, fk, .{
+                .from = from_label,
+                .to = to_label,
+                .from_mod = from_mod,
+                .to_mod = to_mod,
+            });
 
             if (from_mod) |fm| {
-                if (topModuleName(h, target)) |tm| {
+                if (to_mod) |tm| {
                     if (!mem.eql(u8, fm, tm)) {
                         const mk = try edgeKey(gpa, fm, tm);
                         try mod_edges.put(gpa, mk, .{ .from = fm, .to = tm });
@@ -714,7 +776,7 @@ test "diff detects added function, call edge, call stack, and file import" {
     try head.fns.items[1].callers.append(alloc, 0);
     const head_h = try graph.build(&head);
 
-    const d = try compute(alloc, &base, &base_h, &head, &head_h, "main");
+    const d = try compute(alloc, &base, &base_h, &head, &head_h, "main", .{});
     try std.testing.expectEqual(@as(usize, 1), d.added_files.items.len);
     try std.testing.expectEqual(@as(usize, 1), d.added_fns.items.len);
     try std.testing.expectEqualStrings("runHelper", d.added_fns.items[0].name);
@@ -724,4 +786,51 @@ test "diff detects added function, call edge, call stack, and file import" {
     try std.testing.expectEqual(@as(usize, 2), d.added_stacks.items[0].nodes.len);
     try std.testing.expect(d.added_stacks.items[0].nodes[1].is_added_fn);
     try std.testing.expect(d.added_stacks.items[0].nodes[1].is_added_edge);
+}
+
+test "diff focus BFS keeps 2-hop forward imports and hides deeper or unrelated files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const files = [_][]const u8{ "src/a.zig", "src/b.zig", "src/c.zig", "src/d.zig", "src/e.zig" };
+    var base = Model{ .gpa = alloc, .root = ".", .title = "base", .settings = .{} };
+    var head = Model{ .gpa = alloc, .root = ".", .title = "head", .settings = .{} };
+    for (files) |p| {
+        try base.files.append(alloc, .{ .path = p, .dir = "src", .source = "" });
+        try head.files.append(alloc, .{ .path = p, .dir = "src", .source = "" });
+    }
+    // Chain a -> b -> c -> d in both base and head; e is unrelated.
+    try base.files.items[0].imports.append(alloc, .{ .raw = "b.zig", .resolved = 1, .line = 1 });
+    try base.files.items[1].imports.append(alloc, .{ .raw = "c.zig", .resolved = 2, .line = 1 });
+    try base.files.items[2].imports.append(alloc, .{ .raw = "d.zig", .resolved = 3, .line = 1 });
+    try head.files.items[0].imports.append(alloc, .{ .raw = "b.zig", .resolved = 1, .line = 1 });
+    try head.files.items[1].imports.append(alloc, .{ .raw = "c.zig", .resolved = 2, .line = 1 });
+    try head.files.items[2].imports.append(alloc, .{ .raw = "d.zig", .resolved = 3, .line = 1 });
+
+    // Change a.zig by adding a function in head.
+    try head.fns.append(alloc, .{
+        .name = "changedFn",
+        .file = 0,
+        .line = 1,
+        .end_line = 3,
+        .start = 0,
+        .end = 10,
+        .params = 0,
+        .complexity = 1,
+        .nesting = 0,
+        .loc = 3,
+        .is_pub = true,
+        .has_doc = false,
+    });
+
+    const base_h = try graph.build(&base);
+    const head_h = try graph.build(&head);
+    const d = try compute(alloc, &base, &base_h, &head, &head_h, "main", .{ .focus_depth = 2 });
+
+    try std.testing.expect(d.inFocus("src/a.zig"));
+    try std.testing.expect(d.inFocus("src/b.zig"));
+    try std.testing.expect(d.inFocus("src/c.zig"));
+    try std.testing.expect(!d.inFocus("src/d.zig"));
+    try std.testing.expect(!d.inFocus("src/e.zig"));
 }
