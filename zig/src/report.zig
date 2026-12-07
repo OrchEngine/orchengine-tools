@@ -1317,9 +1317,9 @@ const StackTrie = struct {
             var parent_opt: ?u32 = null;
             for (stack.nodes) |sn| {
                 const key = if (parent_opt) |p|
-                    try std.fmt.allocPrint(gpa, "{d}:{s}::{s}", .{ p, sn.file, sn.name })
+                    try gpa.print("{d}:{s}::{s}", .{ p, sn.file, sn.name })
                 else
-                    try std.fmt.allocPrint(gpa, "root:{s}::{s}", .{ sn.file, sn.name });
+                    try gpa.print("root:{s}::{s}", .{ sn.file, sn.name });
                 const gop = try child_map.getOrPut(gpa, key);
                 const node_idx: u32 = if (gop.found_existing)
                     gop.value_ptr.*
@@ -1435,7 +1435,7 @@ fn writeStackTrieNode(
 }
 
 fn callEdgeKey(gpa: Gpa, caller_file: []const u8, caller_name: []const u8, callee_file: []const u8, callee_name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(gpa, "{s}::{s}->{s}::{s}", .{ caller_file, caller_name, callee_file, callee_name });
+    return gpa.print("{s}::{s}->{s}::{s}", .{ caller_file, caller_name, callee_file, callee_name });
 }
 
 fn collectStackEdgeKeys(gpa: Gpa, stacks: []const diff.CallStackDiff, seen: *std.StringHashMapUnmanaged(void)) !void {
