@@ -831,13 +831,13 @@ fn writeNodes(
         try s.objectField("diff");
         try s.write(diff_status);
         try s.objectField("structs");
-        try writeFileStructs(s, model_ptr, @intCast(file_idx));
+        try writeFileStructs(s, model_ptr, @intCast(file_idx), diff_opt);
         try s.endObject();
     }
     try s.endArray();
 }
 
-fn writeFileStructs(s: *std.json.Stringify, model_ptr: *const Model, file_idx: u32) !void {
+fn writeFileStructs(s: *std.json.Stringify, model_ptr: *const Model, file_idx: u32, diff_opt: ?*const diff.DiffReport) !void {
     try s.beginArray();
     for (model_ptr.types.items, 0..) |t, type_idx| {
         if (t.file != file_idx) continue;
@@ -852,6 +852,9 @@ fn writeFileStructs(s: *std.json.Stringify, model_ptr: *const Model, file_idx: u
         try s.write(t.has_init);
         try s.objectField("hasDeinit");
         try s.write(t.has_deinit);
+        if (diff_opt) |d| {
+            if (d.structChangeForType(@intCast(type_idx))) |sc| try writeStructContract(s, sc);
+        }
         try s.objectField("fields");
         try s.beginArray();
         for (t.fields.items) |field_id| {
@@ -879,6 +882,46 @@ fn writeFileStructs(s: *std.json.Stringify, model_ptr: *const Model, file_idx: u
         try s.endObject();
     }
     try s.endArray();
+}
+
+fn writeMemberChanges(s: *std.json.Stringify, change: []const u8, items: []const diff.MemberChange) !void {
+    for (items) |m| {
+        try s.beginObject();
+        try s.objectField("change");
+        try s.write(change);
+        try s.objectField("member");
+        try s.write(m.member);
+        try s.objectField("before");
+        try s.write(m.before orelse "");
+        try s.objectField("after");
+        try s.write(m.after orelse "");
+        try s.endObject();
+    }
+}
+
+fn writeStructContract(s: *std.json.Stringify, sc: *const diff.StructChange) !void {
+    try s.objectField("contract");
+    try s.beginObject();
+    try s.objectField("kind");
+    try s.write(@tagName(sc.kind));
+    try s.objectField("fields");
+    try s.beginArray();
+    try writeMemberChanges(s, "added", sc.added_fields);
+    try writeMemberChanges(s, "removed", sc.removed_fields);
+    try writeMemberChanges(s, "retyped", sc.retyped_fields);
+    try writeMemberChanges(s, "default", sc.default_changes);
+    try s.endArray();
+    try s.objectField("methods");
+    try s.beginArray();
+    try writeMemberChanges(s, "added", sc.methods_added);
+    try writeMemberChanges(s, "removed", sc.methods_removed);
+    try writeMemberChanges(s, "changed", sc.methods_changed);
+    try s.endArray();
+    try s.objectField("init");
+    try s.write(if (sc.init_added) "added" else if (sc.init_removed) "removed" else "unchanged");
+    try s.objectField("deinit");
+    try s.write(if (sc.deinit_added) "added" else if (sc.deinit_removed) "removed" else "unchanged");
+    try s.endObject();
 }
 
 fn writeExternals(s: *std.json.Stringify, layout: *const Layout, externals: *const Externals) !void {

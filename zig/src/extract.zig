@@ -157,6 +157,8 @@ fn collectContainers(model_ptr: *Model, ast: *const Ast, source: []const u8, fil
             .name = name,
             .file = file_idx,
             .line = Model.lineOf(source, start),
+            .start = start,
+            .end = model.spanEnd(ast, node),
         });
         try model_ptr.files.items[file_idx].type_names.put(gpa, name, type_id);
         try list.append(gpa, .{
@@ -188,6 +190,10 @@ fn collectContainers(model_ptr: *Model, ast: *const Ast, source: []const u8, fil
             .container = container.name,
             .file = file_idx,
             .line = Model.lineOf(source, model.spanStart(ast, node)),
+            .default_text = if (field.ast.value_expr.unwrap()) |value_expr|
+                mem.trim(u8, model.tokenTextRange(ast, value_expr, source), " \t\r\n")
+            else
+                null,
             .is_pointer = mem.findScalar(u8, field_type, '*') != null,
             .is_slice = mem.startsWith(u8, mem.trimStart(u8, field_type, " \t"), "["),
             .is_allocator = looksAllocator(field_type),
@@ -920,16 +926,31 @@ fn parseFile(model_ptr: *Model, io: Io, path: []const u8, rel_path: []const u8) 
 
         var sig_allocator = false;
         var sig_io = false;
+        var sig_buf: std.ArrayList(u8) = .empty;
+        try sig_buf.appendSlice(gpa, name);
+        try sig_buf.append(gpa, '(');
+        var first_param = true;
         var param_it = proto.iterate(&ast);
         while (param_it.next()) |param| {
-            const type_expr = param.type_expr orelse continue;
+            if (!first_param) try sig_buf.appendSlice(gpa, ", ");
+            first_param = false;
+            const type_expr = param.type_expr orelse {
+                try sig_buf.appendSlice(gpa, if (param.anytype_ellipsis3 != null) "anytype" else "…");
+                continue;
+            };
             const text = model.tokenTextRange(&ast, type_expr, source);
+            try sig_buf.appendSlice(gpa, text);
             if (looksAllocator(text)) sig_allocator = true;
             if (looksIoType(text)) sig_io = true;
             if (containsIgnoreCase(text, "std.process.Init")) {
                 sig_allocator = true;
                 sig_io = true;
             }
+        }
+        try sig_buf.append(gpa, ')');
+        if (proto.ast.return_type.unwrap()) |ret| {
+            try sig_buf.append(gpa, ' ');
+            try sig_buf.appendSlice(gpa, model.tokenTextRange(&ast, ret, source));
         }
 
         const nesting = nestingDepth(&ast, start, end);
@@ -948,6 +969,7 @@ fn parseFile(model_ptr: *Model, io: Io, path: []const u8, rel_path: []const u8) 
             .start = start,
             .end = end,
             .params = @intCast(proto.ast.params.len),
+            .sig_text = try sig_buf.toOwnedSlice(gpa),
             .complexity = complexity,
             .nesting = nesting,
             .loc = loc,

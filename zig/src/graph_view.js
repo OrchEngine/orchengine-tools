@@ -1164,19 +1164,56 @@
         applyView();
     }
 
+    function contractPill(change) {
+        const map = {
+            added: ["green", "+ added"],
+            removed: ["red", "− removed"],
+            retyped: ["orange", "± retyped"],
+            "default": ["purple", "± default"],
+            changed: ["orange", "± signature"]
+        };
+        const entry = map[change] || ["", change];
+        return '<span class="pill ' + entry[0] + '">' + entry[1] + '</span>';
+    }
+
     function renderStructCardHtml(file, st, highlightName) {
         const isHi = highlightName && st.name === highlightName;
-        let html = '<div class="struct-card"' + (isHi ? ' style="border-color:#8250df;box-shadow:0 0 0 2px rgba(130,80,223,0.18)"' : '') + ' data-struct-card="' + escapeHtml(st.name) + '">';
-        html += '<div class="struct-card-head"><span class="mono">' + escapeHtml(st.name) + '</span><span>';
+        const contract = st.contract || null;
+        const fieldMarks = {};
+        if (contract && contract.fields) {
+            contract.fields.forEach(function (f) {
+                if (f.change !== "removed") fieldMarks[f.member] = f;
+            });
+        }
+        const contractChanged = contract && (contract.kind !== "modified" || (contract.fields && contract.fields.length) || (contract.methods && contract.methods.length) || contract.init !== "unchanged" || contract.deinit !== "unchanged");
+        let html = '<details class="struct-card' + (contractChanged ? ' has-contract' : '') + '" open' + (isHi ? ' style="border-color:#8250df;box-shadow:0 0 0 2px rgba(130,80,223,0.18)"' : '') + ' data-struct-card="' + escapeHtml(st.name) + '">';
+        html += '<summary class="struct-card-head"><span class="mono">' + escapeHtml(st.name) + '</span><span>';
+        if (contractChanged) {
+            html += '<span class="pill purple">' + (contract.kind === "added" ? "+ new struct" : contract.kind === "removed" ? "− removed struct" : "± contract changed") + '</span>';
+        }
         if (st.hasInit) html += '<span class="pill green">init</span>';
         if (st.hasDeinit) html += '<span class="pill purple">deinit</span>';
-        html += '<span class="muted mono">:' + st.line + '</span></span></div>';
+        html += '<span class="muted mono">:' + st.line + '</span></span></summary>';
+        if (contract) {
+            html += '<div class="struct-contract">';
+            (contract.fields || []).forEach(function (f) {
+                html += '<div class="struct-contract-row">' + contractPill(f.change) + ' <span class="mono">' + escapeHtml(f.member) + '</span> <span class="muted">' + escapeHtml(f.before || "—") + ' → ' + escapeHtml(f.after || "—") + '</span></div>';
+            });
+            (contract.methods || []).forEach(function (f) {
+                html += '<div class="struct-contract-row">' + contractPill(f.change) + ' <span class="mono">' + escapeHtml(f.member) + '</span> <span class="muted">' + escapeHtml(f.before || "—") + ' → ' + escapeHtml(f.after || "—") + '</span></div>';
+            });
+            if (contract.init !== "unchanged") html += '<div class="struct-contract-row"><span class="pill ' + (contract.init === "added" ? "green" : "red") + '">' + (contract.init === "added" ? "+ init" : "− init") + '</span></div>';
+            if (contract.deinit !== "unchanged") html += '<div class="struct-contract-row"><span class="pill ' + (contract.deinit === "added" ? "green" : "red") + '">' + (contract.deinit === "added" ? "+ deinit" : "− deinit") + '</span></div>';
+            html += '</div>';
+        }
         html += '<div class="struct-fields">';
         if (!st.fields || st.fields.length === 0) {
             html += '<div class="struct-field"><span class="muted">No fields</span></div>';
         } else {
             st.fields.forEach(function (f) {
-                html += '<div class="struct-field"><div><span class="struct-field-name mono">' + escapeHtml(f.name) + '</span> <span class="struct-field-type mono">: ' + escapeHtml(f.type) + '</span></div>';
+                const mark = fieldMarks[f.name];
+                const markClass = mark ? (mark.change === "added" ? " added" : " changed") : "";
+                html += '<div class="struct-field' + markClass + '"><div><span class="struct-field-name mono">' + escapeHtml(f.name) + '</span> <span class="struct-field-type mono">: ' + escapeHtml(f.type) + '</span>' + (mark ? ' ' + contractPill(mark.change) : '') + '</div>';
                 html += '<div class="struct-field-meta">';
                 if (f.isAllocator) html += '<span class="pill blue">alloc</span>';
                 if (f.isIo) html += '<span class="pill orange">io</span>';
@@ -1186,7 +1223,14 @@
                 html += '</div></div>';
             });
         }
-        html += '</div></div>';
+        if (contract && contract.fields) {
+            contract.fields.forEach(function (f) {
+                if (f.change !== "removed") return;
+                html += '<div class="struct-field removed"><div><span class="struct-field-name mono">' + escapeHtml(f.member) + '</span> <span class="struct-field-type mono">' + escapeHtml(f.before || "") + '</span></div>';
+                html += '<div class="struct-field-meta"><span class="pill red">− removed</span></div></div>';
+            });
+        }
+        html += '</div></details>';
         return html;
     }
 

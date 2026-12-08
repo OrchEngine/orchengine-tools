@@ -204,10 +204,14 @@ Flags:
 - `--check` — print findings and exit nonzero on errors; no report or browser.
 - `--format text|json` — check output format (default: text).
 - `--zlint-report <file>` — read zlint `--format json` JSONL findings.
-- `--diff <ref|dir>` — compare call stacks, call edges, and imports against a git
-  ref or directory. Renders a focused review report (diff summary, call-stack
-  trees, nested module/file import changes, and a dependency graph pruned to the
-  changed files and their forward imports).
+- `--diff <ref|dir>` — compare call stacks, call edges, capabilities, struct
+  contracts, and imports against a git ref or directory. Renders a focused
+  review report: call-stack trees with one-hop caller/callee context,
+  capability changes (`alloc`/`io`) for functions whose requirements changed,
+  struct contract changes (added/removed/retyped fields, changed defaults, and
+  method signature changes), module-grouped import changes with per-edge
+  counts, and a dependency graph pruned to the changed files and their forward
+  imports.
 - `--diff-depth <n>` — import-graph focus depth for `--diff` (default 2).
 - `--diff-full` — include all general report sections and graphs in `--diff`
   mode.
