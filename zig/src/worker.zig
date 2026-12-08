@@ -1,10 +1,21 @@
-//! PR status worker: polls GitHub and keeps one Zulip topic per pull request.
+//! PR status worker: polls GitHub and keeps one card per pull request in Zulip.
 //!
-//! For every open PR in one repository the worker maintains a status message
-//! (PR state + check-run counts) and relays the dependency report link as soon
-//! as it appears in the PR comments. Closed PRs resolve their topic; reopened
-//! ones restore it. State lives in a small JSON file so a restart does not
-//! repost, and every cycle reloads it from disk.
+//! The channel is a feed of work that needs a person, not a mirror of GitHub
+//! activity. Each PR gets one topic and one card message that the worker edits
+//! in place; CI results, bot reviews, pushes, and merges change the card
+//! without writing a new message. A message is only sent when a human has to
+//! act:
+//!
+//!   * a PR becomes ready for review (this posts its card), and
+//!   * a human reviewer requests changes, or
+//!   * a human is newly asked to review.
+//!
+//! Drafts have no card. Closed and merged PRs get a final card and a resolved
+//! topic (`✔ ...`), again without a new message.
+//!
+//! State lives in a small JSON file so a restart does not repost, and every
+//! cycle reloads it from disk. Old state files stay readable: unknown fields
+//! are ignored and new fields fall back to their defaults.
 //!
 //! This is tooling, not an OrchEngine workflow: it talks to the GitHub and
 //! Zulip HTTP APIs directly with `std.http`, so it needs no runtime.
@@ -37,8 +48,12 @@ const PrState = struct {
     number: i64,
     topic: []const u8 = "",
     status_message_id: ?i64 = null,
-    last_status: []const u8 = "",
-    last_report_url: []const u8 = "",
+    /// Last card content written, so a cycle only edits real changes.
+    card: []const u8 = "",
+    /// Last review state (`draft`, `waiting`, `changes_requested`, `approved`).
+    review: []const u8 = "",
+    /// Comma-separated human reviewers asked to review, as of the last cycle.
+    requested: []const u8 = "",
     resolved: bool = false,
 };
 
@@ -194,6 +209,7 @@ fn zulipCall(
 /// and escapes everything else as `%XX`, with a space as `+`.
 fn encodeForm(allocator: Allocator, fields: []const Field) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
     for (fields, 0..) |field, index| {
         if (index > 0) try out.append(allocator, '&');
         try appendEncoded(allocator, &out, field.name);
@@ -279,8 +295,12 @@ fn latestReportUrl(ctx: *Ctx, config: Config, number: i64) ![]const u8 {
     const reply = try githubGet(ctx.*, config.github_token, url);
     const parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, reply.body, .{}) catch
         return error.GithubInvalidJson;
+    return latestReportFrom(parsed.value.array.items);
+}
+
+fn latestReportFrom(comments: []std.json.Value) []const u8 {
     var latest: []const u8 = "";
-    for (parsed.value.array.items) |comment| {
+    for (comments) |comment| {
         const body = comment.object.get("body") orelse continue;
         if (body != .string) continue;
         const marker = mem.find(u8, body.string, report_marker) orelse continue;
@@ -291,6 +311,141 @@ fn latestReportUrl(ctx: *Ctx, config: Config, number: i64) ![]const u8 {
         latest = after[0..close];
     }
     return latest;
+}
+
+const ReviewState = enum {
+    waiting,
+    changes_requested,
+    approved,
+
+    fn label(self: ReviewState) []const u8 {
+        return switch (self) {
+            .waiting => "waiting",
+            .changes_requested => "changes_requested",
+            .approved => "approved",
+        };
+    }
+};
+
+const ReviewSummary = struct {
+    state: ReviewState = .waiting,
+    /// Human whose latest review produced `state`.
+    actor: []const u8 = "",
+};
+
+const Review = struct {
+    login: []const u8,
+    state: []const u8,
+    id: i64,
+};
+
+fn isBotUser(login: []const u8, kind: ?[]const u8) bool {
+    if (kind) |value| {
+        if (mem.eql(u8, value, "Bot")) return true;
+    }
+    return mem.endsWith(u8, login, "[bot]");
+}
+
+/// Latest review per human reviewer. Bots are ignored: their findings belong on
+/// the card or on GitHub, never in the channel as a separate message.
+fn humanReviews(allocator: Allocator, reviews: []std.json.Value) ![]Review {
+    var out: std.ArrayList(Review) = .empty;
+    for (reviews) |value| {
+        const object = value.object;
+        const user = object.get("user") orelse continue;
+        const login_value = user.object.get("login") orelse continue;
+        if (login_value != .string) continue;
+        const login = login_value.string;
+        const kind = if (user.object.get("type")) |t| (if (t == .string) t.string else null) else null;
+        if (isBotUser(login, kind)) continue;
+        const state_value = object.get("state") orelse continue;
+        if (state_value != .string) continue;
+        const state = state_value.string;
+        if (!mem.eql(u8, state, "APPROVED") and
+            !mem.eql(u8, state, "CHANGES_REQUESTED") and
+            !mem.eql(u8, state, "COMMENTED") and
+            !mem.eql(u8, state, "DISMISSED")) continue;
+        const id = if (object.get("id")) |id_value| (if (id_value == .integer) id_value.integer else 0) else 0;
+        var replaced = false;
+        for (out.items) |*existing| {
+            if (!mem.eql(u8, existing.login, login)) continue;
+            if (id >= existing.id) existing.* = .{ .login = login, .state = state, .id = id };
+            replaced = true;
+            break;
+        }
+        if (!replaced) try out.append(allocator, .{ .login = login, .state = state, .id = id });
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn reviewSummary(reviews: []Review) ReviewSummary {
+    var summary = ReviewSummary{};
+    var best_id: i64 = -1;
+    for (reviews) |review| {
+        if (mem.eql(u8, review.state, "CHANGES_REQUESTED")) {
+            if (review.id > best_id) {
+                best_id = review.id;
+                summary = .{ .state = .changes_requested, .actor = review.login };
+            }
+            continue;
+        }
+        if (mem.eql(u8, review.state, "APPROVED") and summary.state != .changes_requested) {
+            if (review.id > best_id) {
+                best_id = review.id;
+                summary = .{ .state = .approved, .actor = review.login };
+            }
+        }
+    }
+    return summary;
+}
+
+fn fetchReviews(ctx: *Ctx, config: Config, number: i64) ![]Review {
+    const url = try ctx.allocator.print(
+        "https://api.github.com/repos/{s}/{s}/pulls/{d}/reviews?per_page=100",
+        .{ config.owner, config.repo, number },
+    );
+    const reply = try githubGet(ctx.*, config.github_token, url);
+    const parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, reply.body, .{}) catch
+        return error.GithubInvalidJson;
+    return humanReviews(ctx.allocator, parsed.value.array.items);
+}
+
+/// Comma-separated logins of the humans currently asked to review.
+fn requestedReviewers(allocator: Allocator, pr: std.json.Value) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    const reviewers = pr.object.get("requested_reviewers") orelse return out.toOwnedSlice(allocator);
+    for (reviewers.array.items) |reviewer| {
+        const login = reviewer.object.get("login") orelse continue;
+        if (login != .string) continue;
+        const kind = if (reviewer.object.get("type")) |t| (if (t == .string) t.string else null) else null;
+        if (isBotUser(login.string, kind)) continue;
+        if (out.items.len > 0) try out.append(allocator, ',');
+        try out.appendSlice(allocator, login.string);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Logins in `current` that were not in `previous`, comma-separated.
+fn newRequested(allocator: Allocator, current: []const u8, previous: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var it = mem.splitScalar(u8, current, ',');
+    while (it.next()) |login| {
+        if (login.len == 0) continue;
+        if (containsLogin(previous, login)) continue;
+        if (out.items.len > 0) try out.append(allocator, ',');
+        try out.appendSlice(allocator, login);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn containsLogin(list: []const u8, login: []const u8) bool {
+    var it = mem.splitScalar(u8, list, ',');
+    while (it.next()) |candidate| {
+        if (mem.eql(u8, candidate, login)) return true;
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -310,10 +465,10 @@ fn syncPr(ctx: *Ctx, config: Config, entries: *std.ArrayList(PrState), pr: std.j
     const entry = &entries.items[index];
 
     const topic = try ctx.allocator.print("{s} / PR #{d} {s}", .{ config.repo, number, title });
+    var rename = false;
     if (!mem.eql(u8, entry.topic, topic)) {
         entry.topic = topic;
-        entry.status_message_id = null;
-        entry.last_status = "";
+        rename = true;
     }
 
     if (entry.resolved) {
@@ -321,51 +476,135 @@ fn syncPr(ctx: *Ctx, config: Config, entries: *std.ArrayList(PrState), pr: std.j
         entry.resolved = false;
     }
 
-    const checks = try checkSummary(ctx, config, sha);
-    const status = try ctx.allocator.print(
-        "**PR #{d}** · open\nCI: {d} passed · {d} running · {d} failed\n{s}",
-        .{ number, checks.passed, checks.running, checks.failed, url },
-    );
-    try ensureStatus(ctx, config, entry, status);
-
-    const report = try latestReportUrl(ctx, config, number);
-    if (report.len > 0 and !mem.eql(u8, report, entry.last_report_url)) {
-        const short = sha[0..@min(sha.len, 7)];
-        const text = try ctx.allocator.print("Dependency report for `{s}`: {s}", .{ short, report });
-        _ = try send(ctx, config, entry, text);
-        entry.last_report_url = try ctx.allocator.dupe(u8, report);
+    const requested = try requestedReviewers(ctx.allocator, pr);
+    const draft = if (object.get("draft")) |value| (value == .bool and value.bool) else false;
+    if (draft) {
+        if (entry.status_message_id != null) {
+            const card = try ctx.allocator.print("**[#{d} · {s}]({s})**\nDraft", .{ number, title, url });
+            try ensureCard(ctx, config, entry, card, rename);
+        }
+        entry.review = "draft";
+        entry.requested = try ctx.allocator.dupe(u8, requested);
+        return;
     }
+
+    const checks = try checkSummary(ctx, config, sha);
+    const reviews = try fetchReviews(ctx, config, number);
+    const summary = reviewSummary(reviews);
+    const report = try latestReportUrl(ctx, config, number);
+
+    const card = try buildCard(ctx.allocator, .{
+        .number = number,
+        .title = title,
+        .url = url,
+        .summary = summary,
+        .checks = checks,
+        .report = report,
+    });
+
+    const was_ready = entry.status_message_id != null and entry.review.len > 0;
+    const previous_review = entry.review;
+
+    try ensureCard(ctx, config, entry, card, rename);
+
+    if (was_ready and summary.state == .changes_requested and
+        !mem.eql(u8, previous_review, "changes_requested"))
+    {
+        const text = try ctx.allocator.print(
+            "**@{s} requested changes** on [#{d}]({s}).",
+            .{ summary.actor, number, url },
+        );
+        _ = try send(ctx, config, entry, text);
+    }
+
+    const added = try newRequested(ctx.allocator, requested, entry.requested);
+    if (was_ready and added.len > 0) {
+        const text = try ctx.allocator.print(
+            "**Review requested from @{s}** on [#{d}]({s}).",
+            .{ added, number, url },
+        );
+        _ = try send(ctx, config, entry, text);
+    }
+
+    entry.review = try ctx.allocator.dupe(u8, summary.state.label());
+    entry.requested = try ctx.allocator.dupe(u8, requested);
 }
 
-fn ensureStatus(ctx: *Ctx, config: Config, entry: *PrState, status: []const u8) !void {
-    if (mem.eql(u8, entry.last_status, status)) return;
+const CardInput = struct {
+    number: i64,
+    title: []const u8,
+    url: []const u8,
+    summary: ReviewSummary,
+    checks: CheckSummary,
+    report: []const u8,
+};
+
+fn buildCard(allocator: Allocator, input: CardInput) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try out.writer.print("**[#{d} · {s}]({s})**\n", .{ input.number, input.title, input.url });
+    switch (input.summary.state) {
+        .waiting => try out.writer.writeAll("Needs review"),
+        .changes_requested => try out.writer.print("Changes requested by @{s}", .{input.summary.actor}),
+        .approved => try out.writer.print("Approved by @{s}", .{input.summary.actor}),
+    }
+    try out.writer.writeAll(" · ");
+    if (input.checks.running > 0) {
+        try out.writer.print("CI running ({d} passed, {d} running)", .{ input.checks.passed, input.checks.running });
+    } else if (input.checks.failed > 0) {
+        try out.writer.print("CI failing ({d} failed, {d} passed)", .{ input.checks.failed, input.checks.passed });
+    } else if (input.checks.passed > 0) {
+        try out.writer.print("CI passing ({d} checks)", .{input.checks.passed});
+    } else {
+        try out.writer.writeAll("No CI yet");
+    }
+    if (input.report.len > 0) {
+        try out.writer.print("\nDependency report: [open]({s})", .{input.report});
+    }
+    return out.toOwnedSlice();
+}
+
+fn ensureCard(ctx: *Ctx, config: Config, entry: *PrState, card: []const u8, rename: bool) !void {
+    if (!rename and entry.status_message_id != null and mem.eql(u8, entry.card, card)) return;
+
     if (entry.status_message_id) |id| {
-        var edited = true;
+        var fields: [3]Field = undefined;
+        var count: usize = 0;
+        fields[count] = .{ .name = "content", .value = card };
+        count += 1;
+        if (rename) {
+            fields[count] = .{ .name = "topic", .value = entry.topic };
+            fields[count + 1] = .{ .name = "propagate_mode", .value = "change_all" };
+            count += 2;
+        }
         const path = try ctx.allocator.print("messages/{d}", .{id});
-        if (zulipCall(ctx.*, config, .PATCH, path, &.{
-            .{ .name = "content", .value = status },
-        })) |_| {} else |err| switch (err) {
-            // The edit window expired; the replacement below becomes current.
-            error.ZulipApiError, error.ZulipHttpStatus => edited = false,
+        if (zulipCall(ctx.*, config, .PATCH, path, fields[0..count])) |_| {
+            entry.card = try ctx.allocator.dupe(u8, card);
+            return;
+        } else |err| switch (err) {
+            // The edit window expired or the message is gone; the replacement
+            // below becomes the current card.
+            error.ZulipApiError, error.ZulipHttpStatus => {},
             else => return err,
         }
-        if (edited) {
-            entry.last_status = try ctx.allocator.dupe(u8, status);
-            return;
-        }
     }
-    const sent = try send(ctx, config, entry, status);
+    const sent = try send(ctx, config, entry, card);
     entry.status_message_id = sent;
-    entry.last_status = try ctx.allocator.dupe(u8, status);
+    entry.card = try ctx.allocator.dupe(u8, card);
 }
 
 fn renameTopic(ctx: *Ctx, config: Config, entry: *PrState, topic: []const u8) !void {
     const id = entry.status_message_id orelse return;
     const path = try ctx.allocator.print("messages/{d}", .{id});
-    _ = try zulipCall(ctx.*, config, .PATCH, path, &.{
+    // Topic moves expire too (a week on the default realm); a refused rename
+    // must not stall the cycle or lose the rest of the state.
+    _ = zulipCall(ctx.*, config, .PATCH, path, &.{
         .{ .name = "topic", .value = topic },
         .{ .name = "propagate_mode", .value = "change_all" },
-    });
+    }) catch |err| switch (err) {
+        error.ZulipApiError, error.ZulipHttpStatus => return,
+        else => return err,
+    };
 }
 
 fn send(ctx: *Ctx, config: Config, entry: *PrState, content: []const u8) !i64 {
@@ -387,19 +626,30 @@ fn settleClosed(ctx: *Ctx, config: Config, entry: *PrState, closed: []std.json.V
     const merged = if (pr.get("merged_at")) |value| value != .null else false;
     if (entry.resolved) return;
     if (entry.status_message_id == null) return;
+    const final = if (merged) "Merged" else "Closed without merge";
+    const card = try ctx.allocator.print("**[#{d}]({s})**\n{s}", .{
+        entry.number,
+        if (pr.get("html_url")) |value| value.string else "",
+        final,
+    });
     const resolved = try ctx.allocator.print("✔ {s}", .{entry.topic});
     try renameTopic(ctx, config, entry, resolved);
+    editCard(ctx, config, entry, card) catch |err| switch (err) {
+        // The final card is cosmetic; the resolved topic still says it merged.
+        error.ZulipApiError, error.ZulipHttpStatus => {},
+        else => return err,
+    };
     entry.resolved = true;
-    const note = try ctx.allocator.print("PR #{d} {s}. Topic resolved.", .{
-        entry.number,
-        if (merged) "merged" else "closed without merge",
+    entry.review = "closed";
+}
+
+fn editCard(ctx: *Ctx, config: Config, entry: *PrState, card: []const u8) !void {
+    const id = entry.status_message_id orelse return;
+    const path = try ctx.allocator.print("messages/{d}", .{id});
+    _ = try zulipCall(ctx.*, config, .PATCH, path, &.{
+        .{ .name = "content", .value = card },
     });
-    _ = try zulipCall(ctx.*, config, .POST, "messages", &.{
-        .{ .name = "type", .value = "stream" },
-        .{ .name = "to", .value = config.channel },
-        .{ .name = "topic", .value = resolved },
-        .{ .name = "content", .value = note },
-    });
+    entry.card = try ctx.allocator.dupe(u8, card);
 }
 
 fn findPrValue(values: []std.json.Value, number: i64) ?usize {
@@ -448,15 +698,81 @@ test "extracts the latest report link from marked comments" {
     ;
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
     defer parsed.deinit();
-    var latest: []const u8 = "";
-    for (parsed.value.array.items) |comment| {
-        const text = comment.object.get("body").?.string;
-        const marker = mem.find(u8, text, report_marker) orelse continue;
-        const rest = text[marker + report_marker.len ..];
-        const open = mem.find(u8, rest, "](") orelse continue;
-        const after = rest[open + 2 ..];
-        const close = mem.findScalar(u8, after, ')') orelse continue;
-        latest = after[0..close];
-    }
-    try std.testing.expectEqualStrings("https://b.example/report.html", latest);
+    try std.testing.expectEqualStrings(
+        "https://b.example/report.html",
+        latestReportFrom(parsed.value.array.items),
+    );
+}
+
+test "keeps the newest review per human and drops bots" {
+    const body =
+        \\[{"id":1,"state":"COMMENTED","user":{"login":"alice","type":"User"}},
+        \\ {"id":2,"state":"CHANGES_REQUESTED","user":{"login":"alice","type":"User"}},
+        \\ {"id":3,"state":"APPROVED","user":{"login":"bob","type":"User"}},
+        \\ {"id":4,"state":"CHANGES_REQUESTED","user":{"login":"reviewer[bot]","type":"Bot"}},
+        \\ {"id":5,"state":"CHANGES_REQUESTED","user":{"login":"ci","type":"Bot"}}]
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+    defer parsed.deinit();
+    const reviews = try humanReviews(std.testing.allocator, parsed.value.array.items);
+    defer std.testing.allocator.free(reviews);
+
+    try std.testing.expectEqual(@as(usize, 2), reviews.len);
+    const summary = reviewSummary(reviews);
+    try std.testing.expectEqual(ReviewState.changes_requested, summary.state);
+    try std.testing.expectEqualStrings("alice", summary.actor);
+}
+
+test "an approval wins when no human still requests changes" {
+    const body =
+        \\[{"id":3,"state":"APPROVED","user":{"login":"bob","type":"User"}},
+        \\ {"id":4,"state":"DISMISSED","user":{"login":"alice","type":"User"}}]
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+    defer parsed.deinit();
+    const reviews = try humanReviews(std.testing.allocator, parsed.value.array.items);
+    defer std.testing.allocator.free(reviews);
+
+    const summary = reviewSummary(reviews);
+    try std.testing.expectEqual(ReviewState.approved, summary.state);
+    try std.testing.expectEqualStrings("bob", summary.actor);
+}
+
+test "lists only newly requested human reviewers" {
+    const added = try newRequested(std.testing.allocator, "alice,bob", "alice");
+    defer std.testing.allocator.free(added);
+    try std.testing.expectEqualStrings("bob", added);
+
+    const none = try newRequested(std.testing.allocator, "alice", "alice");
+    defer std.testing.allocator.free(none);
+    try std.testing.expectEqualStrings("", none);
+}
+
+test "a card is one link line plus state and CI" {
+    const card = try buildCard(std.testing.allocator, .{
+        .number = 678,
+        .title = "GitHub + Zulip integrations",
+        .url = "https://github.com/OrchEngine/orchengine/pull/678",
+        .summary = .{ .state = .changes_requested, .actor = "alice" },
+        .checks = .{ .passed = 3, .failed = 2 },
+        .report = "",
+    });
+    defer std.testing.allocator.free(card);
+    try std.testing.expectEqualStrings(
+        "**[#678 · GitHub + Zulip integrations](https://github.com/OrchEngine/orchengine/pull/678)**\n" ++
+            "Changes requested by @alice · CI failing (2 failed, 3 passed)",
+        card,
+    );
+}
+
+test "an old state file still loads" {
+    const old =
+        \\{"prs":[{"number":7,"topic":"orchengine / PR #7 x","status_message_id":12,
+        \\"last_status":"**PR #7** · open","last_report_url":"https://a.example","resolved":false}]}
+    ;
+    const parsed = try std.json.parseFromSlice(State, std.testing.allocator, old, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed.value.prs.len);
+    try std.testing.expectEqual(@as(i64, 12), parsed.value.prs[0].status_message_id.?);
+    try std.testing.expectEqualStrings("", parsed.value.prs[0].card);
 }
