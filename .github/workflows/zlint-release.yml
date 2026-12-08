@@ -13,9 +13,9 @@ jobs:
     name: Build zlint with OrchEngine rules
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: mlugg/setup-zig@v2
+      - uses: OrchEngine/setup-zig@v1
         with:
           version: 0.17.1
 
@@ -24,7 +24,7 @@ jobs:
         run: echo "ref=$(cat zig/zlint.lock)" >> "$GITHUB_OUTPUT"
 
       - name: Checkout zlint
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: OrchEngine/zlint
           ref: ${{ steps.pin.outputs.ref }}
@@ -87,7 +87,7 @@ jobs:
           cat dist/zlint-linux-x86_64.tar.gz.sha256
 
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             dist/zlint-linux-x86_64.tar.gz
