@@ -74,13 +74,17 @@ const Reply = struct {
 pub fn main(init: std.process.Init) !void {
     const config = try parseConfig(init);
 
-    var client: std.http.Client = .{ .allocator = init.gpa, .io = init.io };
-    defer client.deinit();
-
     while (true) {
-        syncOnce(&client, config, init) catch |err| {
-            std.log.err("sync failed: {t}", .{err});
-        };
+        {
+            // A fresh client per cycle: the GitHub and Zulip servers close idle
+            // keep-alive connections between polls, and reusing one surfaces as
+            // `error.HttpConnectionClosing` on the next request.
+            var client: std.http.Client = .{ .allocator = init.gpa, .io = init.io };
+            defer client.deinit();
+            syncOnce(&client, config, init) catch |err| {
+                std.log.err("sync failed: {t}", .{err});
+            };
+        }
         if (config.once) return;
         try std.Io.sleep(init.io, std.Io.Duration.fromMilliseconds(config.interval_s * 1000), .awake);
     }
