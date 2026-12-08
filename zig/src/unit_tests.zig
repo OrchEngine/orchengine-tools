@@ -5,4 +5,8 @@ test {
     _ = @import("extract.zig");
     _ = @import("graph.zig");
     _ = @import("worker.zig");
+    _ = @import("zulip.zig");
+    _ = @import("opencode.zig");
+    _ = @import("patch_worker.zig");
+    _ = @import("benchmark_worker.zig");
 }
