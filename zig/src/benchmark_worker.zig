@@ -5,8 +5,7 @@
 //! `OrchEngine/orchengine`'s benchmark workflow: this process runs on the
 //! PC (systemd user timer), polls the private `orchengine-benchmarks`
 //! repo's `data/history.json` via the GitHub contents API, and posts
-//! new entries through Zulip's Slack-incoming webhook endpoint, using
-//! the same message text & topic ("Nightly runs") as the workflow did.
+//! one-line updates with dashboard and run links to the "Nightly runs" topic.
 //!
 //! Cursor semantics (state file keeps the existing
 //! `{"last_timestamp": "..."}` shape):
@@ -48,6 +47,7 @@ const history_url = "https://api.github.com/repos/OrchEngine/orchengine-benchmar
 /// Raw contents media type: returns the file bytes directly instead of the
 /// base64 `content` field, which the contents API only supports up to 1 MB.
 const history_accept = "application/vnd.github.raw+json";
+const dashboard_url = "https://orchengine-benchmarks.pages.dev/";
 /// Honest fallback link for historical entries that carry no source-run
 /// provenance: the workflow's run listing, not some specific run.
 const workflow_runs_url = "https://github.com/OrchEngine/orchengine/actions/workflows/benchmark.yml";
@@ -303,45 +303,12 @@ fn provenanceUrl(entry: HistoryEntry) ?[]const u8 {
 }
 
 fn formatSummary(allocator: Allocator, entry: HistoryEntry) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
     const date = if (entry.timestamp.len >= 10) entry.timestamp[0..10] else entry.timestamp;
-    const header = try allocator.print("**Nightly benchmark** · {s} · `{s}` · {s}\n\n| metric | value |\n|---|---|\n", .{ date, entry.commit, entry.runner });
-    try out.appendSlice(allocator, header);
-    allocator.free(header);
-    for (entry.benchmarks) |bench| {
-        const value = try formatValue(allocator, bench.value);
-        const row = try allocator.print("| {s} | {s} {s} |\n", .{ bench.name, value, bench.unit });
-        try out.appendSlice(allocator, row);
-        allocator.free(row);
-        allocator.free(value);
-    }
-    // Link the entry's own recorded run when the workflow published one.
-    // Historical entries have none: link the workflow run listing and
-    // label it plural ("runs") instead of presenting an unrelated newest
-    // run as if it were this entry's run.
-    const link_url = provenanceUrl(entry) orelse workflow_runs_url;
-    const link_label: []const u8 = if (provenanceUrl(entry) != null) "Workflow run" else "Workflow runs";
-    const footer = try allocator.print("\n[{s}]({s}) · full report in the run artifact", .{ link_label, link_url });
-    try out.appendSlice(allocator, footer);
-    allocator.free(footer);
-    return out.toOwnedSlice(allocator);
-}
-
-fn formatValue(allocator: Allocator, value: f64) ![]const u8 {
-    if (value == @floor(value) and @abs(value) < 9.0e15) {
-        return allocator.print("{d}", .{@as(i64, @intFromFloat(value))});
-    }
-    return allocator.print("{d}", .{value});
-}
-
-test "formatValue prints integers without decimals" {
-    const a = try formatValue(std.testing.allocator, 3436);
-    defer std.testing.allocator.free(a);
-    try std.testing.expectEqualStrings("3436", a);
-    const b = try formatValue(std.testing.allocator, 1.5);
-    defer std.testing.allocator.free(b);
-    try std.testing.expectEqualStrings("1.5", b);
+    const run_url = provenanceUrl(entry);
+    const label: []const u8 = if (run_url != null) "run" else "runs";
+    return allocator.print("**Nightly benchmark** · {s} · `{s}` · [dashboard]({s}) · [{s}]({s})", .{
+        date, entry.commit, dashboard_url, label, run_url orelse workflow_runs_url,
+    });
 }
 
 test "history entry parses" {
@@ -393,7 +360,7 @@ test "pendingEntries replays retained entries after the cursor in order" {
     try std.testing.expectEqual(@as(usize, 0), pendingEntries(&entries, "2027-01-01T05:00:00.000Z").len);
 }
 
-test "formatSummary links the recorded run, else the workflow listing" {
+test "formatSummary is a single line linking the dashboard and the run or listing" {
     const with_run = HistoryEntry{
         .timestamp = "2026-12-08T05:00:00.000Z",
         .commit = "078255d5",
@@ -403,14 +370,14 @@ test "formatSummary links the recorded run, else the workflow listing" {
     };
     const text = try formatSummary(std.testing.allocator, with_run);
     defer std.testing.allocator.free(text);
-    try std.testing.expect(mem.find(u8, text, "[Workflow run](https://github.com/OrchEngine/orchengine/actions/runs/123)") != null);
+    const expected = "**Nightly benchmark** · 2026-12-08 · `078255d5` · [dashboard](https://orchengine-benchmarks.pages.dev/)";
+    try std.testing.expectEqualStrings(expected ++ " · [run](https://github.com/OrchEngine/orchengine/actions/runs/123)", text);
 
     var historical = with_run;
     historical.workflow_run_url = null;
     const fallback = try formatSummary(std.testing.allocator, historical);
     defer std.testing.allocator.free(fallback);
-    try std.testing.expect(mem.find(u8, fallback, "[Workflow runs](https://github.com/OrchEngine/orchengine/actions/workflows/benchmark.yml)") != null);
-    try std.testing.expect(mem.find(u8, fallback, "actions/runs/123") == null);
+    try std.testing.expectEqualStrings(expected ++ " · [runs](https://github.com/OrchEngine/orchengine/actions/workflows/benchmark.yml)", fallback);
 }
 
 test "parseState accepts the existing cursor shape and rejects corrupt state" {
