@@ -321,7 +321,7 @@ pub fn main(init: std.process.Init) !void {
     if (diff_ptr != null and !diff_full) {
         const d = diff_ptr.?;
         std.debug.print(
-            "diff vs {s}: +{d}/-{d} fns, +{d}/-{d} calls, +{d}/-{d} stacks, +{d}/-{d} files, +{d}/-{d} imports, +{d}/-{d} mod-imports\n" ++
+            "diff vs {s}: +{d}/-{d} fns, +{d}/-{d} calls, +{d}/-{d} stacks, +{d}/-{d} files, +{d}/-{d} imports, +{d}/-{d} mod-imports, {d} struct changes, {d} capability changes\n" ++
                 "focus:  {d} files (depth {d})\n" ++
                 "report: {s}\n" ++
                 "dot:    {s}\n",
@@ -339,6 +339,8 @@ pub fn main(init: std.process.Init) !void {
                 d.removed_file_edges.items.len,
                 d.added_module_edges.items.len,
                 d.removed_module_edges.items.len,
+                d.struct_changes.len,
+                d.capability_changes.len,
                 d.focus.count(),
                 d.focus_depth,
                 paths.html,
@@ -415,7 +417,7 @@ pub fn main(init: std.process.Init) !void {
         }
         if (diff_ptr) |d| {
             std.debug.print(
-                "diff vs {s}: +{d}/-{d} fns, +{d}/-{d} calls, +{d}/-{d} stacks, +{d}/-{d} files, +{d}/-{d} imports, +{d}/-{d} mod-imports\n",
+                "diff vs {s}: +{d}/-{d} fns, +{d}/-{d} calls, +{d}/-{d} stacks, +{d}/-{d} files, +{d}/-{d} imports, +{d}/-{d} mod-imports, {d} struct changes, {d} capability changes\n",
                 .{
                     d.base_label,
                     d.added_fns.items.len,
@@ -430,6 +432,8 @@ pub fn main(init: std.process.Init) !void {
                     d.removed_file_edges.items.len,
                     d.added_module_edges.items.len,
                     d.removed_module_edges.items.len,
+                    d.struct_changes.len,
+                    d.capability_changes.len,
                 },
             );
         }

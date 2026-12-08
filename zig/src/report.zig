@@ -463,9 +463,17 @@ fn writeHtml(
         \\.struct-inspector-head h3{margin:0;font-size:13px;word-break:break-word}
         \\.struct-inspector-close{border:1px solid var(--line);background:#fff;border-radius:6px;padding:2px 7px;cursor:pointer;font-size:11px;color:var(--muted)}
         \\.struct-card{border:1px solid var(--line);border-radius:8px;background:#fff;margin-bottom:10px;overflow:hidden}
-        \\.struct-card-head{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:7px 10px;background:#faf5ff;border-bottom:1px solid var(--line);font-weight:700;font-size:12px}
+        \\.struct-card.has-contract{border-color:#d8c2f5}
+        \\.struct-contract{padding:6px 10px;background:#faf5ff;border-bottom:1px solid var(--line)}
+        \\.struct-contract-row{display:flex;align-items:center;gap:5px;flex-wrap:wrap;font-size:11px;padding:2px 0}
+        \\.struct-field.changed{background:#fff8e8}
+        \\.struct-card-head{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:7px 10px;background:#faf5ff;border-bottom:1px solid var(--line);font-weight:700;font-size:12px;list-style:none;cursor:pointer}
+        \\.struct-card-head::-webkit-details-marker{display:none}
+        \\.struct-card-head::marker{content:''}
         \\.struct-fields{padding:4px 0}
         \\.struct-field{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:4px 10px;border-bottom:1px solid #f0f2f5;font-size:11.5px}
+        \\.struct-field.added{background:#f0fff4}
+        \\.struct-field.removed{background:#fff1f0;color:#a40e26;text-decoration:line-through}
         \\.struct-field:last-child{border-bottom:0}
         \\.struct-field-name{font-weight:600;color:var(--fg)}
         \\.struct-field-type{color:var(--muted);word-break:break-word}
@@ -473,7 +481,7 @@ fn writeHtml(
         \\.diff-tabs{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0}
         \\.diff-tab{border:1px solid var(--line);background:#fff;color:var(--fg);border-radius:6px;padding:5px 10px;font:12px Helvetica,Arial,sans-serif;cursor:pointer}
         \\.diff-tab.active{background:#f3e8fd;border-color:var(--accent);color:var(--accent);font-weight:600}
-        \\.diff-panel{display:none}
+        \\.diff-panel{display:none;overflow-x:auto}
         \\.diff-panel.active{display:block}
         \\.stack-card{border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:8px 0;background:var(--panel)}
         \\.stack-card.removed{background:#fff8f7;border-color:#f0c2bd}
@@ -483,10 +491,14 @@ fn writeHtml(
         \\.chain .arrow.added{color:#1a7f37;font-weight:700}
         \\.chain .arrow.removed{color:#d93025;font-weight:700}
         \\.diff-tree,.diff-tree ul{list-style:none;margin:0;padding:0}
-        \\.diff-tree ul{margin-left:18px;padding-left:12px;border-left:1px solid var(--line)}
+        \\.diff-tree ul{margin-left:8px;padding-left:4px;border-left:1px solid var(--line)}
         \\.diff-tree li{position:relative;margin:4px 0}
-        \\.diff-tree ul>li::before{content:'';position:absolute;left:-12px;top:12px;width:10px;height:1px;background:var(--line)}
-        \\.tree-row{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;padding:2px 0;font-size:12px}
+        \\.diff-tree ul>li::before{content:'';position:absolute;left:-4px;top:12px;width:8px;height:1px;background:var(--line)}
+        \\.tree-node>summary{list-style:none;cursor:pointer}
+        \\.tree-node>summary::-webkit-details-marker{display:none}
+        \\.tree-node>summary::marker{content:''}
+        \\.tree-body{margin-left:0}
+        \\.tree-row{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;max-width:100%;padding:2px 0;font-size:12px}
         \\.tree-row .node{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:2px 7px}
         \\.tree-row .node.added{background:#f0fff4;border-color:#2da44e;color:#116329;font-weight:600}
         \\.tree-row .node.removed{background:#fff1f0;border-color:#d93025;color:#a40e26;text-decoration:line-through}
@@ -497,6 +509,32 @@ fn writeHtml(
         \\.diff-details summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--fg)}
         \\.mod-edge-group{border:1px solid var(--line);border-radius:8px;padding:8px 12px;margin:8px 0;background:var(--panel)}
         \\.mod-edge-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;font-weight:600}
+        \\.mod-edge-group>summary{cursor:pointer}
+        \\.neighbor-details{margin:4px 0 8px 18px;font-size:11.5px}
+        \\.neighbor-details summary{cursor:pointer;color:var(--accent)}
+        \\.neighbor-cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:6px}
+        \\.neighbor-cols h4{margin:0 0 4px;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
+        \\.neighbor-list{list-style:none;margin:0;padding:0}
+        \\.neighbor-list li{display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:2px 0;border-bottom:1px dotted var(--line)}
+        \\.neighbor-list .arrow.added{color:#1a7f37;font-weight:700}
+        \\.neighbor-list .arrow.removed{color:#d93025;font-weight:700}
+        \\.neighbor-list .added-fn{color:#116329;font-weight:600}
+        \\.contract-card{border:1px solid var(--line);border-radius:8px;padding:8px 12px;margin:8px 0;background:var(--panel)}
+        \\.contract-card>summary{cursor:pointer;font-size:12px}
+        \\.contract-body{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px;margin-top:8px}
+        \\.contract-group h4{margin:0 0 4px;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
+        \\.contract-group ul{list-style:none;margin:0;padding:0;font-size:12px}
+        \\.contract-group li{padding:2px 0;border-bottom:1px dotted var(--line);word-break:break-word}
+        \\.contract-line{padding:2px 6px;border-radius:4px;font-size:12px;margin:1px 0;word-break:break-word}
+        \\.contract-line.added{background:#f0fff4;color:#116329}
+        \\.contract-line.removed{background:#fff1f0;color:#a40e26;text-decoration:line-through}
+        \\.contract-line.changed{background:#fff8e8}
+        \\.contract-line.unchanged{color:var(--muted)}
+        \\.contract-mark{font-weight:700;margin-right:4px}
+        \\.contract-key{padding:0 4px;border-radius:4px}
+        \\.contract-key.added{background:#f0fff4;color:#116329}
+        \\.contract-key.removed{background:#fff1f0;color:#a40e26}
+        \\.contract-key.changed{background:#fff8e8}
         \\@media(max-width:1020px){.graph-stage.has-inspector{grid-template-columns:1fr}}
         \\.graph{border:1px solid var(--line);border-radius:8px;background:#fff;overflow:hidden;padding:0;height:76vh;min-height:440px;position:relative;touch-action:none}
         \\.graph svg{width:100%;height:100%;display:block;cursor:grab;user-select:none}
@@ -1210,10 +1248,10 @@ fn writeHtml(
         \\  const q=e.target.value.trim().toLowerCase();
         \\  document.querySelectorAll('.diff-tree').forEach(tree=>{
         \\    const matchLi=li=>{
-        \\      const row=li.querySelector(':scope > .tree-row');
+        \\      const row=li.querySelector(':scope > details > summary.tree-row')||li.querySelector(':scope > .tree-row');
         \\      const selfMatch=!q||(row&&row.textContent.toLowerCase().includes(q));
         \\      let childMatch=false;
-        \\      const sub=li.querySelector(':scope > ul');
+        \\      const sub=li.querySelector(':scope > details > .tree-body > ul')||li.querySelector(':scope > ul');
         \\      if(sub){
         \\        sub.querySelectorAll(':scope > li').forEach(ch=>{if(matchLi(ch))childMatch=true;});
         \\      }
@@ -1297,9 +1335,13 @@ fn card(w: *std.Io.Writer, label: []const u8, value: anytype, hot: bool, warn: b
 const StackTrieNode = struct {
     file: []const u8,
     name: []const u8,
+    parent: ?[]const u8 = null,
     line: u32,
     is_added_fn: bool,
     is_added_edge: bool,
+    alloc: []const u8 = "",
+    io: []const u8 = "",
+    cap_changed: bool = false,
     stack_count: u32 = 0,
     added_weight: u32 = 0,
     children: std.ArrayList(u32) = .empty,
@@ -1328,9 +1370,13 @@ const StackTrie = struct {
                     try trie.nodes.append(gpa, .{
                         .file = sn.file,
                         .name = sn.name,
+                        .parent = sn.parent,
                         .line = sn.line,
                         .is_added_fn = sn.is_added_fn,
                         .is_added_edge = sn.is_added_edge,
+                        .alloc = sn.alloc,
+                        .io = sn.io,
+                        .cap_changed = sn.cap_changed,
                     });
                     gop.value_ptr.* = idx;
                     if (parent_opt) |p| {
@@ -1379,11 +1425,12 @@ fn writeStackTree(
     gpa: Gpa,
     stacks: []const diff.CallStackDiff,
     is_removed: bool,
+    neighborhoods: *const std.StringHashMapUnmanaged(diff.FnNeighborhood),
 ) !void {
     var trie = try StackTrie.build(gpa, stacks);
     try w.writeAll("<ul class=\"diff-tree\">\n");
     for (trie.roots.items) |root_idx| {
-        try writeStackTrieNode(w, &trie, root_idx, true, is_removed);
+        try writeStackTrieNode(w, &trie, root_idx, true, is_removed, neighborhoods);
     }
     try w.writeAll("</ul>\n");
 }
@@ -1394,9 +1441,10 @@ fn writeStackTrieNode(
     idx: u32,
     is_root: bool,
     is_removed: bool,
+    neighborhoods: *const std.StringHashMapUnmanaged(diff.FnNeighborhood),
 ) !void {
     const node = trie.nodes.items[idx];
-    try w.writeAll("<li><div class=\"tree-row\" data-diff-stack>");
+    try w.writeAll("<li><details class=\"tree-node\" open><summary class=\"tree-row\" data-diff-stack>");
     if (!is_root) {
         if (node.is_added_edge) {
             if (is_removed) {
@@ -1417,21 +1465,91 @@ fn writeStackTrieNode(
     try w.print(":{d}\">", .{node.line});
     if (node.is_added_fn and !is_removed) try w.writeAll("+ ");
     try htmlEscape(w, node.name);
-    try w.writeAll(" <span class=\"muted\">");
-    try htmlEscape(w, std.Io.Dir.path.basename(node.file));
-    try w.print(":{d}</span></span>", .{node.line});
+    try w.writeAll("</span>");
     if (node.stack_count > 1) {
         try w.print("<span class=\"pill\">×{d}</span>", .{node.stack_count});
     }
-    try w.writeAll("</div>");
+    if (node.cap_changed) {
+        try w.writeAll("<span class=\"pill purple\" title=\"capability requirement changed vs base\">Δcap</span>");
+    }
+    if (node.alloc.len > 0) {
+        try w.writeAll("<span class=\"pill blue\" title=\"allocator: ");
+        try htmlEscape(w, node.alloc);
+        try w.writeAll("\">alloc</span>");
+    }
+    if (node.io.len > 0) {
+        try w.writeAll("<span class=\"pill orange\" title=\"Io: ");
+        try htmlEscape(w, node.io);
+        try w.writeAll("\">io</span>");
+    }
+    try w.writeAll("<span class=\"muted mono\">");
+    try htmlEscape(w, std.Io.Dir.path.basename(node.file));
+    try w.print(":{d}</span>", .{node.line});
+    try w.writeAll("</summary><div class=\"tree-body\">");
+
+    var key_buf: [512]u8 = undefined;
+    const nk = if (node.parent) |p|
+        mem.print(&key_buf, "{s}::{s}.{s}", .{ node.file, p, node.name }) catch null
+    else
+        mem.print(&key_buf, "{s}::{s}", .{ node.file, node.name }) catch null;
+    if (nk) |key| {
+        if (neighborhoods.get(key)) |nb| {
+            if (nb.callers.len > 0 or nb.callees.len > 0) {
+                try w.writeAll("<details class=\"neighbor-details\"><summary>Context: ");
+                try w.print("{d} caller{s} · {d} callee{s}", .{
+                    nb.caller_total,
+                    if (nb.caller_total == 1) "" else "s",
+                    nb.callee_total,
+                    if (nb.callee_total == 1) "" else "s",
+                });
+                try w.writeAll("</summary><div class=\"neighbor-cols\">");
+                try writeNeighborColumn(w, "Callers", nb.callers, nb.caller_total);
+                try writeNeighborColumn(w, "Callees", nb.callees, nb.callee_total);
+                try w.writeAll("</div></details>\n");
+            }
+        }
+    }
+
     if (node.children.items.len > 0) {
         try w.writeAll("\n<ul>\n");
         for (node.children.items) |child_idx| {
-            try writeStackTrieNode(w, trie, child_idx, false, is_removed);
+            try writeStackTrieNode(w, trie, child_idx, false, is_removed, neighborhoods);
         }
         try w.writeAll("</ul>\n");
     }
-    try w.writeAll("</li>\n");
+    try w.writeAll("</div></details></li>\n");
+}
+
+fn writeNeighborColumn(w: *std.Io.Writer, label: []const u8, items: []const diff.Neighbor, total: u32) !void {
+    try w.writeAll("<div><h4>");
+    try w.writeAll(label);
+    try w.print(" ({d})</h4>", .{total});
+    if (items.len == 0) {
+        try w.writeAll("<p class=\"muted\">None resolved.</p></div>");
+        return;
+    }
+    try w.writeAll("<ul class=\"neighbor-list\">");
+    for (items) |n| {
+        try w.writeAll("<li>");
+        switch (n.edge) {
+            .added => try w.writeAll("<span class=\"arrow added\">+</span>"),
+            .removed => try w.writeAll("<span class=\"arrow removed\">×</span>"),
+            .unchanged => try w.writeAll("<span class=\"arrow\">·</span>"),
+        }
+        try w.writeAll("<span class=\"mono");
+        if (n.is_added_fn) try w.writeAll(" added-fn");
+        try w.writeAll("\">");
+        try htmlEscape(w, n.name);
+        try w.writeAll("</span><span class=\"muted mono\">");
+        try htmlEscape(w, std.Io.Dir.path.basename(n.file));
+        try w.print(":{d}</span>", .{n.line});
+        if (n.alloc.len > 0) try w.writeAll("<span class=\"pill blue\">alloc</span>");
+        if (n.io.len > 0) try w.writeAll("<span class=\"pill orange\">io</span>");
+        if (n.cap_changed) try w.writeAll("<span class=\"pill purple\">Δcap</span>");
+        try w.writeAll("</li>");
+    }
+    if (total > items.len) try w.print("<li class=\"muted\">… {d} more</li>", .{total - items.len});
+    try w.writeAll("</ul></div>");
 }
 
 fn callEdgeKey(gpa: Gpa, caller_file: []const u8, caller_name: []const u8, callee_file: []const u8, callee_name: []const u8) ![]const u8 {
@@ -1450,27 +1568,324 @@ fn collectStackEdgeKeys(gpa: Gpa, stacks: []const diff.CallStackDiff, seen: *std
     }
 }
 
+fn writeCapPills(w: *std.Io.Writer, alloc: []const u8, io: []const u8) !void {
+    if (alloc.len > 0) {
+        try w.writeAll("<span class=\"pill blue\" title=\"allocator: ");
+        try htmlEscape(w, alloc);
+        try w.writeAll("\">alloc</span>");
+    }
+    if (io.len > 0) {
+        try w.writeAll("<span class=\"pill orange\" title=\"Io: ");
+        try htmlEscape(w, io);
+        try w.writeAll("\">io</span>");
+    }
+}
+
 fn writeCallEdgeTable(w: *std.Io.Writer, added: []const diff.CallEdgeDiff, removed: []const diff.CallEdgeDiff) !void {
     try w.writeAll("<div class=\"table-wrap\"><table><thead><tr><th>Change</th><th>Caller</th><th>Callee</th><th>Location</th></tr></thead><tbody>\n");
     for (added) |c| {
-        try w.writeAll("<tr><td><span class=\"pill green\">+ added</span></td><td class=\"mono\">");
+        try w.writeAll("<tr><td><span class=\"pill green\">+ new call</span></td><td class=\"mono\">");
         try htmlEscape(w, c.caller_name);
+        try w.writeAll(" ");
+        try writeCapPills(w, c.caller_alloc, c.caller_io);
         try w.writeAll("</td><td class=\"mono\">");
         try htmlEscape(w, c.callee_name);
+        try w.writeAll(" ");
+        try writeCapPills(w, c.callee_alloc, c.callee_io);
         try w.writeAll("</td><td class=\"mono muted\">");
         try htmlEscape(w, c.caller_file);
         try w.print(":{d}</td></tr>\n", .{c.line});
     }
     for (removed) |c| {
-        try w.writeAll("<tr><td><span class=\"pill red\">&minus; removed</span></td><td class=\"mono\">");
+        try w.writeAll("<tr><td><span class=\"pill red\">&minus; removed call</span></td><td class=\"mono\">");
         try htmlEscape(w, c.caller_name);
+        try w.writeAll(" ");
+        try writeCapPills(w, c.caller_alloc, c.caller_io);
         try w.writeAll("</td><td class=\"mono\">");
         try htmlEscape(w, c.callee_name);
+        try w.writeAll(" ");
+        try writeCapPills(w, c.callee_alloc, c.callee_io);
         try w.writeAll("</td><td class=\"mono muted\">");
         try htmlEscape(w, c.caller_file);
         try w.print(":{d}</td></tr>\n", .{c.line});
     }
     try w.writeAll("</tbody></table></div>\n");
+}
+
+fn capDeltaPill(w: *std.Io.Writer, delta: diff.CapDelta, before: []const u8, after: []const u8, kind: []const u8) !void {
+    switch (delta) {
+        .unchanged => try w.writeAll("<span class=\"muted\">—</span>"),
+        .added => {
+            try w.writeAll("<span class=\"pill red\">+");
+            try w.writeAll(kind);
+            try w.writeAll("</span>");
+        },
+        .removed => {
+            try w.writeAll("<span class=\"pill green\">&minus;");
+            try w.writeAll(kind);
+            try w.writeAll("</span>");
+        },
+        .changed => {
+            try w.writeAll("<span class=\"pill orange\">±");
+            try w.writeAll(kind);
+            try w.writeAll("</span>");
+        },
+    }
+    if (delta != .unchanged) {
+        try w.writeAll("<div class=\"muted\" style=\"font-size:10px\">");
+        try htmlEscape(w, if (before.len > 0) before else "none");
+        try w.writeAll(" → ");
+        try htmlEscape(w, if (after.len > 0) after else "none");
+        try w.writeAll("</div>");
+    }
+}
+
+fn writeCapabilityChanges(w: *std.Io.Writer, changes: []const diff.CapabilityChange) !void {
+    if (changes.len == 0) return;
+    try w.writeAll("<h3>Capability changes</h3>\n<p class=\"muted\">Functions whose allocator or Io requirement changed. <span class=\"pill red\">+alloc</span> means the function now requires an allocator; <span class=\"pill green\">&minus;alloc</span> means it no longer does. The second line shows where the requirement comes from (param, direct call, inherited callee).</p>\n");
+    try w.writeAll("<div class=\"table-wrap\"><table><thead><tr><th>Function</th><th>Allocator</th><th>Io</th><th>Location</th></tr></thead><tbody>\n");
+    for (changes) |c| {
+        try w.writeAll("<tr><td class=\"mono\">");
+        try htmlEscape(w, c.name);
+        try w.writeAll("</td><td>");
+        try capDeltaPill(w, c.alloc, c.alloc_before, c.alloc_after, "alloc");
+        try w.writeAll("</td><td>");
+        try capDeltaPill(w, c.io, c.io_before, c.io_after, "io");
+        try w.writeAll("</td><td class=\"mono muted\">");
+        try htmlEscape(w, c.file);
+        try w.print(":{d}</td></tr>\n", .{c.line});
+    }
+    try w.writeAll("</tbody></table></div>\n");
+}
+
+fn writeContractMembers(w: *std.Io.Writer, label: []const u8, items: []const diff.ContractMember) !void {
+    if (items.len == 0) return;
+    try w.writeAll("<div class=\"contract-group\"><h4>");
+    try w.writeAll(label);
+    try w.print(" ({d})</h4>", .{items.len});
+    for (items) |m| {
+        const cls = switch (m.change) {
+            .added, .method_added => "added",
+            .removed, .method_removed => "removed",
+            .unchanged => "unchanged",
+            else => "changed",
+        };
+        try w.writeAll("<div class=\"contract-line ");
+        try w.writeAll(cls);
+        try w.writeAll("\"><span class=\"contract-mark\">");
+        try w.writeAll(switch (m.change) {
+            .added, .method_added => "+",
+            .removed, .method_removed => "−",
+            .retyped, .default_changed, .signature_changed => "±",
+            .unchanged => "·",
+        });
+        try w.writeAll("</span><span class=\"mono\">");
+        try htmlEscape(w, m.member);
+        try w.writeAll("</span>");
+        const detail = switch (m.change) {
+            .unchanged => m.after,
+            .added, .method_added => m.after,
+            .removed, .method_removed => m.before,
+            else => null,
+        };
+        if (detail) |text| {
+            try w.writeAll(" <span class=\"muted\">");
+            try htmlEscape(w, text);
+            try w.writeAll("</span>");
+        }
+        switch (m.change) {
+            .retyped, .default_changed, .signature_changed => {
+                try w.writeAll(" <span class=\"muted\">");
+                if (m.before) |b| {
+                    try htmlEscape(w, b);
+                    try w.writeAll(" → ");
+                }
+                if (m.after) |a| try htmlEscape(w, a);
+                try w.writeAll("</span>");
+            },
+            else => {},
+        }
+        try w.writeAll("</div>");
+    }
+    try w.writeAll("</div>");
+}
+
+fn writeStructChanges(w: *std.Io.Writer, changes: []const diff.StructChange) !void {
+    if (changes.len == 0) {
+        try w.writeAll("<p class=\"muted\">No struct contract changes.</p>\n");
+        return;
+    }
+    try w.writeAll("<p class=\"muted\">Structs are paired by name and field overlap; members are compared by name. The whole struct is shown: <span class=\"contract-key added\">green</span> is added, <span class=\"contract-key removed\">red</span> is removed, <span class=\"contract-key changed\">amber</span> is changed. A changed default is flagged because callers that omit the field can change behavior without touching a line.</p>\n");
+    for (changes) |sc| {
+        try w.writeAll("<details class=\"contract-card\" open><summary><span class=\"pill ");
+        try w.writeAll(switch (sc.kind) {
+            .added => "green\">+ new struct",
+            .removed => "red\">&minus; removed struct",
+            .modified => "purple\">± contract changed",
+        });
+        try w.writeAll("</span> <span class=\"mono\">");
+        try htmlEscape(w, sc.name);
+        try w.writeAll("</span> <span class=\"muted mono\">");
+        try htmlEscape(w, sc.file);
+        if (sc.kind == .modified) {
+            try w.print(":{d} (base :{d})", .{ sc.line, sc.base_line });
+        } else {
+            try w.print(":{d}", .{if (sc.kind == .removed) sc.base_line else sc.line});
+        }
+        try w.writeAll("</span>");
+        if (sc.init_added) try w.writeAll(" <span class=\"pill green\">+init</span>");
+        if (sc.init_removed) try w.writeAll(" <span class=\"pill red\">&minus;init</span>");
+        if (sc.deinit_added) try w.writeAll(" <span class=\"pill green\">+deinit</span>");
+        if (sc.deinit_removed) try w.writeAll(" <span class=\"pill red\">&minus;deinit</span>");
+        try w.writeAll("</summary><div class=\"contract-body\">");
+        try writeContractMembers(w, "Fields", sc.members);
+        try writeContractMembers(w, "Methods", sc.method_members);
+        try w.writeAll("</div></details>\n");
+    }
+}
+
+fn writeImportsDiff(w: *std.Io.Writer, gpa: Gpa, d: *const diff.DiffReport) !void {
+    const ModPairSummary = struct {
+        from: []const u8,
+        to: []const u8,
+        added: u32 = 0,
+        removed: u32 = 0,
+        is_new: bool = false,
+        is_removed: bool = false,
+    };
+
+    var pairs: std.ArrayList(ModPairSummary) = .empty;
+    var pair_idx: std.StringHashMapUnmanaged(u32) = .empty;
+    var leftover_added: std.ArrayList(diff.FileEdgeDiff) = .empty;
+    var leftover_removed: std.ArrayList(diff.FileEdgeDiff) = .empty;
+
+    for (d.added_file_edges.items) |fe| {
+        const fm = fe.from_mod orelse {
+            try leftover_added.append(gpa, fe);
+            continue;
+        };
+        const tm = fe.to_mod orelse {
+            try leftover_added.append(gpa, fe);
+            continue;
+        };
+        if (mem.eql(u8, fm, tm)) {
+            try leftover_added.append(gpa, fe);
+            continue;
+        }
+        const key = try gpa.print("{s}->{s}", .{ fm, tm });
+        const gop = try pair_idx.getOrPut(gpa, key);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = @intCast(pairs.items.len);
+            try pairs.append(gpa, .{ .from = fm, .to = tm });
+        }
+        pairs.items[gop.value_ptr.*].added += 1;
+    }
+    for (d.removed_file_edges.items) |fe| {
+        const fm = fe.from_mod orelse {
+            try leftover_removed.append(gpa, fe);
+            continue;
+        };
+        const tm = fe.to_mod orelse {
+            try leftover_removed.append(gpa, fe);
+            continue;
+        };
+        if (mem.eql(u8, fm, tm)) {
+            try leftover_removed.append(gpa, fe);
+            continue;
+        }
+        const key = try gpa.print("{s}->{s}", .{ fm, tm });
+        const gop = try pair_idx.getOrPut(gpa, key);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = @intCast(pairs.items.len);
+            try pairs.append(gpa, .{ .from = fm, .to = tm });
+        }
+        pairs.items[gop.value_ptr.*].removed += 1;
+    }
+
+    const moduleEdgeIn = struct {
+        fn check(edges: []const diff.ModuleEdgeDiff, from: []const u8, to: []const u8) bool {
+            for (edges) |e| {
+                if (mem.eql(u8, e.from, from) and mem.eql(u8, e.to, to)) return true;
+            }
+            return false;
+        }
+    }.check;
+    for (pairs.items) |*p| {
+        if (p.added > 0 and p.removed == 0) {
+            p.is_new = moduleEdgeIn(d.added_module_edges.items, p.from, p.to);
+        } else if (p.removed > 0 and p.added == 0) {
+            p.is_removed = moduleEdgeIn(d.removed_module_edges.items, p.from, p.to);
+        }
+    }
+    mem.sort(ModPairSummary, pairs.items, {}, struct {
+        fn less(_: void, a: ModPairSummary, b: ModPairSummary) bool {
+            const c = mem.order(u8, a.from, b.from);
+            if (c != .eq) return c == .lt;
+            return mem.order(u8, a.to, b.to) == .lt;
+        }
+    }.less);
+
+    try w.writeAll("<h3>Module import changes</h3>\n<p class=\"muted\">Grouped by top-level module. <b>+N / −M</b> counts file-level imports; a swap inside an existing module pair shows both. Open a group to see the exact file edges.</p>\n");
+    for (pairs.items) |p| {
+        try w.writeAll("<details class=\"mod-edge-group\" open><summary class=\"mod-edge-head\">");
+        if (p.is_new) {
+            try w.writeAll("<span class=\"pill green\">+ new module import</span>");
+        } else if (p.is_removed) {
+            try w.writeAll("<span class=\"pill red\">&minus; removed module import</span>");
+        } else {
+            try w.writeAll("<span class=\"pill purple\">± file imports changed</span>");
+        }
+        try w.writeAll("<span class=\"mono\">");
+        try htmlEscape(w, p.from);
+        try w.writeAll(" → ");
+        try htmlEscape(w, p.to);
+        try w.writeAll("</span>");
+        if (p.added > 0) try w.print("<span class=\"pill green\">+{d}</span>", .{p.added});
+        if (p.removed > 0) try w.print("<span class=\"pill red\">&minus;{d}</span>", .{p.removed});
+        try w.writeAll("</summary><ul class=\"diff-tree\">");
+        for (d.added_file_edges.items) |fe| {
+            const fm = fe.from_mod orelse continue;
+            const tm = fe.to_mod orelse continue;
+            if (!mem.eql(u8, fm, p.from) or !mem.eql(u8, tm, p.to)) continue;
+            try w.writeAll("<li><div class=\"tree-row\"><span class=\"pill green\">+</span><span class=\"mono\">");
+            try htmlEscape(w, fe.from);
+            try w.writeAll(" → ");
+            try htmlEscape(w, fe.to);
+            try w.writeAll("</span></div></li>");
+        }
+        for (d.removed_file_edges.items) |fe| {
+            const fm = fe.from_mod orelse continue;
+            const tm = fe.to_mod orelse continue;
+            if (!mem.eql(u8, fm, p.from) or !mem.eql(u8, tm, p.to)) continue;
+            try w.writeAll("<li><div class=\"tree-row\"><span class=\"pill red\">&minus;</span><span class=\"mono\">");
+            try htmlEscape(w, fe.from);
+            try w.writeAll(" → ");
+            try htmlEscape(w, fe.to);
+            try w.writeAll("</span></div></li>");
+        }
+        try w.writeAll("</ul></details>\n");
+    }
+
+    if (leftover_added.items.len > 0 or leftover_removed.items.len > 0) {
+        try w.writeAll("<h3>Intra-module &amp; other file imports</h3>\n");
+        try w.writeAll("<p class=\"muted\">Edges that stay inside one module, or where a module boundary could not be resolved.</p>\n");
+        try w.writeAll("<div class=\"table-wrap\"><table><thead><tr><th>Change</th><th>From file</th><th>To file</th></tr></thead><tbody>\n");
+        for (leftover_added.items) |fe| {
+            try w.writeAll("<tr><td><span class=\"pill green\">+ new import</span></td><td class=\"mono\">");
+            try htmlEscape(w, fe.from);
+            try w.writeAll("</td><td class=\"mono\">");
+            try htmlEscape(w, fe.to);
+            try w.writeAll("</td></tr>\n");
+        }
+        for (leftover_removed.items) |fe| {
+            try w.writeAll("<tr><td><span class=\"pill red\">&minus; removed import</span></td><td class=\"mono\">");
+            try htmlEscape(w, fe.from);
+            try w.writeAll("</td><td class=\"mono\">");
+            try htmlEscape(w, fe.to);
+            try w.writeAll("</td></tr>\n");
+        }
+        try w.writeAll("</tbody></table></div>\n");
+    }
 }
 
 fn writeDiffSection(w: *std.Io.Writer, gpa: Gpa, d: *const diff.DiffReport) !void {
@@ -1493,15 +1908,18 @@ fn writeDiffSection(w: *std.Io.Writer, gpa: Gpa, d: *const diff.DiffReport) !voi
     try card(w, "Added files", d.added_files.items.len, false, false);
     try card(w, "Added file imports", d.added_file_edges.items.len, false, false);
     try card(w, "Added module imports", d.added_module_edges.items.len, false, false);
+    try card(w, "Struct changes", d.struct_changes.len, false, false);
+    try card(w, "Capability changes", d.capability_changes.len, false, false);
     try w.writeAll("</div>\n");
 
     try w.writeAll("<div class=\"diff-tabs\">\n");
-    try w.print("<button type=\"button\" class=\"diff-tab active\" data-diff-tab=\"stacks\">Added call stacks ({d})</button>\n", .{d.added_stacks.items.len});
-    try w.print("<button type=\"button\" class=\"diff-tab\" data-diff-tab=\"calls\">Call edge diff ({d})</button>\n", .{d.added_calls.items.len + d.removed_calls.items.len});
-    try w.print("<button type=\"button\" class=\"diff-tab\" data-diff-tab=\"imports\">Module &amp; file imports ({d})</button>\n", .{
+    try w.print("<button type=\"button\" class=\"diff-tab active\" data-diff-tab=\"stacks\">Call stacks: new ({d})</button>\n", .{d.added_stacks.items.len});
+    try w.print("<button type=\"button\" class=\"diff-tab\" data-diff-tab=\"calls\">Calls &amp; capabilities ({d})</button>\n", .{d.added_calls.items.len + d.removed_calls.items.len + d.capability_changes.len});
+    try w.print("<button type=\"button\" class=\"diff-tab\" data-diff-tab=\"imports\">Imports changed ({d})</button>\n", .{
         d.added_module_edges.items.len + d.removed_module_edges.items.len + d.added_file_edges.items.len + d.removed_file_edges.items.len,
     });
-    try w.print("<button type=\"button\" class=\"diff-tab\" data-diff-tab=\"removed\">Removed call stacks ({d})</button>\n", .{d.removed_stacks.items.len});
+    try w.print("<button type=\"button\" class=\"diff-tab\" data-diff-tab=\"structs\">Struct changes ({d})</button>\n", .{d.struct_changes.len});
+    try w.print("<button type=\"button\" class=\"diff-tab\" data-diff-tab=\"removed\">Call stacks: removed ({d})</button>\n", .{d.removed_stacks.items.len});
     try w.writeAll("</div>\n");
 
     // Panel 1: Added call stacks tree.
@@ -1510,8 +1928,8 @@ fn writeDiffSection(w: *std.Io.Writer, gpa: Gpa, d: *const diff.DiffReport) !voi
         try w.writeAll("<p class=\"muted\">No added call stacks detected.</p>\n");
     } else {
         try w.writeAll("<div class=\"toolbar\"><input type=\"search\" id=\"diff-stack-filter\" placeholder=\"filter added call stacks by function or file…\">");
-        try w.writeAll("<span class=\"muted\">Green nodes are newly added functions; green <code>→+</code> arrows are newly added call edges; <code>×N</code> shows merged stacks.</span></div>\n");
-        try writeStackTree(w, gpa, d.added_stacks.items, false);
+        try w.writeAll("<span class=\"muted\">Green nodes are newly added functions; green <code>→+</code> arrows are newly added call edges; <code>×N</code> shows merged stacks. Click a node row to collapse its subtree. <b>Context</b> lists only callers and callees that were added, removed, or changed their capability.</span></div>\n");
+        try writeStackTree(w, gpa, d.added_stacks.items, false, &d.head_neighborhoods);
     }
     try w.writeAll("</div>\n");
 
@@ -1550,92 +1968,17 @@ fn writeDiffSection(w: *std.Io.Writer, gpa: Gpa, d: *const diff.DiffReport) !voi
             try w.writeAll("</details>\n");
         }
     }
+    try writeCapabilityChanges(w, d.capability_changes);
     try w.writeAll("</div>\n");
 
-    // Panel 3: Nested module & file imports diff.
+    // Panel 3: Imports changed.
     try w.writeAll("<div class=\"diff-panel\" data-diff-panel=\"imports\">\n");
     if (d.added_module_edges.items.len == 0 and d.removed_module_edges.items.len == 0 and
         d.added_file_edges.items.len == 0 and d.removed_file_edges.items.len == 0)
     {
         try w.writeAll("<p class=\"muted\">No module or file import changes.</p>\n");
     } else {
-        var matched_added = try gpa.alloc(bool, d.added_file_edges.items.len);
-        @memset(matched_added, false);
-        var matched_removed = try gpa.alloc(bool, d.removed_file_edges.items.len);
-        @memset(matched_removed, false);
-
-        for (d.added_module_edges.items) |me| {
-            try w.writeAll("<div class=\"mod-edge-group\"><div class=\"mod-edge-head\"><span class=\"pill green\">+ added module</span><span class=\"mono\">");
-            try htmlEscape(w, me.from);
-            try w.writeAll(" → ");
-            try htmlEscape(w, me.to);
-            try w.writeAll("</span></div>\n<ul class=\"diff-tree\">");
-            for (d.added_file_edges.items, 0..) |fe, idx| {
-                const fm = fe.from_mod orelse continue;
-                const tm = fe.to_mod orelse continue;
-                if (mem.eql(u8, fm, me.from) and mem.eql(u8, tm, me.to)) {
-                    matched_added[idx] = true;
-                    try w.writeAll("<li><div class=\"tree-row\"><span class=\"pill green\">+</span><span class=\"mono\">");
-                    try htmlEscape(w, fe.from);
-                    try w.writeAll(" → ");
-                    try htmlEscape(w, fe.to);
-                    try w.writeAll("</span></div></li>\n");
-                }
-            }
-            try w.writeAll("</ul></div>\n");
-        }
-        for (d.removed_module_edges.items) |me| {
-            try w.writeAll("<div class=\"mod-edge-group\"><div class=\"mod-edge-head\"><span class=\"pill red\">&minus; removed module</span><span class=\"mono\">");
-            try htmlEscape(w, me.from);
-            try w.writeAll(" → ");
-            try htmlEscape(w, me.to);
-            try w.writeAll("</span></div>\n<ul class=\"diff-tree\">");
-            for (d.removed_file_edges.items, 0..) |fe, idx| {
-                const fm = fe.from_mod orelse continue;
-                const tm = fe.to_mod orelse continue;
-                if (mem.eql(u8, fm, me.from) and mem.eql(u8, tm, me.to)) {
-                    matched_removed[idx] = true;
-                    try w.writeAll("<li><div class=\"tree-row\"><span class=\"pill red\">&minus;</span><span class=\"mono\">");
-                    try htmlEscape(w, fe.from);
-                    try w.writeAll(" → ");
-                    try htmlEscape(w, fe.to);
-                    try w.writeAll("</span></div></li>\n");
-                }
-            }
-            try w.writeAll("</ul></div>\n");
-        }
-
-        var has_unmatched = false;
-        for (matched_added) |m| if (!m) {
-            has_unmatched = true;
-            break;
-        };
-        if (!has_unmatched) {
-            for (matched_removed) |m| if (!m) {
-                has_unmatched = true;
-                break;
-            };
-        }
-        if (has_unmatched) {
-            try w.writeAll("<h3>Intra-module &amp; other file import changes</h3>\n<div class=\"table-wrap\"><table><thead><tr><th>Change</th><th>From file</th><th>To file</th></tr></thead><tbody>\n");
-            for (d.added_file_edges.items, 0..) |fe, idx| {
-                if (matched_added[idx]) continue;
-                try w.writeAll("<tr><td><span class=\"pill green\">+ added</span></td><td class=\"mono\">");
-                try htmlEscape(w, fe.from);
-                try w.writeAll("</td><td class=\"mono\">");
-                try htmlEscape(w, fe.to);
-                try w.writeAll("</td></tr>\n");
-            }
-            for (d.removed_file_edges.items, 0..) |fe, idx| {
-                if (matched_removed[idx]) continue;
-                try w.writeAll("<tr><td><span class=\"pill red\">&minus; removed</span></td><td class=\"mono\">");
-                try htmlEscape(w, fe.from);
-                try w.writeAll("</td><td class=\"mono\">");
-                try htmlEscape(w, fe.to);
-                try w.writeAll("</td></tr>\n");
-            }
-            try w.writeAll("</tbody></table></div>\n");
-        }
+        try writeImportsDiff(w, gpa, d);
     }
     if (d.added_files.items.len > 0 or d.removed_files.items.len > 0) {
         try w.writeAll("<h3>Files added / removed</h3><div class=\"chain\">");
@@ -1653,12 +1996,17 @@ fn writeDiffSection(w: *std.Io.Writer, gpa: Gpa, d: *const diff.DiffReport) !voi
     }
     try w.writeAll("</div>\n");
 
-    // Panel 4: Removed call stacks tree.
+    // Panel 4: Struct contract changes.
+    try w.writeAll("<div class=\"diff-panel\" data-diff-panel=\"structs\">\n");
+    try writeStructChanges(w, d.struct_changes);
+    try w.writeAll("</div>\n");
+
+    // Panel 5: Removed call stacks tree.
     try w.writeAll("<div class=\"diff-panel\" data-diff-panel=\"removed\">\n");
     if (d.removed_stacks.items.len == 0) {
         try w.writeAll("<p class=\"muted\">No removed call stacks.</p>\n");
     } else {
-        try writeStackTree(w, gpa, d.removed_stacks.items, true);
+        try writeStackTree(w, gpa, d.removed_stacks.items, true, &d.base_neighborhoods);
     }
     try w.writeAll("</div>\n</section>\n");
 }
