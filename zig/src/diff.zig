@@ -1017,8 +1017,8 @@ fn matchTypes(gpa: Gpa, base_model: *const Model, head_model: *const Model) !Typ
     const base_matched = try gpa.alloc(bool, base_model.types.items.len);
     @memset(base_matched, false);
 
-    var head_groups: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(u32)) = .empty;
-    var base_groups: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(u32)) = .empty;
+    var head_groups: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty;
+    var base_groups: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty;
     for (head_model.types.items, 0..) |t, idx| {
         const k = try typeKey(gpa, head_model.fileLabel(t.file), t.name);
         const gop = try head_groups.getOrPut(gpa, k);

@@ -1489,9 +1489,9 @@ fn writeStackTrieNode(
 
     var key_buf: [512]u8 = undefined;
     const nk = if (node.parent) |p|
-        std.fmt.bufPrint(&key_buf, "{s}::{s}.{s}", .{ node.file, p, node.name }) catch null
+        mem.print(&key_buf, "{s}::{s}.{s}", .{ node.file, p, node.name }) catch null
     else
-        std.fmt.bufPrint(&key_buf, "{s}::{s}", .{ node.file, node.name }) catch null;
+        mem.print(&key_buf, "{s}::{s}", .{ node.file, node.name }) catch null;
     if (nk) |key| {
         if (neighborhoods.get(key)) |nb| {
             if (nb.callers.len > 0 or nb.callees.len > 0) {
