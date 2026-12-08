@@ -46,6 +46,36 @@ pub fn build(b: *std.Build) void {
     run_worker.addPassthruArgs();
     b.step("worker", "Run the PR status worker").dependOn(&run_worker.step);
 
+    const patch_mod = b.createModule(.{
+        .root_source_file = b.path("src/patch_worker.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const patch_worker = b.addExecutable(.{
+        .name = "patch-worker",
+        .root_module = patch_mod,
+    });
+    b.installArtifact(patch_worker);
+
+    const run_patch = b.addRunArtifact(patch_worker);
+    run_patch.addPassthruArgs();
+    b.step("patch-worker", "Run the VM update worker").dependOn(&run_patch.step);
+
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("src/benchmark_worker.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const bench_worker = b.addExecutable(.{
+        .name = "benchmark-worker",
+        .root_module = bench_mod,
+    });
+    b.installArtifact(bench_worker);
+
+    const run_bench = b.addRunArtifact(bench_worker);
+    run_bench.addPassthruArgs();
+    b.step("benchmark-worker", "Run the benchmark summary worker").dependOn(&run_bench.step);
+
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/unit_tests.zig"),
         .target = target,
