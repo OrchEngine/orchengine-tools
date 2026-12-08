@@ -56,7 +56,7 @@ pub const Client = struct {
 
     /// Edits the content of a message the bot can edit (its own card messages).
     pub fn editMessage(self: Client, message_id: i64, content: []const u8) !void {
-        const path = try std.fmt.allocPrint(self.allocator, "messages/{d}", .{message_id});
+        const path = try self.allocator.print("messages/{d}", .{message_id});
         _ = try self.call(.PATCH, path, &.{.{ .name = "content", .value = content }});
     }
 
@@ -70,7 +70,7 @@ pub const Client = struct {
             .{ .name = "topic", .value = topic },
         });
         const base = mem.trimEnd(u8, self.config.server, "/");
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/api/v1/external/slack_incoming?{s}", .{ base, query });
+        const url = try self.allocator.print("{s}/api/v1/external/slack_incoming?{s}", .{ base, query });
         var payload: std.Io.Writer.Allocating = .init(self.allocator);
         defer payload.deinit();
         try payload.writer.writeAll("{\"text\": ");
@@ -78,14 +78,13 @@ pub const Client = struct {
         try payload.writer.writeByte('}');
         const reply = try self.request(.POST, url, &.{.{ .name = "Content-Type", .value = "application/json" }}, payload.written());
         if (reply.status != 200) return error.ZulipHttpStatus;
-        // The endpoint answers a JSON object; treat a parseable body without
-        // an explicit success result as an error only when it says so.
-        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, reply.body, .{}) catch
-            return error.ZulipInvalidJson;
-        defer parsed.deinit();
-        if (parsed.value.object.get("result")) |result| {
-            if (result != .string or !mem.eql(u8, result.string, "success")) return error.ZulipApiError;
-        }
+        // HTTP 200 alone is not success: the webhook endpoint answers
+        // Zulip's `json_success` body (`{"result":"success","msg":"","ok":true}`,
+        // with `result` present in every version and `ok` added in Zulip
+        // 9.3), while a proxy or error page can return 200 with `{}`.
+        // Callers checkpoint progress on this call returning, so require
+        // the explicit success result.
+        try validateSlackIncomingReply(self.allocator, reply.body);
     }
 
     fn call(self: Client, method: std.http.Method, path: []const u8, fields: []const Field) !Reply {
@@ -104,6 +103,7 @@ pub const Client = struct {
         const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, reply.body, .{}) catch
             return error.ZulipInvalidJson;
         defer parsed.deinit();
+        if (parsed.value != .object) return error.ZulipInvalidJson;
         const result = parsed.value.object.get("result") orelse return error.ZulipInvalidJson;
         if (result != .string or !mem.eql(u8, result.string, "success")) return error.ZulipApiError;
         return reply;
@@ -114,6 +114,11 @@ pub const Client = struct {
         const result = try self.http.fetch(.{
             .location = .{ .url = url },
             .method = method,
+            // Every request here is authenticated (Basic Authorization
+            // header, or the webhook api_key in the query string). Never
+            // follow a redirect: Zig replays extra headers across it, so
+            // the credential would be sent to the redirect target.
+            .redirect_behavior = .not_allowed,
             .extra_headers = headers,
             .payload = payload,
             .response_writer = &out.writer,
@@ -126,6 +131,19 @@ pub const Reply = struct {
     status: u16,
     body: []const u8,
 };
+
+/// Validates a Slack-incoming webhook reply: only a JSON object whose
+/// `result` is exactly `"success"` counts as posted. `{}`, an error
+/// result, a Slack-style `ok` without `result`, and non-JSON bodies
+/// (e.g. a proxy error page served as 200) are all failures.
+fn validateSlackIncomingReply(allocator: Allocator, body: []const u8) !void {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch
+        return error.ZulipInvalidJson;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.ZulipInvalidJson;
+    const result = parsed.value.object.get("result") orelse return error.ZulipApiError;
+    if (result != .string or !mem.eql(u8, result.string, "success")) return error.ZulipApiError;
+}
 
 /// Percent-encodes one form value. Keeps the unreserved characters of RFC 3986
 /// and escapes everything else as `%XX`, with a space as `+`.
@@ -172,6 +190,19 @@ fn writeJsonString(writer: *std.Io.Writer, value: []const u8) !void {
         }
     }
     try writer.writeByte('"');
+}
+
+test "validateSlackIncomingReply requires an explicit success result" {
+    const alloc = std.testing.allocator;
+    // Zulip's json_success shape (current and pre-`ok` versions).
+    try validateSlackIncomingReply(alloc, "{\"result\":\"success\",\"msg\":\"\",\"ok\":true}");
+    try validateSlackIncomingReply(alloc, "{\"result\":\"success\",\"msg\":\"\"}");
+    // HTTP 200 with an empty object is not a posted message.
+    try std.testing.expectError(error.ZulipApiError, validateSlackIncomingReply(alloc, "{}"));
+    try std.testing.expectError(error.ZulipApiError, validateSlackIncomingReply(alloc, "{\"result\":\"error\",\"msg\":\"nope\"}"));
+    try std.testing.expectError(error.ZulipApiError, validateSlackIncomingReply(alloc, "{\"ok\":true}"));
+    try std.testing.expectError(error.ZulipInvalidJson, validateSlackIncomingReply(alloc, "not json"));
+    try std.testing.expectError(error.ZulipInvalidJson, validateSlackIncomingReply(alloc, "[]"));
 }
 
 test "encodeForm keeps unreserved and escapes the rest" {
