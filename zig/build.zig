@@ -31,6 +31,21 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(orche);
 
+    const worker_mod = b.createModule(.{
+        .root_source_file = b.path("src/worker.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const worker = b.addExecutable(.{
+        .name = "pr-worker",
+        .root_module = worker_mod,
+    });
+    b.installArtifact(worker);
+
+    const run_worker = b.addRunArtifact(worker);
+    run_worker.addPassthruArgs();
+    b.step("worker", "Run the PR status worker").dependOn(&run_worker.step);
+
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/unit_tests.zig"),
         .target = target,
