@@ -202,9 +202,7 @@ test "formatValue prints integers without decimals" {
 }
 
 test "history entry parses" {
-    const entries = std.json.parseFromSlice([]HistoryEntry, std.testing.allocator,
-        "[{\"timestamp\":\"2026-12-08T16:41:27.664Z\",\"commit\":\"078255d5\",\"runner\":\"linux-x64\",\"zig_version\":\"0.17.1\",\"benchmarks\":[{\"name\":\"frontend_build_ms\",\"unit\":\"ms\",\"value\":3436}]}]",
-        .{}) catch unreachable;
+    const entries = std.json.parseFromSlice([]HistoryEntry, std.testing.allocator, "[{\"timestamp\":\"2026-12-08T16:41:27.664Z\",\"commit\":\"078255d5\",\"runner\":\"linux-x64\",\"zig_version\":\"0.17.1\",\"benchmarks\":[{\"name\":\"frontend_build_ms\",\"unit\":\"ms\",\"value\":3436}]}]", .{}) catch unreachable;
     defer entries.deinit();
     try std.testing.expectEqualStrings("078255d5", entries.value[0].commit);
     try std.testing.expectEqual(@as(f64, 3436), entries.value[0].benchmarks[0].value);
