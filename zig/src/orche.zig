@@ -185,6 +185,7 @@ fn cmdVerify(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8, 
     try run(io, &.{ "zig", "build" }, target);
     try run(io, &.{ "zig", "build", "test" }, target);
     try run(io, &.{ "zig", "build", "test", "-Dtsan=true" }, target);
+    try run(io, &.{ "zig", "build", "simulator" }, target);
     try runTask(io, arena, zig_dir, "generation-check.sh", target);
     try runTask(io, arena, zig_dir, "workflow-e2e.sh", target);
 }

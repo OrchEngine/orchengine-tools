@@ -28,7 +28,7 @@ Commands:
 
 - `lint` — build/select zlint, run it, and `zig fmt --check`
 - `check` — merge zlint findings with zdepends project findings; artifacts stay in a unique `.tmp/check-*` directory on failure
-- `verify` — check, build, test, TSan, generation check, workflow e2e
+- `verify` — check, build, test, TSan, simulator, generation check, workflow e2e
 - `e2e`, `generation-check`
 - `coverage`, `coverage-view`, `test-audit`
 - `typecheck-js`, `test-js`, `build-ui`, `test-ui`, `test-ui-update`, `watch-ui`
