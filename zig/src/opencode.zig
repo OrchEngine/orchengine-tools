@@ -56,11 +56,11 @@ pub fn assess(
     for (models) |model| {
         std.Io.Dir.cwd().deleteFile(io, decision_path) catch {};
         const argv = [_][]const u8{
-            "timeout", "900s",
-            "opencode", "run",
-            "--model", model,
+            "timeout",    "900s",
+            "opencode",   "run",
+            "--model",    model,
             "--archived", "--auto",
-            "--title",        "Worker assessment",
+            "--title",    "Worker assessment",
             prompt,
         };
         var child = std.process.spawn(io, .{
