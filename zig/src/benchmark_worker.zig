@@ -74,6 +74,10 @@ const HistoryEntry = struct {
     /// publishes the entry. Historical entries omit it; `formatSummary`
     /// then falls back to the workflow listing instead of guessing a run.
     workflow_run_url: ?[]const u8 = null,
+    /// Run ID stamped onto entries by the workflow's publish job.
+    /// `formatSummary` builds the run link from it when no explicit
+    /// `workflow_run_url` was recorded.
+    run_id: ?[]const u8 = null,
     benchmarks: []const Bench,
 };
 
@@ -276,7 +280,9 @@ fn fetchHistory(allocator: Allocator, client: *std.http.Client, token: []const u
 }
 
 fn parseHistory(allocator: Allocator, body: []const u8) ![]HistoryEntry {
-    const entries = std.json.parseFromSlice([]HistoryEntry, allocator, body, .{}) catch
+    // Tolerate fields added by newer publishers (e.g. run_id) instead of
+    // failing closed on the whole history.
+    const entries = std.json.parseFromSlice([]HistoryEntry, allocator, body, .{ .ignore_unknown_fields = true }) catch
         return error.GithubInvalidJson;
     if (entries.value.len == 0) return error.EmptyHistory;
     return entries.value;
@@ -304,7 +310,18 @@ fn provenanceUrl(entry: HistoryEntry) ?[]const u8 {
 
 fn formatSummary(allocator: Allocator, entry: HistoryEntry) ![]const u8 {
     const date = if (entry.timestamp.len >= 10) entry.timestamp[0..10] else entry.timestamp;
-    const run_url = provenanceUrl(entry);
+    var owned_url: ?[]u8 = null;
+    defer if (owned_url) |url| allocator.free(url);
+    const run_url = provenanceUrl(entry) orelse blk: {
+        const rid = entry.run_id orelse break :blk null;
+        if (rid.len == 0) break :blk null;
+        if (allocator.print("https://github.com/OrchEngine/orchengine/actions/runs/{s}", .{rid})) |url| {
+            owned_url = url;
+            break :blk url;
+        } else |_| {
+            break :blk null;
+        }
+    };
     const label: []const u8 = if (run_url != null) "run" else "runs";
     return allocator.print("**Nightly benchmark** · {s} · `{s}` · [dashboard]({s}) · [{s}]({s})", .{
         date, entry.commit, dashboard_url, label, run_url orelse workflow_runs_url,
@@ -324,10 +341,11 @@ test "parseHistory keeps every entry and its provenance" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const entries = try parseHistory(arena.allocator(),
-        \\[{"timestamp":"2026-12-06T05:00:00.000Z","commit":"aaaa1111","runner":"linux-x64","benchmarks":[]},
+        \\[{"timestamp":"2026-12-06T05:00:00.000Z","commit":"aaaa1111","runner":"linux-x64","run_id":"48200000001","future_field":true,"benchmarks":[]},
         \\ {"timestamp":"2026-12-07T05:00:00.000Z","commit":"bbbb2222","runner":"linux-x64","workflow_run_url":"https://example.invalid/runs/7","benchmarks":[]}]
     );
     try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expectEqualStrings("48200000001", entries[0].run_id.?);
     try std.testing.expectEqualStrings("https://example.invalid/runs/7", entries[1].workflow_run_url.?);
 }
 
@@ -378,6 +396,13 @@ test "formatSummary is a single line linking the dashboard and the run or listin
     const fallback = try formatSummary(std.testing.allocator, historical);
     defer std.testing.allocator.free(fallback);
     try std.testing.expectEqualStrings(expected ++ " · [runs](https://github.com/OrchEngine/orchengine/actions/workflows/benchmark.yml)", fallback);
+
+    var by_run_id = with_run;
+    by_run_id.workflow_run_url = null;
+    by_run_id.run_id = "48201276296";
+    const linked = try formatSummary(std.testing.allocator, by_run_id);
+    defer std.testing.allocator.free(linked);
+    try std.testing.expectEqualStrings(expected ++ " · [run](https://github.com/OrchEngine/orchengine/actions/runs/48201276296)", linked);
 }
 
 test "parseState accepts the existing cursor shape and rejects corrupt state" {
