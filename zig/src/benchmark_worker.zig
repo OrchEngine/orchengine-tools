@@ -361,8 +361,10 @@ fn formatSummary(allocator: Allocator, entry: HistoryEntry) ![]const u8 {
         }
     };
     const label: []const u8 = if (run_url != null) "run" else "runs";
+    const day_url = try allocator.print("{s}{s}", .{ dashboard_url, date });
+    defer allocator.free(day_url);
     return allocator.print("**Nightly benchmark** · {s} · `{s}` · [dashboard]({s}) · [{s}]({s})", .{
-        date, entry.commit, dashboard_url, label, run_url orelse workflow_runs_url,
+        date, entry.commit, day_url, label, run_url orelse workflow_runs_url,
     });
 }
 
@@ -426,7 +428,7 @@ test "formatSummary is a single line linking the dashboard and the run or listin
     };
     const text = try formatSummary(std.testing.allocator, with_run);
     defer std.testing.allocator.free(text);
-    const expected = "**Nightly benchmark** · 2026-12-08 · `078255d5` · [dashboard](https://orchengine-benchmarks.pages.dev/)";
+    const expected = "**Nightly benchmark** · 2026-12-08 · `078255d5` · [dashboard](https://orchengine-benchmarks.pages.dev/2026-12-08)";
     try std.testing.expectEqualStrings(expected ++ " · [run](https://github.com/OrchEngine/orchengine/actions/runs/123)", text);
 
     var historical = with_run;
