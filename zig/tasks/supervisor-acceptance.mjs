@@ -239,6 +239,15 @@ async function testRealSupervisorAndRun(tmpRoot) {
   fs.copyFileSync(runBin, runCopy);
   fs.chmodSync(runCopy, 0o755);
 
+  // The listener requires a workflow module: build the real one from the
+  // committed customworkflows generation and stage it through the supervisor.
+  await execFileAsync("zig", ["build", "workflow_module", "-Dmodule-root=customworkflows/workflows.zig"], {
+    cwd: targetDir,
+    timeout: 300_000,
+  });
+  const modulePath = path.join(targetDir, "zig-out", "workflow-module", "bin", "libworkflows.so");
+  assertExists(modulePath);
+
   const sup = spawn(
     editorBin,
     [
@@ -248,6 +257,8 @@ async function testRealSupervisorAndRun(tmpRoot) {
       stateDir,
       "--binary",
       runBin,
+      "--module",
+      modulePath,
       "--addr",
       addr,
       "--drain-timeout-ms",
@@ -287,6 +298,8 @@ async function testRealSupervisorAndRun(tmpRoot) {
       stateDir,
       "--binary",
       runCopy,
+      "--module",
+      modulePath,
     ]);
     await sleep(150);
     await load.stop();
@@ -341,6 +354,8 @@ async function testDeterministicScenarios(tmpRoot) {
   writeFakeCandidate(vBad, { exitImmediately: true });
   writeFakeCandidate(vIgnoreDrain, { versionTag: "nodrain", ignoreSigusr1: true });
   writeFakeCandidate(v3, { versionTag: "v3" });
+  const fakeModule = path.join(tmpRoot, "libworkflows.so");
+  fs.writeFileSync(fakeModule, "fake workflow module");
 
   const sup = spawn(
     editorBin,
@@ -351,6 +366,8 @@ async function testDeterministicScenarios(tmpRoot) {
       stateDir,
       "--binary",
       v1,
+      "--module",
+      fakeModule,
       "--addr",
       addr,
       "--ready-timeout-ms",
@@ -375,10 +392,12 @@ async function testDeterministicScenarios(tmpRoot) {
       stateDir,
       "--binary",
       v2Slow,
+      "--module",
+      fakeModule,
     ]);
     await waitForStatus(stateDir, (s) => s.rollout_in_progress === true, 3_000);
     const concurrentRes = await runCli(
-      ["supervise", "rollout", "--state-dir", stateDir, "--binary", v3],
+      ["supervise", "rollout", "--state-dir", stateDir, "--binary", v3, "--module", fakeModule],
       { expectFailure: true },
     );
     assert.ok(
@@ -396,7 +415,7 @@ async function testDeterministicScenarios(tmpRoot) {
     // B) Failed-readiness rollback under load
     const load2 = startLoadGenerator(baseUrl);
     const failedRes = await runCli(
-      ["supervise", "rollout", "--state-dir", stateDir, "--binary", vBad],
+      ["supervise", "rollout", "--state-dir", stateDir, "--binary", vBad, "--module", fakeModule],
       { expectFailure: true },
     );
     assert.notEqual(failedRes.code, 0);
@@ -408,9 +427,9 @@ async function testDeterministicScenarios(tmpRoot) {
     assert.equal(stAfterFail.active_generation, st2.active_generation, "Active generation must not change on failed rollout");
 
     // C) Drain escalation (SIGUSR1 ignored -> SIGTERM/SIGKILL after drain-timeout-ms)
-    await runCli(["supervise", "rollout", "--state-dir", stateDir, "--binary", vIgnoreDrain]);
+    await runCli(["supervise", "rollout", "--state-dir", stateDir, "--binary", vIgnoreDrain, "--module", fakeModule]);
     const stNoDrain = await getStatus(stateDir);
-    await runCli(["supervise", "rollout", "--state-dir", stateDir, "--binary", v3]);
+    await runCli(["supervise", "rollout", "--state-dir", stateDir, "--binary", v3, "--module", fakeModule]);
     const st3 = await getStatus(stateDir);
     assert.notEqual(st3.active_generation, stNoDrain.active_generation);
     await sleep(600);
