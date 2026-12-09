@@ -87,27 +87,29 @@ grep -A1 'name = "e2e",' "$tmp/generated/registry.zon" | grep -q 'event = "orche
 grep -A1 'name = "e2e_conditional",' "$tmp/generated/registry.zon" | grep -q 'event = "orchengine.events.v1.NameSubmitted"'
 
 zig build -p "$tmp/prefix" -Dworkflows-root=.tmp/workflow-e2e/generated/workflows.zig
+zig build -p "$tmp/prefix" workflow_module -Dmodule-root=.tmp/workflow-e2e/generated/workflows.zig
+module="$tmp/prefix/workflow-module/bin/libworkflows.so"
 
 printf '.{ .customer_name = "  Ada   Lovelace ", .email = "ada@example.com" }\n' > "$tmp/input.zon"
 "$tmp/prefix/bin/orchengine-editor" encode \
     --event orchengine.events.v1.OrderReceived \
     --in "$tmp/input.zon" \
     --out "$tmp/input.payload.zon"
-"$tmp/prefix/bin/orchengine-run" run --workflow e2e --payload "$tmp/input.payload.zon"
-"$tmp/prefix/bin/orchengine-run" run --workflow e2e-dashed --payload "$tmp/input.payload.zon"
+"$tmp/prefix/bin/orchengine-run" run --module "$module" --workflow e2e --payload "$tmp/input.payload.zon"
+"$tmp/prefix/bin/orchengine-run" run --module "$module" --workflow e2e-dashed --payload "$tmp/input.payload.zon"
 
 printf '.{ .name = "Ada" }\n' > "$tmp/conditional.zon"
 "$tmp/prefix/bin/orchengine-editor" encode \
     --event orchengine.events.v1.NameSubmitted \
     --in "$tmp/conditional.zon" \
     --out "$tmp/conditional.payload.zon"
-"$tmp/prefix/bin/orchengine-run" run --workflow e2e_conditional --payload "$tmp/conditional.payload.zon"
+"$tmp/prefix/bin/orchengine-run" run --module "$module" --workflow e2e_conditional --payload "$tmp/conditional.payload.zon"
 
-if "$tmp/prefix/bin/orchengine-run" run --workflow missing --payload "$tmp/input.payload.zon" >/dev/null 2>&1; then
+if "$tmp/prefix/bin/orchengine-run" run --module "$module" --workflow missing --payload "$tmp/input.payload.zon" >/dev/null 2>&1; then
     echo "unknown workflow unexpectedly succeeded" >&2
     exit 1
 fi
-if "$tmp/prefix/bin/orchengine-run" run --workflow e2e >/dev/null 2>&1; then
+if "$tmp/prefix/bin/orchengine-run" run --module "$module" --workflow e2e >/dev/null 2>&1; then
     echo "run without a payload unexpectedly succeeded" >&2
     exit 1
 fi
@@ -116,7 +118,7 @@ if "$tmp/prefix/bin/orchengine-editor" encode --event orchengine.events.v1.Missi
     exit 1
 fi
 printf 'not valid zon' > "$tmp/bad.zon"
-if "$tmp/prefix/bin/orchengine-run" run --workflow e2e --payload "$tmp/bad.zon" >/dev/null 2>&1; then
+if "$tmp/prefix/bin/orchengine-run" run --module "$module" --workflow e2e --payload "$tmp/bad.zon" >/dev/null 2>&1; then
     echo "invalid payload unexpectedly ran" >&2
     exit 1
 fi
