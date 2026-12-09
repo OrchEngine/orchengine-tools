@@ -5,7 +5,10 @@
 //! `OrchEngine/orchengine`'s benchmark workflow: this process runs on the
 //! PC (systemd user timer), polls the private `orchengine-benchmarks`
 //! repo's `data/history.json` via the GitHub contents API, and posts
-//! one-line updates with dashboard and run links to the "Nightly runs" topic.
+//! a one-line update with dashboard and run links as the first message
+//! of a new topic named for that run (`formatTopic`), so a reply
+//! explaining one run lands under that run's topic instead of in a
+//! single shared feed of unrelated runs.
 //!
 //! Cursor semantics (state file keeps the existing
 //! `{"last_timestamp": "..."}` shape):
@@ -148,8 +151,9 @@ fn run(allocator: Allocator, init: std.process.Init) !void {
 
     if (config.check_only) {
         for (pending) |entry| {
+            const topic = try formatTopic(allocator, entry);
             const text = try formatSummary(allocator, entry);
-            std.debug.print("{s}\n\n", .{text});
+            std.debug.print("topic: {s}\n{s}\n\n", .{ topic, text });
         }
         return;
     }
@@ -159,9 +163,10 @@ fn run(allocator: Allocator, init: std.process.Init) !void {
     // propagates via `try`), so the next run resumes after the last
     // checkpointed entry. See the residual duplicate window above.
     for (pending) |entry| {
+        const topic = try formatTopic(allocator, entry);
         const text = try formatSummary(allocator, entry);
-        try zclient.slackIncoming("benchmarks", "Nightly runs", text);
-        std.log.info("posted benchmark summary for {s}", .{entry.timestamp});
+        try zclient.slackIncoming("benchmarks", topic, text);
+        std.log.info("posted benchmark summary for {s} to topic {s}", .{ entry.timestamp, topic });
         try saveState(allocator, io, config.state_path, .{ .last_timestamp = entry.timestamp });
     }
 }
@@ -308,6 +313,39 @@ fn provenanceUrl(entry: HistoryEntry) ?[]const u8 {
     return url;
 }
 
+/// Topic for one history entry's post: one topic per nightly run, named
+/// `Nightly benchmark · <date> · <commit> · <runner>`, so each run's
+/// summary is the first message of its own topic and follow-up replies
+/// (e.g. an explanation of a regression in that run) land under that
+/// topic. The runner keeps same-day runs on different runners in
+/// distinct topics; a same-day, same-commit, same-runner re-run (even a
+/// distinct `workflow_dispatch` with its own run id) shares the topic,
+/// grouping the summaries under the date/commit they have in common.
+/// Topics are plain text (no markdown backticks). The runner segment
+/// is omitted for entries that carry none. The result is capped at
+/// Zulip's 60-codepoint topic maximum, truncating the runner tail
+/// first (date and commit always fit), so an over-long future runner
+/// label cannot wedge posting on a rejected topic.
+fn formatTopic(allocator: Allocator, entry: HistoryEntry) ![]const u8 {
+    const date = if (entry.timestamp.len >= 10) entry.timestamp[0..10] else entry.timestamp;
+    const full: []u8 = if (entry.runner.len == 0)
+        try allocator.print("Nightly benchmark · {s} · {s}", .{ date, entry.commit })
+    else
+        try allocator.print("Nightly benchmark · {s} · {s} · {s}", .{ date, entry.commit, entry.runner });
+    // Count codepoints (a leading byte is not a UTF-8 continuation
+    // byte) and slice at the start of the 61st one, if any.
+    var codepoints: usize = 0;
+    for (full, 0..) |byte, index| {
+        if (byte & 0xc0 == 0x80) continue;
+        codepoints += 1;
+        if (codepoints > 60) {
+            defer allocator.free(full);
+            return allocator.dupe(u8, full[0..index]);
+        }
+    }
+    return full;
+}
+
 fn formatSummary(allocator: Allocator, entry: HistoryEntry) ![]const u8 {
     const date = if (entry.timestamp.len >= 10) entry.timestamp[0..10] else entry.timestamp;
     var owned_url: ?[]u8 = null;
@@ -403,6 +441,54 @@ test "formatSummary is a single line linking the dashboard and the run or listin
     const linked = try formatSummary(std.testing.allocator, by_run_id);
     defer std.testing.allocator.free(linked);
     try std.testing.expectEqualStrings(expected ++ " · [run](https://github.com/OrchEngine/orchengine/actions/runs/48201276296)", linked);
+}
+
+test "formatTopic names one topic per run from date, commit and runner" {
+    const entry = HistoryEntry{
+        .timestamp = "2026-12-09T01:10:08.070Z",
+        .commit = "96b1035e",
+        .runner = "linux-x64",
+        .benchmarks = &.{},
+    };
+    const topic = try formatTopic(std.testing.allocator, entry);
+    defer std.testing.allocator.free(topic);
+    try std.testing.expectEqualStrings("Nightly benchmark · 2026-12-09 · 96b1035e · linux-x64", topic);
+
+    // A different runner on the same day and commit gets its own topic.
+    var macos = entry;
+    macos.runner = "macos-arm64";
+    const macos_topic = try formatTopic(std.testing.allocator, macos);
+    defer std.testing.allocator.free(macos_topic);
+    try std.testing.expectEqualStrings("Nightly benchmark · 2026-12-09 · 96b1035e · macos-arm64", macos_topic);
+    try std.testing.expect(!mem.eql(u8, topic, macos_topic));
+
+    // Entries without a runner omit the trailing segment instead of
+    // leaving a dangling separator.
+    var no_runner = entry;
+    no_runner.runner = "";
+    const bare_topic = try formatTopic(std.testing.allocator, no_runner);
+    defer std.testing.allocator.free(bare_topic);
+    try std.testing.expectEqualStrings("Nightly benchmark · 2026-12-09 · 96b1035e", bare_topic);
+
+    // A same-day, same-commit, same-runner re-run at a different time
+    // (a distinct dispatch with its own run id) shares the topic: the
+    // topic is per (date, commit, runner), not per entry. Pinned so
+    // making it strictly per-run later is a conscious change.
+    var rerun = entry;
+    rerun.timestamp = "2026-12-09T15:04:05.000Z";
+    rerun.run_id = "48299999999";
+    const rerun_topic = try formatTopic(std.testing.allocator, rerun);
+    defer std.testing.allocator.free(rerun_topic);
+    try std.testing.expectEqualStrings(topic, rerun_topic);
+
+    // Zulip caps topic names at 60 codepoints: an over-long runner
+    // label is truncated at the tail, keeping date and commit intact.
+    var long_runner = entry;
+    long_runner.runner = "a-very-long-runner-label-x64";
+    const long_topic = try formatTopic(std.testing.allocator, long_runner);
+    defer std.testing.allocator.free(long_topic);
+    try std.testing.expectEqualStrings("Nightly benchmark · 2026-12-09 · 96b1035e · a-very-long-runn", long_topic);
+    try std.testing.expectEqual(@as(usize, 60), std.unicode.utf8CountCodepoints(long_topic) catch unreachable);
 }
 
 test "parseState accepts the existing cursor shape and rejects corrupt state" {
