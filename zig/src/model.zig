@@ -388,9 +388,8 @@ pub const Model = struct {
 
     pub fn fnLabel(self: *const Model, fn_idx: u32) []const u8 {
         const f = self.fns.items[fn_idx];
-        return self.gpa.print("{s}:{d} {s}", .{
+        return self.gpa.print("{s} {s}", .{
             self.fileLabel(f.file),
-            f.line,
             f.name,
         }) catch f.name;
     }

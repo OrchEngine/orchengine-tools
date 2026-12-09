@@ -587,9 +587,8 @@ fn writeFileEdges(w: *std.Io.Writer, model_ptr: *const Model, h: *const Hierarch
                 try w.writeAll(", ");
             }
             try w.writeAll("tooltip=");
-            const tip = try gpa.print("{s}:{d} → {s}", .{
+            const tip = try gpa.print("{s} → {s}", .{
                 model_ptr.fileLabel(@intCast(file_idx)),
-                imp.line,
                 model_ptr.fileLabel(target),
             });
             try dotStr(w, tip);
@@ -607,9 +606,8 @@ fn writeExternalEdges(w: *std.Io.Writer, model_ptr: *const Model, h: *const Hier
             if (Model.isExternalImport(imp.raw)) continue;
             const ext_id = externals.id(imp.raw) orelse continue;
             try w.print("  f{d} -> ext{d} [style=dashed, color=\"#e37400\", tooltip=", .{ file_idx, ext_id });
-            const tip = try gpa.print("{s}:{d} → {s}", .{
+            const tip = try gpa.print("{s} → {s}", .{
                 model_ptr.fileLabel(@intCast(file_idx)),
-                imp.line,
                 imp.raw,
             });
             try dotStr(w, tip);
@@ -846,8 +844,6 @@ fn writeFileStructs(s: *std.json.Stringify, model_ptr: *const Model, file_idx: u
         try s.write(@as(u32, @intCast(type_idx)));
         try s.objectField("name");
         try s.write(t.name);
-        try s.objectField("line");
-        try s.write(t.line);
         try s.objectField("hasInit");
         try s.write(t.has_init);
         try s.objectField("hasDeinit");
