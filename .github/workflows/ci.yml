@@ -101,7 +101,7 @@ jobs:
           command: >-
             pages deploy zigdepends-report
             --project-name=orchengine-zigdepends
-            --branch=tools-pr-${{ github.event.pull_request.number }}
+            --branch=pr-${{ github.event.pull_request.number }}
       - name: Comment the preview link
         if: steps.deploy.outputs.deployment-url != ''
         uses: actions/github-script@v9
