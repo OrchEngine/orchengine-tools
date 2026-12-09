@@ -87,6 +87,36 @@ pub const Client = struct {
         try validateSlackIncomingReply(self.allocator, reply.body);
     }
 
+    /// Uploads plain text and returns the realm-relative Zulip attachment URI.
+    pub fn uploadText(self: Client, content: []const u8) ![]u8 {
+        const base = mem.trimEnd(u8, self.config.server, "/");
+        if (base.len == 0) return error.MissingZulipServer;
+        const url = try mem.concat(self.allocator, u8, &.{ base, "/api/v1/user_uploads" });
+        const boundary = "orchengine-worker-crash-report";
+        const body = try mem.concat(self.allocator, u8, &.{
+            "--" ++ boundary ++ "\r\n",
+            "Content-Disposition: form-data; name=\"file\"; filename=\"pr-worker-crash.txt\"\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            content,
+            "\r\n--" ++ boundary ++ "--\r\n",
+        });
+        const reply = try self.request(.POST, url, &.{
+            .{ .name = "Authorization", .value = try self.authorizationHeader() },
+            .{ .name = "Content-Type", .value = "multipart/form-data; boundary=" ++ boundary },
+        }, body);
+        if (reply.status != 200) return error.ZulipHttpStatus;
+        const Upload = struct { result: []const u8, uri: []const u8 };
+        const parsed = std.json.parseFromSlice(Upload, self.allocator, reply.body, .{ .ignore_unknown_fields = true }) catch
+            return error.ZulipInvalidJson;
+        defer parsed.deinit();
+        if (!mem.eql(u8, parsed.value.result, "success")) return error.ZulipApiError;
+        const uri = parsed.value.uri;
+        if (!mem.startsWith(u8, uri, "/user_uploads/") or mem.indexOfAny(u8, uri, "()<> \t\r\n") != null) {
+            return error.ZulipInvalidJson;
+        }
+        return self.allocator.dupe(u8, uri);
+    }
+
     pub const MessageSummary = struct {
         id: i64,
         sender_email: []const u8,
