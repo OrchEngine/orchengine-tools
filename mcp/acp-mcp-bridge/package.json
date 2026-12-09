@@ -1,0 +1,29 @@
+{
+  "name": "acp-mcp-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MCP stdio server that exposes an ACP agent (OpenCode, Antigravity, or any ACP server) as delegation tools",
+  "bin": {
+    "acp-mcp-bridge": "./bin/acp-mcp-bridge.js",
+    "opencode-mcp": "./bin/opencode-mcp.js",
+    "antigravity-mcp": "./bin/antigravity-mcp.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "test:bun": "bun test test/",
+    "typecheck": "tsc -p ."
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "1.6.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "zod": "3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "typescript": "7.0.2"
+  }
+}
