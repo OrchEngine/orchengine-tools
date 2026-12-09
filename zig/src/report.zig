@@ -184,10 +184,9 @@ fn writeCallDot(model_ptr: *Model, io: Io, path: []const u8) !void {
 
     for (model_ptr.fns.items, 0..) |f, i| {
         if (!selected[i]) continue;
-        const label = try gpa.print("{s}\n{s}:{d}", .{
+        const label = try gpa.print("{s}\n{s}", .{
             f.name,
             model_ptr.fileLabel(f.file),
-            f.line,
         });
         try w.print("  fn{d} [fillcolor=", .{i});
         if (f.in_call_cycle) {
@@ -210,7 +209,7 @@ fn writeCallDot(model_ptr: *Model, io: Io, path: []const u8) !void {
         if (!selected[caller] or !selected[callee]) continue;
         const caller_fn = model_ptr.fns.items[caller];
         try w.print("  fn{d} -> fn{d} [tooltip=", .{ caller, callee });
-        const tip = try gpa.print("{s}:{d}", .{ model_ptr.fileLabel(caller_fn.file), call.line });
+        const tip = try gpa.print("{s}", .{model_ptr.fileLabel(caller_fn.file)});
         try dotStr(w, tip);
         if (caller_fn.cycle_id != null and caller_fn.cycle_id == model_ptr.fns.items[callee].cycle_id) {
             try w.writeAll(", color=\"#d93025\", penwidth=1.6");
@@ -267,7 +266,7 @@ fn writeFieldDot(model_ptr: *Model, io: Io, path: []const u8) !void {
 
     for (model_ptr.fns.items, 0..) |f, fn_idx| {
         if (!fn_used[fn_idx]) continue;
-        const label = try gpa.print("{s}\n{s}:{d}", .{ f.name, model_ptr.fileLabel(f.file), f.line });
+        const label = try gpa.print("{s}\n{s}", .{ f.name, model_ptr.fileLabel(f.file) });
         try w.print("  fn{d} [fillcolor=\"#f3e8fd\", color=\"#8250df\", label=", .{fn_idx});
         try dotStr(w, label);
         try w.writeAll(", tooltip=");
@@ -303,7 +302,7 @@ fn writeFieldDot(model_ptr: *Model, io: Io, path: []const u8) !void {
             .read_write => "\"#8250df\"",
         });
         try w.writeAll(", tooltip=");
-        const tip = try gpa.print("{s}:{d}", .{ model_ptr.fileLabel(fn_info.file), access.line });
+        const tip = try gpa.print("{s}", .{model_ptr.fileLabel(fn_info.file)});
         try dotStr(w, tip);
         try w.writeAll("];\n");
     }
@@ -368,7 +367,6 @@ fn writeFindings(model_ptr: *Model, w: *std.Io.Writer) !void {
         } else {
             try htmlEscape(w, finding.path);
         }
-        if (finding.line > 0) try w.print(":{d}", .{finding.line});
         try w.writeAll("</td><td>");
         try htmlEscape(w, finding.message);
         if (finding.suppressed) {
@@ -666,7 +664,6 @@ fn writeHtml(
                     try htmlEscape(w, f.name);
                     try w.writeAll("</span><span class=\"muted mono\">");
                     try htmlEscape(w, model_ptr.fileLabel(f.file));
-                    try w.print(":{d}", .{f.line});
                     try w.writeAll("</span>");
                     if (alloc_hidden) try w.writeAll("<span class=\"pill blue\">alloc*</span>");
                     if (io_hidden) try w.writeAll("<span class=\"pill orange\">io*</span>");
@@ -691,7 +688,7 @@ fn writeHtml(
                 try htmlEscape(w, f.name);
                 try w.writeAll("</td><td class=\"mono muted\">");
                 try htmlEscape(w, model_ptr.fileLabel(f.file));
-                try w.print(":{d}</td><td>", .{f.line});
+                try w.writeAll("</td><td>");
                 try capabilityCell(w, f, true);
                 try w.writeAll("</td><td>");
                 try capabilityCell(w, f, false);
@@ -764,7 +761,7 @@ fn writeHtml(
                     try htmlEscape(w, t.name);
                     try w.writeAll(" <span class=\"muted\">");
                     try htmlEscape(w, model_ptr.fileLabel(t.file));
-                    try w.print(":{d}</span></span>", .{t.line});
+                    try w.writeAll("</span></span>");
                 }
                 try w.writeAll("</div>\n");
             }
@@ -789,7 +786,7 @@ fn writeHtml(
                 try htmlEscape(w, t.name);
                 try w.writeAll("</td><td class=\"mono muted\">");
                 try htmlEscape(w, model_ptr.fileLabel(t.file));
-                try w.print(":{d}</td><td>{d}</td><td>{d}</td><td>{d}</td><td>", .{ t.line, t.fields.items.len, reads, writes });
+                try w.print("</td><td>{d}</td><td>{d}</td><td>{d}</td><td>", .{ t.fields.items.len, reads, writes });
                 if (t.has_init) try w.writeAll("<span class=\"pill green\">init</span>");
                 if (t.has_deinit) try w.writeAll("<span class=\"pill purple\">deinit</span>");
                 if (has_alloc_field) try w.writeAll("<span class=\"pill blue\">alloc field</span>");
@@ -855,8 +852,7 @@ fn writeHtml(
             try htmlEscape(w, f.name);
             try w.writeAll("</td><td class=\"mono muted\">");
             try htmlEscape(w, model_ptr.fileLabel(f.file));
-            try w.print(":{d}</td><td>{d}</td><td>{d}</td><td>{d}</td><td>{d}</td><td>", .{
-                f.line,
+            try w.print("</td><td>{d}</td><td>{d}</td><td>{d}</td><td>{d}</td><td>", .{
                 f.loc,
                 f.complexity,
                 f.nesting,
@@ -904,7 +900,6 @@ fn writeHtml(
                 }
                 try w.writeAll(" <span class=\"muted mono\">");
                 try htmlEscape(w, cycle.path);
-                if (cycle.line > 0) try w.print(":{d}", .{cycle.line});
                 try w.writeAll("</span></div>\n");
             }
         }
@@ -928,7 +923,6 @@ fn writeHtml(
                     try htmlEscape(w, f.name);
                     try w.writeAll("</span> <span class=\"muted mono\">");
                     try htmlEscape(w, model_ptr.fileLabel(f.file));
-                    try w.print(":{d}", .{f.line});
                     try w.writeAll("</span>");
                 }
                 try w.writeAll("</div>\n");
@@ -952,7 +946,6 @@ fn writeHtml(
                     const f = model_ptr.fns.items[fn_idx];
                     try w.writeAll("<span class=\"node mono\" title=\"");
                     try htmlEscape(w, model_ptr.fileLabel(f.file));
-                    try w.print(":{d}", .{f.line});
                     try w.writeAll("\">");
                     try htmlEscape(w, f.name);
                     try w.writeAll("</span>");
@@ -1067,7 +1060,7 @@ fn writeHtml(
                 try htmlEscape(w, mi.raw);
                 try w.writeAll("</td><td class=\"mono muted\">");
                 try htmlEscape(w, model_ptr.fileLabel(mi.file));
-                try w.print(":{d}</td></tr>\n", .{mi.line});
+                try w.writeAll("</td></tr>\n");
             }
             try w.writeAll("</tbody></table>\n");
         }
@@ -1462,7 +1455,7 @@ fn writeStackTrieNode(
     }
     try w.writeAll("\" title=\"");
     try htmlEscape(w, node.file);
-    try w.print(":{d}\">", .{node.line});
+    try w.writeAll("\">");
     if (node.is_added_fn and !is_removed) try w.writeAll("+ ");
     try htmlEscape(w, node.name);
     try w.writeAll("</span>");
@@ -1484,7 +1477,7 @@ fn writeStackTrieNode(
     }
     try w.writeAll("<span class=\"muted mono\">");
     try htmlEscape(w, std.Io.Dir.path.basename(node.file));
-    try w.print(":{d}</span>", .{node.line});
+    try w.writeAll("</span>");
     try w.writeAll("</summary><div class=\"tree-body\">");
 
     var key_buf: [512]u8 = undefined;
@@ -1542,7 +1535,7 @@ fn writeNeighborColumn(w: *std.Io.Writer, label: []const u8, items: []const diff
         try htmlEscape(w, n.name);
         try w.writeAll("</span><span class=\"muted mono\">");
         try htmlEscape(w, std.Io.Dir.path.basename(n.file));
-        try w.print(":{d}</span>", .{n.line});
+        try w.writeAll("</span>");
         if (n.alloc.len > 0) try w.writeAll("<span class=\"pill blue\">alloc</span>");
         if (n.io.len > 0) try w.writeAll("<span class=\"pill orange\">io</span>");
         if (n.cap_changed) try w.writeAll("<span class=\"pill purple\">Δcap</span>");
@@ -1594,7 +1587,7 @@ fn writeCallEdgeTable(w: *std.Io.Writer, added: []const diff.CallEdgeDiff, remov
         try writeCapPills(w, c.callee_alloc, c.callee_io);
         try w.writeAll("</td><td class=\"mono muted\">");
         try htmlEscape(w, c.caller_file);
-        try w.print(":{d}</td></tr>\n", .{c.line});
+        try w.writeAll("</td></tr>\n");
     }
     for (removed) |c| {
         try w.writeAll("<tr><td><span class=\"pill red\">&minus; removed call</span></td><td class=\"mono\">");
@@ -1607,7 +1600,7 @@ fn writeCallEdgeTable(w: *std.Io.Writer, added: []const diff.CallEdgeDiff, remov
         try writeCapPills(w, c.callee_alloc, c.callee_io);
         try w.writeAll("</td><td class=\"mono muted\">");
         try htmlEscape(w, c.caller_file);
-        try w.print(":{d}</td></tr>\n", .{c.line});
+        try w.writeAll("</td></tr>\n");
     }
     try w.writeAll("</tbody></table></div>\n");
 }
@@ -1653,7 +1646,7 @@ fn writeCapabilityChanges(w: *std.Io.Writer, changes: []const diff.CapabilityCha
         try capDeltaPill(w, c.io, c.io_before, c.io_after, "io");
         try w.writeAll("</td><td class=\"mono muted\">");
         try htmlEscape(w, c.file);
-        try w.print(":{d}</td></tr>\n", .{c.line});
+        try w.writeAll("</td></tr>\n");
     }
     try w.writeAll("</tbody></table></div>\n");
 }
@@ -1727,11 +1720,6 @@ fn writeStructChanges(w: *std.Io.Writer, changes: []const diff.StructChange) !vo
         try htmlEscape(w, sc.name);
         try w.writeAll("</span> <span class=\"muted mono\">");
         try htmlEscape(w, sc.file);
-        if (sc.kind == .modified) {
-            try w.print(":{d} (base :{d})", .{ sc.line, sc.base_line });
-        } else {
-            try w.print(":{d}", .{if (sc.kind == .removed) sc.base_line else sc.line});
-        }
         try w.writeAll("</span>");
         if (sc.init_added) try w.writeAll(" <span class=\"pill green\">+init</span>");
         if (sc.init_removed) try w.writeAll(" <span class=\"pill red\">&minus;init</span>");

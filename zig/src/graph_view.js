@@ -1193,7 +1193,7 @@
         }
         if (st.hasInit) html += '<span class="pill green">init</span>';
         if (st.hasDeinit) html += '<span class="pill purple">deinit</span>';
-        html += '<span class="muted mono">:' + st.line + '</span></span></summary>';
+        html += '</span></summary>';
         if (contract) {
             html += '<div class="struct-contract">';
             (contract.fields || []).forEach(function (f) {
