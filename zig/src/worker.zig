@@ -11,7 +11,10 @@
 //!   * a human is newly asked to review.
 //!
 //! Drafts have no card. Closed and merged PRs get a final card and a resolved
-//! topic (`✔ ...`), again without a new message.
+//! topic (`✔ ...`), again without a new message. When `--archive-channel`
+//! is set, a resolved PR's whole topic is then moved to that channel, so
+//! the main channel only ever lists PRs that still need a person; a PR
+//! that reopens is moved back.
 //!
 //! State lives in a small JSON file so a restart does not repost, and every
 //! cycle reloads it from disk. Old state files stay readable: unknown fields
@@ -39,6 +42,8 @@ const Config = struct {
     owner: []const u8,
     repo: []const u8,
     channel: []const u8,
+    /// Channel resolved PR topics are moved to; empty disables archiving.
+    archive_channel: []const u8 = "",
     state_path: []const u8,
     interval_s: u32 = 60,
     once: bool = false,
@@ -55,6 +60,8 @@ const PrState = struct {
     /// Comma-separated human reviewers asked to review, as of the last cycle.
     requested: []const u8 = "",
     resolved: bool = false,
+    /// Topic has been moved to the archive channel.
+    archived: bool = false,
 };
 
 const State = struct {
@@ -112,6 +119,8 @@ fn parseConfig(init: std.process.Init) !Config {
             try applyRepo(&config, args.next() orelse return error.MissingFlagValue);
         } else if (mem.eql(u8, arg, "--channel")) {
             config.channel = args.next() orelse return error.MissingFlagValue;
+        } else if (mem.eql(u8, arg, "--archive-channel")) {
+            config.archive_channel = args.next() orelse return error.MissingFlagValue;
         } else if (mem.eql(u8, arg, "--state")) {
             config.state_path = args.next() orelse return error.MissingFlagValue;
         } else if (mem.eql(u8, arg, "--interval")) {
@@ -143,6 +152,7 @@ fn syncOnce(client: *std.http.Client, config: Config, init: std.process.Init) !v
     for (open) |pr| try syncPr(&ctx, config, &entries, pr);
     const closed = try listPullRequests(&ctx, config, "closed");
     for (entries.items) |*entry| try settleClosed(&ctx, config, entry, closed);
+    try archiveResolved(&ctx, config, &entries);
     try saveState(allocator, init.io, config.state_path, .{ .prs = entries.items });
 }
 
@@ -475,6 +485,17 @@ fn syncPr(ctx: *Ctx, config: Config, entries: *std.ArrayList(PrState), pr: std.j
         rename = true;
     }
 
+    if (entry.archived) {
+        // The PR reopened after being archived: move its topic back to
+        // the main channel before anything edits the card again.
+        if (moveTopic(ctx, config, entry, config.channel, entry.topic)) |_| {
+            entry.archived = false;
+        } else |err| switch (err) {
+            error.ZulipApiError, error.ZulipHttpStatus => std.log.warn("moving reopened PR #{d} back to #{s} failed ({t})", .{ number, config.channel, err }),
+            else => return err,
+        }
+    }
+
     if (entry.resolved) {
         try renameTopic(ctx, config, entry, entry.topic);
         entry.resolved = false;
@@ -636,7 +657,7 @@ fn settleClosed(ctx: *Ctx, config: Config, entry: *PrState, closed: []std.json.V
         if (pr.get("html_url")) |value| value.string else "",
         final,
     });
-    const resolved = try ctx.allocator.print("✔ {s}", .{entry.topic});
+    const resolved = try resolvedTopicName(ctx.allocator, entry.topic);
     try renameTopic(ctx, config, entry, resolved);
     editCard(ctx, config, entry, card) catch |err| switch (err) {
         // The final card is cosmetic; the resolved topic still says it merged.
@@ -645,6 +666,66 @@ fn settleClosed(ctx: *Ctx, config: Config, entry: *PrState, closed: []std.json.V
     };
     entry.resolved = true;
     entry.review = "closed";
+    // Best effort here; the archive sweep in syncOnce retries next cycle
+    // while `archived` stays false.
+    archiveResolvedTopic(ctx, config, entry) catch |err| switch (err) {
+        error.ZulipApiError, error.ZulipHttpStatus => {},
+        else => return err,
+    };
+}
+
+fn resolvedTopicName(allocator: Allocator, topic: []const u8) ![]const u8 {
+    if (mem.startsWith(u8, topic, "✔ ")) return allocator.dupe(u8, topic);
+    return allocator.print("✔ {s}", .{topic});
+}
+
+/// Moves every resolved-but-not-yet-archived topic to the archive channel.
+/// This also cleans up topics that were resolved before archiving existed.
+fn archiveResolved(ctx: *Ctx, config: Config, entries: *std.ArrayList(PrState)) !void {
+    if (config.archive_channel.len == 0) return;
+    for (entries.items) |*entry| {
+        if (!entry.resolved or entry.archived or entry.status_message_id == null) continue;
+        archiveResolvedTopic(ctx, config, entry) catch |err| switch (err) {
+            error.ZulipApiError, error.ZulipHttpStatus => std.log.warn("archiving PR #{d} topic failed ({t}); will retry", .{ entry.number, err }),
+            else => return err,
+        };
+    }
+}
+
+fn archiveResolvedTopic(ctx: *Ctx, config: Config, entry: *PrState) !void {
+    if (config.archive_channel.len == 0 or entry.archived) return;
+    const resolved = try resolvedTopicName(ctx.allocator, entry.topic);
+    try moveTopic(ctx, config, entry, config.archive_channel, resolved);
+    entry.archived = true;
+}
+
+/// Moves the entry's whole topic to another channel by resolving the
+/// channel name to its ID through the bot's own subscriptions.
+fn moveTopic(ctx: *Ctx, config: Config, entry: *PrState, target_channel: []const u8, topic: []const u8) !void {
+    const id = entry.status_message_id orelse return;
+    const stream_id = try streamIdByName(ctx, config, target_channel);
+    const path = try ctx.allocator.print("messages/{d}", .{id});
+    const stream_field = try ctx.allocator.print("{d}", .{stream_id});
+    _ = try zulipCall(ctx.*, config, .PATCH, path, &.{
+        .{ .name = "stream_id", .value = stream_field },
+        .{ .name = "topic", .value = topic },
+        .{ .name = "propagate_mode", .value = "change_all" },
+    });
+}
+
+fn streamIdByName(ctx: *Ctx, config: Config, name: []const u8) !i64 {
+    const reply = try zulipCall(ctx.*, config, .GET, "users/me/subscriptions", &.{});
+    const parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, reply.body, .{}) catch
+        return error.ZulipInvalidJson;
+    const subs = parsed.value.object.get("subscriptions") orelse return error.ZulipApiError;
+    for (subs.array.items) |sub| {
+        const sub_name = sub.object.get("name") orelse continue;
+        const sub_id = sub.object.get("stream_id") orelse continue;
+        if (sub_name == .string and sub_id == .integer and mem.eql(u8, sub_name.string, name)) {
+            return sub_id.integer;
+        }
+    }
+    return error.ZulipApiError;
 }
 
 fn editCard(ctx: *Ctx, config: Config, entry: *PrState, card: []const u8) !void {
@@ -779,4 +860,15 @@ test "an old state file still loads" {
     try std.testing.expectEqual(@as(usize, 1), parsed.value.prs.len);
     try std.testing.expectEqual(@as(i64, 12), parsed.value.prs[0].status_message_id.?);
     try std.testing.expectEqualStrings("", parsed.value.prs[0].card);
+    try std.testing.expect(!parsed.value.prs[0].archived);
+}
+
+test "resolvedTopicName prefixes exactly once" {
+    const plain = try resolvedTopicName(std.testing.allocator, "orchengine / PR #7 x");
+    defer std.testing.allocator.free(plain);
+    try std.testing.expectEqualStrings("✔ orchengine / PR #7 x", plain);
+
+    const already = try resolvedTopicName(std.testing.allocator, plain);
+    defer std.testing.allocator.free(already);
+    try std.testing.expectEqualStrings("✔ orchengine / PR #7 x", already);
 }
