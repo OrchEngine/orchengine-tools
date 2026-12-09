@@ -76,6 +76,21 @@ pub fn build(b: *std.Build) void {
     run_bench.addPassthruArgs();
     b.step("benchmark-worker", "Run the benchmark summary worker").dependOn(&run_bench.step);
 
+    const health_mod = b.createModule(.{
+        .root_source_file = b.path("src/health_worker.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const health_worker = b.addExecutable(.{
+        .name = "health-worker",
+        .root_module = health_mod,
+    });
+    b.installArtifact(health_worker);
+
+    const run_health = b.addRunArtifact(health_worker);
+    run_health.addPassthruArgs();
+    b.step("health-worker", "Run the health status worker").dependOn(&run_health.step);
+
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/unit_tests.zig"),
         .target = target,

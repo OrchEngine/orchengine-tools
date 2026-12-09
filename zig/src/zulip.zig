@@ -87,13 +87,78 @@ pub const Client = struct {
         try validateSlackIncomingReply(self.allocator, reply.body);
     }
 
+    pub const MessageSummary = struct {
+        id: i64,
+        sender_email: []const u8,
+        content: []const u8,
+    };
+
+    /// Lists recent messages in one stream topic (newest first). Used by
+    /// workers that maintain a single editable status message per topic:
+    /// they find their own previous message here and edit it in place.
+    pub fn streamTopicMessages(self: Client, stream: []const u8, topic: []const u8) ![]MessageSummary {
+        const narrow = try std.fmt.allocPrint(self.allocator, "[{{\"operator\":\"channel\",\"operand\":\"{s}\"}},{{\"operator\":\"topic\",\"operand\":\"{s}\"}}]", .{ stream, topic });
+        const query = try encodeForm(self.allocator, &.{
+            .{ .name = "anchor", .value = "newest" },
+            .{ .name = "num_before", .value = "20" },
+            .{ .name = "num_after", .value = "0" },
+            .{ .name = "narrow", .value = narrow },
+        });
+        const path = try self.allocator.print("messages?{s}", .{query});
+        const reply = try self.get(path);
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, reply.body, .{}) catch
+            return error.ZulipInvalidJson;
+        defer parsed.deinit();
+        const messages = parsed.value.object.get("messages") orelse return error.ZulipInvalidJson;
+        var out: std.ArrayList(MessageSummary) = .empty;
+        for (messages.array.items) |message| {
+            const id = message.object.get("id") orelse continue;
+            const sender = message.object.get("sender_email") orelse continue;
+            const content = message.object.get("content") orelse continue;
+            if (id != .integer or sender != .string or content != .string) continue;
+            try out.append(self.allocator, .{
+                .id = id.integer,
+                .sender_email = try self.allocator.dupe(u8, sender.string),
+                .content = try self.allocator.dupe(u8, content.string),
+            });
+        }
+        return out.toOwnedSlice(self.allocator);
+    }
+
+    /// True when the configured credentials authenticate (GET /users/me).
+    pub fn me(self: Client) !void {
+        _ = try self.get("users/me");
+    }
+
+    fn authorizationHeader(self: Client) ![]u8 {
+        const raw = try mem.concat(self.allocator, u8, &.{ self.config.email, ":", self.config.api_key });
+        const encoded = try self.allocator.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
+        return mem.concat(self.allocator, u8, &.{ "Basic ", std.base64.standard.Encoder.encode(encoded, raw) });
+    }
+
+    fn get(self: Client, path: []const u8) !Reply {
+        const base = mem.trimEnd(u8, self.config.server, "/");
+        if (base.len == 0) return error.MissingZulipServer;
+        const url = try mem.concat(self.allocator, u8, &.{ base, "/api/v1/", path });
+        const authorization = try self.authorizationHeader();
+        const reply = try self.request(.GET, url, &.{
+            .{ .name = "Authorization", .value = authorization },
+        }, null);
+        if (reply.status != 200) return error.ZulipHttpStatus;
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, reply.body, .{}) catch
+            return error.ZulipInvalidJson;
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.ZulipInvalidJson;
+        const result = parsed.value.object.get("result") orelse return error.ZulipInvalidJson;
+        if (result != .string or !mem.eql(u8, result.string, "success")) return error.ZulipApiError;
+        return reply;
+    }
+
     fn call(self: Client, method: std.http.Method, path: []const u8, fields: []const Field) !Reply {
         const base = mem.trimEnd(u8, self.config.server, "/");
         if (base.len == 0) return error.MissingZulipServer;
         const url = try mem.concat(self.allocator, u8, &.{ base, "/api/v1/", path });
-        const raw = try mem.concat(self.allocator, u8, &.{ self.config.email, ":", self.config.api_key });
-        const encoded = try self.allocator.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
-        const authorization = try mem.concat(self.allocator, u8, &.{ "Basic ", std.base64.standard.Encoder.encode(encoded, raw) });
+        const authorization = try self.authorizationHeader();
         const body = try encodeForm(self.allocator, fields);
         const reply = try self.request(method, url, &.{
             .{ .name = "Authorization", .value = authorization },
