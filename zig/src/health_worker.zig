@@ -367,12 +367,12 @@ fn upsertTopicMessage(allocator: Allocator, zclient: zulip.Client, topic: []cons
             return id;
         } else |_| {}
     }
-    const marker = try std.fmt.allocPrint(allocator, "<!-- health:{s} -->", .{topic});
+    const marker = try allocator.print("<!-- health:{s} -->", .{topic});
     const messages = try zclient.streamTopicMessages(stream_name, topic);
     var fallback_id: ?i64 = null;
     for (messages) |message| {
         if (!mem.eql(u8, message.sender_email, zclient.config.email)) continue;
-        if (mem.indexOf(u8, message.content, marker) != null) {
+        if (mem.find(u8, message.content, marker) != null) {
             try zclient.editMessage(message.id, content);
             return message.id;
         }
@@ -416,8 +416,8 @@ test "formatCombinedReport emits marker and bullets" {
     });
     defer allocator.free(content);
     try std.testing.expect(mem.startsWith(u8, content, "<!-- health:Pulse -->"));
-    try std.testing.expect(mem.indexOf(u8, content, "- pr-worker (orchengine-worker.service): active, restarts 0") != null);
-    try std.testing.expect(mem.indexOf(u8, content, "- Credentials:") != null);
+    try std.testing.expect(mem.find(u8, content, "- pr-worker (orchengine-worker.service): active, restarts 0") != null);
+    try std.testing.expect(mem.find(u8, content, "- Credentials:") != null);
 }
 
 test "crash diagnostics identify the invocation and keep the core local" {
@@ -429,8 +429,8 @@ test "crash diagnostics identify the invocation and keep the core local" {
         .USER_INVOCATION_ID = "00112233445566778899aabbccddeeff",
     }, 1796852257000000, 6, true);
     defer allocator.free(text);
-    try std.testing.expect(mem.indexOf(u8, text, "core-dump exit; signal 6") != null);
-    try std.testing.expect(mem.indexOf(u8, text, "Recognized Zig panic: attempt to use null value") != null);
-    try std.testing.expect(mem.indexOf(u8, text, "_SYSTEMD_INVOCATION_ID=00112233445566778899aabbccddeeff") != null);
-    try std.testing.expect(mem.indexOf(u8, text, "coredumpctl --since=@1796852252") != null);
+    try std.testing.expect(mem.find(u8, text, "core-dump exit; signal 6") != null);
+    try std.testing.expect(mem.find(u8, text, "Recognized Zig panic: attempt to use null value") != null);
+    try std.testing.expect(mem.find(u8, text, "_SYSTEMD_INVOCATION_ID=00112233445566778899aabbccddeeff") != null);
+    try std.testing.expect(mem.find(u8, text, "coredumpctl --since=@1796852252") != null);
 }
