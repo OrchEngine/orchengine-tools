@@ -462,6 +462,20 @@ module.exports = plugin.defineWindow((ctx) => {
         return Math.floor(mins / 1440) + " d ago";
     }
 
+    function resetText(resetAtMs, nowMs) {
+        if (!isFiniteNumber(resetAtMs)) return "";
+        const mins = Math.ceil((resetAtMs - nowMs) / 60000);
+        if (mins < 1) return "resets now";
+        if (mins < 60) return "resets in " + mins + " min";
+        if (mins < 1440) return "resets in " + Math.floor(mins / 60) + " h";
+        return "resets in " + Math.floor(mins / 1440) + " d";
+    }
+
+    function formatValueText(s) {
+        if (typeof s !== "string") return s;
+        return s.replace(/\d+\.\d{3,}/g, (m) => { const n = parseFloat(m); return isFiniteNumber(n) ? String(Math.round(n * 100) / 100) : m; });
+    }
+
     function freshnessLine(norm) {
         const now = Date.now();
         let newest;
@@ -534,40 +548,36 @@ module.exports = plugin.defineWindow((ctx) => {
             // provider's quota rows underneath. Per-row fetched ages are kept out
             // of the list (the header summarizes them) so resets stay readable.
             norm.providers.forEach((p) => {
+                const groupKids = [];
                 const entries = Array.isArray(p.entries) ? p.entries : [];
                 const accounts = [];
                 entries.forEach((e) => { if (e.account && accounts.indexOf(e.account) < 0) accounts.push(e.account); });
                 if (entries.length || p.status === "partial") {
                     const header = (p.label || p.id || "Provider") + (accounts.length === 1 ? " (" + accounts[0] + ")" : "");
-                    kids.push(ui.text(header, { size: 13, weight: "semibold" }));
+                    groupKids.push(ui.text(header, { size: 13, weight: "semibold" }));
                 }
                 if (p.status === "partial" && p.errorText) {
-                    kids.push(ui.text(p.label + ": partial — " + p.errorText, { color: "status-danger", size: 12 }));
+                    groupKids.push(ui.text(p.label + ": partial — " + p.errorText, { color: "status-danger", size: 12 }));
                 } else if (p.status === "error" && !entries.length) {
-                    kids.push(ui.text(p.label + ": " + (p.errorText || "error") + (isFiniteNumber(p.fetchedAtMs) ? " · checked " + agoText(p.fetchedAtMs, now) : (isFiniteNumber(p.checkedAtMs) ? " · checked " + agoText(p.checkedAtMs, now) : "")), { color: "status-danger", size: 12 }));
+                    groupKids.push(ui.text(p.label + ": " + (p.errorText || "error") + (isFiniteNumber(p.fetchedAtMs) ? " · checked " + agoText(p.fetchedAtMs, now) : (isFiniteNumber(p.checkedAtMs) ? " · checked " + agoText(p.checkedAtMs, now) : "")), { color: "status-danger", size: 12 }));
                 } else if (p.status === "unavailable") {
-                    kids.push(ui.text(p.label + ": " + (p.refreshing ? "checking…" : "not checked yet"), { color: "text-weak", size: 12 }));
+                    groupKids.push(ui.text(p.label + ": " + (p.refreshing ? "checking…" : "not checked yet"), { color: "text-weak", size: 12 }));
                 }
                 entries.forEach((e) => {
                     const title = entryTitle(p, e, accounts.length > 1);
+                    const rowKids = [ui.text(title, { size: 12 })];
                     if (isFiniteNumber(e.pct)) {
                         const mp = { value: shownPct(e.pct), text: pctText(e.pct), size: 12, weight: "semibold" };
                         if (e.pct < 25) mp.color = "status-danger";
-                        kids.push(ui.row({ gap: 8, w: "full" }, [
-                            ui.text(title, { size: 12 }),
-                            ui.metric(mp),
-                        ]));
+                        rowKids.push(ui.metric(mp));
                     } else {
-                        kids.push(ui.row({ gap: 8, w: "full" }, [
-                            ui.text(title, { size: 12 }),
-                            ui.text(e.valueText || "—", { size: 12, weight: "semibold" }),
-                        ]));
+                        rowKids.push(ui.text(formatValueText(e.valueText) || "—", { size: 12, weight: "semibold" }));
                     }
-                    const meta = [];
-                    if (p.refreshing) meta.push("checking…");
-                    if (isFiniteNumber(e.resetAtMs)) meta.push("resets " + new Date(e.resetAtMs).toLocaleString());
-                    if (meta.length) kids.push(ui.text(meta.join(" · "), { color: "text-weak", size: 12 }));
+                    if (p.refreshing) rowKids.push(ui.text("checking…", { color: "text-weak", size: 12 }));
+                    else if (isFiniteNumber(e.resetAtMs)) rowKids.push(ui.text(resetText(e.resetAtMs, now), { color: "text-weak", size: 12 }));
+                    groupKids.push(ui.row({ gap: 8, w: "full" }, rowKids));
                 });
+                if (groupKids.length) kids.push(ui.col({ gap: 4, w: "full" }, groupKids));
             });
         }
         const rpcLabel = rpcCapable && !rpcFailed;
