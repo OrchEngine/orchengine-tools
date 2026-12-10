@@ -343,7 +343,13 @@ module.exports = plugin.defineWindow((ctx) => {
                 if (!row || typeof row !== "object") return;
                 const account = typeof row.account === "string" && row.account ? " (" + row.account + ")" : "";
                 const name = (label + account + " " + (row.label || row.id || p.providerId || "")).trim();
-                const entry = { name: name, windowLabel: row.window ? (WINDOW_LABELS[row.window] || row.window) : "" };
+                const entry = {
+                    name: name,
+                    providerLabel: label,
+                    account: typeof row.account === "string" ? row.account : "",
+                    rowLabel: row.label || row.id || p.providerId || "",
+                    windowLabel: row.window ? (WINDOW_LABELS[row.window] || row.window) : "",
+                };
                 if (isFiniteNumber(row.percentRemaining)) entry.pct = row.percentRemaining;
                 else entry.valueText = rowValueTextOf(row);
                 if (typeof row.resetsAt === "string") {
@@ -377,7 +383,13 @@ module.exports = plugin.defineWindow((ctx) => {
             if (Array.isArray(prov.entries)) {
                 prov.entries.forEach((e) => {
                     if (!e || typeof e !== "object") return;
-                    const entry = { name: e.name || e.id || pid, windowLabel: e.window || "" };
+                    const entry = {
+                        name: e.name || e.id || pid,
+                        providerLabel: pid,
+                        account: "",
+                        rowLabel: e.name || e.id || pid,
+                        windowLabel: e.window || "",
+                    };
                     if (isFiniteNumber(e.percentRemaining)) entry.pct = e.percentRemaining;
                     else entry.valueText = typeof e.value === "string" ? e.value : "";
                     if (isFiniteNumber(e.resetAt)) entry.resetAtMs = e.resetAt * 1000;
@@ -488,59 +500,74 @@ module.exports = plugin.defineWindow((ctx) => {
     function buildPanel(view) {
         load("auto");
         const kids = [];
-        kids.push(ui.text("Quota left", { size: 13, weight: "semibold" }));
+        kids.push(ui.text("Quota left", { size: 14, weight: "semibold" }));
         const norm = normalize();
         if (!norm) {
             kids.push(ui.text(
                 fetching ? loadText() : ("No quota snapshot yet." + (lastError ? " " + lastError : " Use Refresh below.")),
-                { color: "text-weak" }
+                { size: 12 }
             ));
         } else {
-            kids.push(ui.text(freshnessLine(norm), { color: "text-weak", size: 11 }));
-            kids.push(ui.text(sourceLine(), { color: "text-weak", size: 11 }));
-            if (fetching) kids.push(ui.text(loadText(), { color: "text-weak", size: 11 }));
-            else if (lastError) kids.push(ui.text(lastError, { color: "status-danger", size: 11 }));
+            kids.push(ui.text(freshnessLine(norm), { color: "text-weak", size: 12 }));
+            kids.push(ui.text(sourceLine(), { color: "text-weak", size: 12 }));
+            if (fetching) kids.push(ui.text(loadText(), { color: "text-weak", size: 12 }));
+            else if (lastError) kids.push(ui.text(lastError, { color: "status-danger", size: 12 }));
 
-            const prs = percentRows(norm);
-            const vrs = valueRows(norm);
-            if (!prs.length && !vrs.length) {
-                kids.push(ui.text("No quota rows in the snapshot yet.", { color: "text-weak" }));
-            }
             const now = Date.now();
-            const rowTitle = (r) => r.name + (r.windowLabel && r.name.slice(-r.windowLabel.length) !== r.windowLabel ? " - " + r.windowLabel : "");
-            prs.forEach((r) => {
-                const mp = { value: shownPct(r.pct), text: pctText(r.pct), size: 12, weight: "semibold" };
-                if (r.pct < 25) mp.color = "status-danger";
-                kids.push(ui.row({ gap: 8, w: "full" }, [
-                    ui.text(rowTitle(r), { size: 12 }),
-                    ui.metric(mp),
-                ]));
-                const parts = [];
-                if (isFiniteNumber(r.fetchedAtMs)) parts.push("fetched " + agoText(r.fetchedAtMs, now));
-                if (r.refreshing) parts.push("checking…");
-                if (isFiniteNumber(r.resetAtMs)) parts.push("resets " + new Date(r.resetAtMs).toLocaleString());
-                if (parts.length) kids.push(ui.text(parts.join(" · "), { color: "text-weak", size: 11 }));
-            });
-            vrs.forEach((r) => {
-                kids.push(ui.row({ gap: 8, w: "full" }, [
-                    ui.text(rowTitle(r), { size: 12 }),
-                    ui.text(r.valueText || "—", { size: 12, weight: "semibold" }),
-                ]));
-                const parts = [];
-                if (isFiniteNumber(r.fetchedAtMs)) parts.push("fetched " + agoText(r.fetchedAtMs, now));
-                if (isFiniteNumber(r.resetAtMs)) parts.push("resets " + new Date(r.resetAtMs).toLocaleString());
-                if (parts.length) kids.push(ui.text(parts.join(" · "), { color: "text-weak", size: 11 }));
-            });
-            // Providers with no usable rows, and partial providers' errors, stay
-            // visible instead of being silently dropped.
-            norm.providers.forEach((p) => {
-                if (p.status === "partial" && p.errorText) {
-                    kids.push(ui.text(p.label + ": partial — " + p.errorText, { color: "text-weak", size: 11 }));
-                } else if (p.status === "error") {
-                    kids.push(ui.text(p.label + ": " + (p.errorText || "error") + (isFiniteNumber(p.fetchedAtMs) ? " · checked " + agoText(p.fetchedAtMs, now) : (isFiniteNumber(p.checkedAtMs) ? " · checked " + agoText(p.checkedAtMs, now) : "")), { color: "status-danger", size: 11 }));
-                } else if (p.status === "unavailable") {
-                    kids.push(ui.text(p.label + ": " + (p.refreshing ? "checking…" : "not checked yet"), { color: "text-weak", size: 11 }));
+            const totalEntries = norm.providers.reduce((n, p) => n + (Array.isArray(p.entries) ? p.entries.length : 0), 0);
+            if (!totalEntries) {
+                kids.push(ui.text("No quota rows in the snapshot yet.", { size: 12 }));
+            }
+            const entryTitle = (p, e, showAccount) => {
+                let title = e.rowLabel || e.name || p.label || p.id || "Quota";
+                const provider = p.providerLabel || p.label || p.id || "";
+                if (provider && title.toLowerCase().indexOf(provider.toLowerCase()) === 0) {
+                    title = title.slice(provider.length).replace(/^[\s\-·]+/, "").trim();
                 }
+                if (showAccount && e.account && title.indexOf(e.account) < 0) title = e.account + " · " + title;
+                if (e.windowLabel && title.toLowerCase().indexOf(e.windowLabel.toLowerCase()) < 0) {
+                    title += " · " + e.windowLabel;
+                }
+                return title || provider || "Quota";
+            };
+            // Mirror the OpenCode app panel: one provider name line, then that
+            // provider's quota rows underneath. Per-row fetched ages are kept out
+            // of the list (the header summarizes them) so resets stay readable.
+            norm.providers.forEach((p) => {
+                const entries = Array.isArray(p.entries) ? p.entries : [];
+                const accounts = [];
+                entries.forEach((e) => { if (e.account && accounts.indexOf(e.account) < 0) accounts.push(e.account); });
+                if (entries.length || p.status === "partial") {
+                    const header = (p.label || p.id || "Provider") + (accounts.length === 1 ? " (" + accounts[0] + ")" : "");
+                    kids.push(ui.text(header, { size: 13, weight: "semibold" }));
+                }
+                if (p.status === "partial" && p.errorText) {
+                    kids.push(ui.text(p.label + ": partial — " + p.errorText, { color: "status-danger", size: 12 }));
+                } else if (p.status === "error" && !entries.length) {
+                    kids.push(ui.text(p.label + ": " + (p.errorText || "error") + (isFiniteNumber(p.fetchedAtMs) ? " · checked " + agoText(p.fetchedAtMs, now) : (isFiniteNumber(p.checkedAtMs) ? " · checked " + agoText(p.checkedAtMs, now) : "")), { color: "status-danger", size: 12 }));
+                } else if (p.status === "unavailable") {
+                    kids.push(ui.text(p.label + ": " + (p.refreshing ? "checking…" : "not checked yet"), { color: "text-weak", size: 12 }));
+                }
+                entries.forEach((e) => {
+                    const title = entryTitle(p, e, accounts.length > 1);
+                    if (isFiniteNumber(e.pct)) {
+                        const mp = { value: shownPct(e.pct), text: pctText(e.pct), size: 12, weight: "semibold" };
+                        if (e.pct < 25) mp.color = "status-danger";
+                        kids.push(ui.row({ gap: 8, w: "full" }, [
+                            ui.text(title, { size: 12 }),
+                            ui.metric(mp),
+                        ]));
+                    } else {
+                        kids.push(ui.row({ gap: 8, w: "full" }, [
+                            ui.text(title, { size: 12 }),
+                            ui.text(e.valueText || "—", { size: 12, weight: "semibold" }),
+                        ]));
+                    }
+                    const meta = [];
+                    if (p.refreshing) meta.push("checking…");
+                    if (isFiniteNumber(e.resetAtMs)) meta.push("resets " + new Date(e.resetAtMs).toLocaleString());
+                    if (meta.length) kids.push(ui.text(meta.join(" · "), { color: "text-weak", size: 12 }));
+                });
             });
         }
         const rpcLabel = rpcCapable && !rpcFailed;
@@ -554,7 +581,7 @@ module.exports = plugin.defineWindow((ctx) => {
             loading: fetching,
             onPress: view.Handler(() => load("manual")),
         }));
-        return ui.col({ w: "full", pad: 16, gap: 10, fill: "bg-base" }, kids);
+        return ui.col({ w: "full", pad: 16, gap: 12, fill: "bg-base" }, kids);
     }
 
     ctx.AddPanel({

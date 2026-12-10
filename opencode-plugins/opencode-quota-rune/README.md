@@ -36,12 +36,15 @@ file — it never asks a provider. The button is then labelled
 "Reload cache", the panel says "Cached snapshot from disk (not a
 provider check)", and the RPC failure reason is shown.
 
-Freshness: the panel header and each row show when providers last
-fetched/answered (`okAtMs` over RPC, `fetchedAt` in the CLI export),
-never the time this plugin re-read a snapshot. The re-read time is
-shown separately, labelled "reloaded". Partial providers (some rows
-plus an error) keep their rows and show the error; value rows without
-a percent are shown after the percent rows instead of dropped.
+Layout: like the OpenCode app quota panel, providers are grouped under
+their provider name, with that provider's rows underneath. Freshness is
+summarized in the header from when providers last fetched/answered
+(`okAtMs` over RPC, `fetchedAt` in the CLI export), never from the time
+this plugin re-read a snapshot; the re-read time is shown separately,
+labelled "reloaded". Rows show their reset time when they have one.
+Partial providers (some rows plus an error) keep their rows and show
+the error; value rows without a percent are shown under their provider
+instead of dropped.
 
 Automatic loads are throttled to one per minute (manual presses are
 single-flight but always allowed), so a failing backend cannot spin a
