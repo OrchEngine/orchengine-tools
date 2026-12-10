@@ -33,8 +33,14 @@ for file in $expected; do
     fi
 done
 
-if [ -n "$(git status --porcelain -- customworkflows/*_workflow_gen.zig customworkflows/workflows.zig customworkflows/registry.zon)" ]; then
-    git status --short -- customworkflows/*_workflow_gen.zig customworkflows/workflows.zig customworkflows/registry.zon
+"$bin" openapi --output "$tmp"
+if ! cmp -s "$tmp/openapi.json" "src/editor/editor/graph/openapi.json"; then
+    echo "src/editor/editor/graph/openapi.json is stale; run 'zig build && ./zig-out/bin/orchengine-editor openapi --output src/editor/editor/graph'" >&2
+    exit 1
+fi
+
+if [ -n "$(git status --porcelain -- customworkflows/*_workflow_gen.zig customworkflows/workflows.zig customworkflows/registry.zon src/editor/editor/graph/openapi.json)" ]; then
+    git status --short -- customworkflows/*_workflow_gen.zig customworkflows/workflows.zig customworkflows/registry.zon src/editor/editor/graph/openapi.json
     echo "generated files are stale; commit the regenerated output" >&2
     exit 1
 fi
