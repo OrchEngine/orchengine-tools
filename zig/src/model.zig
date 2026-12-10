@@ -110,8 +110,10 @@ pub const TypeInfo = struct {
     is_pub: bool = false,
     /// Declared inside a named test (for example a local struct in a test body).
     in_test: bool = false,
-    /// Identifier references to this type name in its file, split by test
-    /// spans. References inside the type's own span do not count.
+    /// Identifier references to this type name in its file, split by
+    /// production/test reachability from `pub` and test declarations.
+    /// References from decls reachable by neither count as neither, and
+    /// references inside the type's own span never count.
     test_refs: u32 = 0,
     prod_refs: u32 = 0,
 

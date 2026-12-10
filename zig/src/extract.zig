@@ -1070,6 +1070,17 @@ fn markTypeTestUsage(
                 try queue.append(gpa, @intCast(idx));
             }
         }
+        // Containment closure: members of a reachable container (methods,
+        // nested types) are reachable themselves, even though call sites
+        // reach them by field access rather than identifier refs.
+        const from_decl = decls.items[from];
+        for (decls.items, 0..) |d, idx| {
+            if (prod[idx]) continue;
+            if (d.start >= from_decl.start and d.end <= from_decl.end and (d.start != from_decl.start or d.end < from_decl.end)) {
+                prod[idx] = true;
+                try queue.append(gpa, @intCast(idx));
+            }
+        }
     }
 
     // Symmetric test reachability: seeds are decls named by refs inside
@@ -1098,6 +1109,14 @@ fn markTypeTestUsage(
             if (r.enclosing == null or r.enclosing.? != from) continue;
             for (decls.items, 0..) |d, idx| {
                 if (test_reach[idx] or !mem.eql(u8, d.name, r.name)) continue;
+                test_reach[idx] = true;
+                try tqueue.append(gpa, @intCast(idx));
+            }
+        }
+        const from_decl = decls.items[from];
+        for (decls.items, 0..) |d, idx| {
+            if (test_reach[idx]) continue;
+            if (d.start >= from_decl.start and d.end <= from_decl.end and (d.start != from_decl.start or d.end < from_decl.end)) {
                 test_reach[idx] = true;
                 try tqueue.append(gpa, @intCast(idx));
             }
@@ -1940,5 +1959,6 @@ test "nested pub under a private container is not public" {
     );
 
     try std.testing.expect(!(try typeByName(&m, "Opts")).is_pub);
+    try std.testing.expect((try typeByName(&m, "Opts")).isTestOnly());
     try std.testing.expect((try typeByName(&m, "Double")).isTestOnly());
 }
