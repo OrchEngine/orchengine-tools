@@ -111,7 +111,7 @@ pub const Client = struct {
         defer parsed.deinit();
         if (!mem.eql(u8, parsed.value.result, "success")) return error.ZulipApiError;
         const uri = parsed.value.uri;
-        if (!mem.startsWith(u8, uri, "/user_uploads/") or mem.indexOfAny(u8, uri, "()<> \t\r\n") != null) {
+        if (!mem.startsWith(u8, uri, "/user_uploads/") or mem.findAny(u8, uri, "()<> \t\r\n") != null) {
             return error.ZulipInvalidJson;
         }
         return self.allocator.dupe(u8, uri);
@@ -127,7 +127,7 @@ pub const Client = struct {
     /// workers that maintain a single editable status message per topic:
     /// they find their own previous message here and edit it in place.
     pub fn streamTopicMessages(self: Client, stream: []const u8, topic: []const u8) ![]MessageSummary {
-        const narrow = try std.fmt.allocPrint(self.allocator, "[{{\"operator\":\"channel\",\"operand\":\"{s}\"}},{{\"operator\":\"topic\",\"operand\":\"{s}\"}}]", .{ stream, topic });
+        const narrow = try self.allocator.print("[{{\"operator\":\"channel\",\"operand\":\"{s}\"}},{{\"operator\":\"topic\",\"operand\":\"{s}\"}}]", .{ stream, topic });
         const query = try encodeForm(self.allocator, &.{
             .{ .name = "anchor", .value = "newest" },
             .{ .name = "num_before", .value = "20" },
