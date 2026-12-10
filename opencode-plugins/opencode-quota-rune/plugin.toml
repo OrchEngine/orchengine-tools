@@ -1,0 +1,9 @@
+id = "opencode-quota-rune"
+name = "OpenCode Quota"
+version = "0.1.0"
+contract = "1.15"
+description = "Quota-left panel and composer pill from the @slkiser/opencode-quota snapshot (vendored plugin CLI, local AGY patches included)"
+entry = "init.js"
+
+[[stores]]
+name = "snapshot"
