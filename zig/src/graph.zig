@@ -1242,6 +1242,35 @@ test "payload embeds hierarchy and visible edges" {
     try std.testing.expect(mem.find(u8, json, "\"from\":0") != null);
 }
 
+test "payload excludes test-only types" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var m = Model{
+        .gpa = alloc,
+        .root = "",
+        .title = "test",
+        .settings = .{},
+    };
+    _ = try m.addFile("src/a.zig", "");
+    try m.types.append(alloc, .{ .name = "FakeTransport", .file = 0, .line = 1, .test_refs = 1 });
+    try m.types.append(alloc, .{ .name = "Widget", .file = 0, .line = 5 });
+
+    var h = try build(&m);
+    defer h.deinit();
+    var layout = Layout.empty(alloc);
+    defer layout.deinit();
+
+    var aw = std.Io.Writer.Allocating.init(alloc);
+    defer aw.deinit();
+    try writePayload(&aw.writer, &m, &h, &layout, null);
+    const json = aw.written();
+
+    try std.testing.expect(mem.find(u8, json, "FakeTransport") == null);
+    try std.testing.expect(mem.find(u8, json, "Widget") != null);
+}
+
 test "module cycles detect facade cycles without file cycles" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

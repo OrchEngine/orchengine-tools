@@ -237,6 +237,7 @@ fn writeFieldDot(model_ptr: *Model, io: Io, path: []const u8) !void {
     @memset(type_used, false);
     @memset(fn_used, false);
     for (model_ptr.field_accesses.items) |access| {
+        if (model_ptr.types.items[access.type_id].isTestOnly()) continue;
         type_used[access.type_id] = true;
         fn_used[access.fn_idx] = true;
     }
@@ -718,9 +719,15 @@ fn writeHtml(
             var pointer_types: u32 = 0;
             var no_deinit: u32 = 0;
             var visible_types: usize = 0;
+            var visible_fields: usize = 0;
+            var visible_accesses: usize = 0;
+            for (model_ptr.field_accesses.items) |access| {
+                if (!model_ptr.types.items[access.type_id].isTestOnly()) visible_accesses += 1;
+            }
             for (model_ptr.types.items) |t| {
                 if (t.isTestOnly()) continue;
                 visible_types += 1;
+                visible_fields += t.fields.items.len;
                 var has_alloc_field = false;
                 var has_io_field = false;
                 var has_pointer = false;
@@ -740,8 +747,8 @@ fn writeHtml(
             try w.writeAll("<p class=\"muted\">Field access is resolved through <code>self</code>, typed parameters/locals, and nested fields. Ownership markers are signals, not verification: allocator/Io fields, pointer/slice fields, and init/deinit candidates.</p>\n");
             try w.writeAll("<div class=\"cards\">\n");
             try card(w, "Types", visible_types, false, false);
-            try card(w, "Fields", model_ptr.fields.items.len, false, false);
-            try card(w, "Field accesses", model_ptr.field_accesses.items.len, false, false);
+            try card(w, "Fields", visible_fields, false, false);
+            try card(w, "Field accesses", visible_accesses, false, false);
             try card(w, "Allocator types", allocator_types, false, false);
             try card(w, "Io types", io_types, false, false);
             try card(w, "No deinit", no_deinit, false, true);

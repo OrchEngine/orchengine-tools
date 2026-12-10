@@ -116,6 +116,7 @@ const Container = struct {
     type_id: u32,
     has_allocator_field: bool = false,
     has_io_field: bool = false,
+    is_pub: bool = false,
 };
 
 fn containerFor(containers: []Container, start: u32, end: u32) ?*Container {
@@ -173,9 +174,42 @@ fn collectContainers(model_ptr: *Model, ast: *const Ast, source: []const u8, fil
             .node = node,
             .name = name,
             .start = start,
+            .is_pub = decl.is_pub,
             .end = model.spanEnd(ast, node),
             .type_id = type_id,
         });
+    }
+
+    // Effective visibility: a syntactic `pub` nested inside a non-pub
+    // container is not public API. Process widest spans first so enclosing
+    // containers are already resolved when their members are checked.
+    {
+        const order = try gpa.alloc(u32, list.items.len);
+        defer gpa.free(order);
+        for (0..order.len) |i| order[i] = @intCast(i);
+        mem.sort(u32, order, list.items, struct {
+            fn less(containers: []Container, a: u32, b: u32) bool {
+                return (containers[a].end - containers[a].start) > (containers[b].end - containers[b].start);
+            }
+        }.less);
+        const effective = try gpa.alloc(bool, list.items.len);
+        defer gpa.free(effective);
+        for (order) |idx| {
+            const c = list.items[idx];
+            var eff = c.is_pub;
+            if (eff) {
+                for (list.items, 0..) |other, oi| {
+                    if (oi == idx) continue;
+                    if (c.start >= other.start and c.end <= other.end and !effective[oi]) {
+                        // Only strictly enclosing containers count; equal-span
+                        // duplicates were already resolved by sort order.
+                        if (other.end - other.start > c.end - c.start) eff = false;
+                    }
+                }
+            }
+            effective[idx] = eff;
+            model_ptr.types.items[c.type_id].is_pub = eff;
+        }
     }
 
     for (ast.nodes.items(.tag), 0..) |tag, raw| {
@@ -958,6 +992,33 @@ fn markTypeTestUsage(
         }
     }
 
+    // Effective pub for seeds: a syntactic `pub` decl nested inside a
+    // non-pub container (a test double's methods/consts) must not seed
+    // production reachability. Type decls already carry effective pub
+    // from collectContainers; fn/const decls inherit it here. Widest
+    // spans first so enclosing types resolve before their members.
+    {
+        const order = try gpa.alloc(u32, decls.items.len);
+        defer gpa.free(order);
+        for (0..order.len) |i| order[i] = @intCast(i);
+        mem.sort(u32, order, decls.items, struct {
+            fn less(items: []Decl, a: u32, b: u32) bool {
+                return (items[a].end - items[a].start) > (items[b].end - items[b].start);
+            }
+        }.less);
+        for (order) |idx| {
+            if (!decls.items[idx].is_pub) continue;
+            for (decls.items) |other| {
+                if (other.type_idx == null) continue;
+                const d = decls.items[idx];
+                if (d.start >= other.start and d.end <= other.end and other.end - other.start > d.end - d.start and !other.is_pub) {
+                    decls.items[idx].is_pub = false;
+                    break;
+                }
+            }
+        }
+    }
+
     const Ref = struct { name: []const u8, start: u32, enclosing: ?u32 };
     var refs: std.ArrayList(Ref) = .empty;
     defer refs.deinit(gpa);
@@ -1011,16 +1072,52 @@ fn markTypeTestUsage(
         }
     }
 
+    // Symmetric test reachability: seeds are decls named by refs inside
+    // test spans; propagation follows the same enclosing -> named edges.
+    // This catches scaffolding reached only indirectly (case-table consts,
+    // helper fns, field types inside a test double), whose refs sit in
+    // non-production decls rather than in test spans themselves.
+    const test_reach = try gpa.alloc(bool, decls.items.len);
+    defer gpa.free(test_reach);
+    @memset(test_reach, false);
+    var tqueue: std.ArrayList(u32) = .empty;
+    defer tqueue.deinit(gpa);
+    for (refs.items) |r| {
+        if (!insideTestSpan(spans, r.start)) continue;
+        for (decls.items, 0..) |d, idx| {
+            if (!mem.eql(u8, d.name, r.name) or test_reach[idx]) continue;
+            if (r.start >= d.start and r.start < d.end and d.type_idx != null) continue;
+            test_reach[idx] = true;
+            try tqueue.append(gpa, @intCast(idx));
+        }
+    }
+    var tqi: usize = 0;
+    while (tqi < tqueue.items.len) : (tqi += 1) {
+        const from = tqueue.items[tqi];
+        for (refs.items) |r| {
+            if (r.enclosing == null or r.enclosing.? != from) continue;
+            for (decls.items, 0..) |d, idx| {
+                if (test_reach[idx] or !mem.eql(u8, d.name, r.name)) continue;
+                test_reach[idx] = true;
+                try tqueue.append(gpa, @intCast(idx));
+            }
+        }
+    }
+
     for (decls.items) |d| {
         const type_idx = d.type_idx orelse continue;
         const t = &model_ptr.types.items[type_idx];
         for (refs.items) |r| {
             if (!mem.eql(u8, r.name, t.name)) continue;
             if (r.start >= t.start and r.start < t.end) continue;
-            if (insideTestSpan(spans, r.start)) {
+            if (r.enclosing) |enc| {
+                if (prod[enc]) {
+                    t.prod_refs += 1;
+                    continue;
+                }
+            }
+            if (insideTestSpan(spans, r.start) or (r.enclosing != null and test_reach[r.enclosing.?])) {
                 t.test_refs += 1;
-            } else if (r.enclosing) |enc| {
-                if (prod[enc]) t.prod_refs += 1;
             }
         }
     }
@@ -1741,4 +1838,107 @@ test "marks a type declared inside a test as test-only" {
     const case = try typeByName(&m, "Case");
     try std.testing.expect(case.in_test);
     try std.testing.expect(case.isTestOnly());
+}
+
+test "marks a case-table element type used only from tests as test-only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const m = try extractTypesTestSource(alloc,
+        \\const Case = struct {
+        \\    x: u32,
+        \\};
+        \\const cases = [_]Case{ .{ .x = 1 }, .{ .x = 2 } };
+        \\test "uses cases" {
+        \\    _ = cases[0].x;
+        \\}
+    );
+
+    const case = try typeByName(&m, "Case");
+    try std.testing.expectEqual(@as(u32, 0), case.prod_refs);
+    try std.testing.expect(case.test_refs > 0);
+    try std.testing.expect(case.isTestOnly());
+}
+
+test "marks a type used only as a field type inside a test double as test-only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const m = try extractTypesTestSource(alloc,
+        \\const Inner = struct {
+        \\    v: u32 = 0,
+        \\};
+        \\const Outer = struct {
+        \\    inner: Inner = .{},
+        \\};
+        \\test "uses outer" {
+        \\    var o = Outer{};
+        \\    _ = o.inner.v;
+        \\}
+    );
+
+    try std.testing.expect((try typeByName(&m, "Outer")).isTestOnly());
+    try std.testing.expect((try typeByName(&m, "Inner")).isTestOnly());
+}
+
+test "same-name locals in tests do not inherit production reachability" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const m = try extractTypesTestSource(alloc,
+        \\const CaptureHttp = struct {
+        \\    url: []u8 = &.{},
+        \\    fn send(self: *CaptureHttp) void {
+        \\        _ = self;
+        \\    }
+        \\};
+        \\const capture_vtable = CaptureHttp.send;
+        \\fn testContext() void {
+        \\    _ = capture_vtable;
+        \\}
+        \\pub fn prod(ctx: u32) u32 {
+        \\    return ctx;
+        \\}
+        \\test "uses capture" {
+        \\    var ctx = CaptureHttp{};
+        \\    ctx.send();
+        \\    _ = ctx.url;
+        \\    testContext();
+        \\}
+    );
+
+    const capture = try typeByName(&m, "CaptureHttp");
+    try std.testing.expectEqual(@as(u32, 0), capture.prod_refs);
+    try std.testing.expect(capture.isTestOnly());
+}
+
+test "nested pub under a private container is not public" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const m = try extractTypesTestSource(alloc,
+        \\const Double = struct {
+        \\    pub const Opts = struct {
+        \\        x: u32 = 0,
+        \\    };
+        \\    fn make() Opts {
+        \\        return .{};
+        \\    }
+        \\    pub fn send(self: *Double) void {
+        \\        _ = self;
+        \\    }
+        \\};
+        \\test "uses double" {
+        \\    var d = Double{};
+        \\    _ = d.make();
+        \\    d.send();
+        \\}
+    );
+
+    try std.testing.expect(!(try typeByName(&m, "Opts")).is_pub);
+    try std.testing.expect((try typeByName(&m, "Double")).isTestOnly());
 }

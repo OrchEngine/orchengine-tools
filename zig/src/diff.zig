@@ -1674,6 +1674,32 @@ test "diff detects struct contract and capability changes" {
     try std.testing.expectEqual(diffCapFor(&d, "top").?, .added);
 }
 
+test "diff ignores test-only type changes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var base = Model{ .gpa = alloc, .root = ".", .title = "base", .settings = .{} };
+    var head = Model{ .gpa = alloc, .root = ".", .title = "head", .settings = .{} };
+    for ([_]*Model{ &base, &head }) |m| {
+        try m.files.append(alloc, .{ .path = "src/thing.zig", .dir = "src", .source = "" });
+    }
+    // Test-only fake whose field shape changes between base and head.
+    try base.types.append(alloc, .{ .name = "FakeTransport", .file = 0, .line = 1, .start = 0, .end = 100, .test_refs = 1 });
+    try base.fields.append(alloc, .{ .name = "count", .type_text = "u16", .container = "FakeTransport", .file = 0, .line = 2 });
+    try base.types.items[0].fields.append(alloc, 0);
+    try head.types.append(alloc, .{ .name = "FakeTransport", .file = 0, .line = 1, .start = 0, .end = 100, .test_refs = 1 });
+    try head.fields.append(alloc, .{ .name = "count", .type_text = "u32", .container = "FakeTransport", .file = 0, .line = 2 });
+    try head.fields.append(alloc, .{ .name = "extra", .type_text = "u32", .container = "FakeTransport", .file = 0, .line = 3 });
+    try head.types.items[0].fields.append(alloc, 0);
+    try head.types.items[0].fields.append(alloc, 1);
+
+    const base_h = try graph.build(&base);
+    const head_h = try graph.build(&head);
+    const d = try compute(alloc, &base, &base_h, &head, &head_h, "main", .{});
+    try std.testing.expectEqual(@as(usize, 0), d.struct_changes.len);
+}
+
 fn diffCapFor(d: *const DiffReport, name: []const u8) ?CapDelta {
     for (d.capability_changes) |c| {
         if (mem.eql(u8, c.name, name)) return c.alloc;
