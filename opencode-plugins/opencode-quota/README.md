@@ -24,9 +24,6 @@ Local patches (second commit on this branch; per-file patches in `patches/`):
 3. `npm install` here; verify the `loading plugin` log line and AGY rows in
    `/quota_status` before registering the new path.
 
-## Registration (not switched yet, 2026-12-10)
+## Registration (switched to this repo path, 2026-12-10)
 
-Live load still comes from `~/.config/opencode/plugins/opencode-quota/`. To switch:
-add this directory's absolute path to the `plugin` array in
-`~/.config/opencode/opencode.json` (like `opencode-antigravity-acp`) and remove
-the `~/.config` copy so the plugin does not load twice.
+Live load comes from this directory (registered in the plugins array of ~/.config/opencode/opencode.json); the former ~/.config copy was removed after backup. Weekly updates land here via scripts/update-quota.sh.
