@@ -12,7 +12,7 @@ set -u
 set -o pipefail
 PKG=@slkiser/opencode-quota
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-WT=$(cd "$HERE/../../.." && pwd)
+WT=$(cd "$HERE/../.." && pwd)
 STATE_DIR=$(printenv XDG_STATE_HOME); [ -z "$STATE_DIR" ] && STATE_DIR=$HOME/.local/state
 STATE_DIR=$STATE_DIR/opencode/quota-weekly
 mkdir -p "$STATE_DIR"
@@ -21,6 +21,7 @@ exec > >(tee "$LOG") 2>&1
 echo "=== quota weekly update $(date -Is) ==="
 echo "vendored_dir: $HERE"
 cd "$WT" || { echo "ABORT: cannot cd worktree"; exit 1; }
+TOP=$(git rev-parse --show-toplevel 2>/dev/null); WTP=$(pwd -P); [ "$TOP" = "$WTP" ] || { echo "ABORT: worktree root mismatch top:$TOP wt:$WTP"; exit 1; }
 if [ -n "$(git status --porcelain)" ]; then echo "ABORT: worktree dirty:"; git status --porcelain | head -n 20; exit 1; fi
 CUR=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['version'])" "$HERE/package.json")
 LATEST=$(npm view $PKG dist-tags.latest 2>/dev/null)
@@ -69,16 +70,17 @@ SIGOUT=$(cd $STAGE/opencode-plugins/opencode-quota && timeout 60 npm audit signa
 echo "$SIGOUT" | tail -n 8
 if echo "$SIGOUT" | grep -qi 'invalid'; then echo "ABORT: package signature invalid"; exit 1; fi
 echo "== functional verification: staging plugin CLI =="
+RUNTIME=""; for c in $(command -v bun) $HOME/.bun/bin/bun $(ls $HOME/.local/share/mise/installs/node/*/bin/bun 2>/dev/null | sort -V | tail -n 3); do if timeout 10 $c --version >/dev/null 2>&1; then RUNTIME=$c; break; fi; done; [ -z "$RUNTIME" ] && RUNTIME=node; echo "functional_runtime:$RUNTIME"
 BIN=$STAGE/opencode-plugins/opencode-quota/dist/bin/opencode-quota.js
 [ -f "$BIN" ] || { echo "ABORT: plugin CLI bin missing in new version"; exit 1; }
-timeout 120 node $BIN status > $WORK/bin-status.txt 2>&1; echo "bin_status_exit:$?"
+timeout 120 $RUNTIME $BIN status > $WORK/bin-status.txt 2>&1; echo "bin_status_exit:$?"
 head -n 60 $WORK/bin-status.txt
 grep -qi 'google-agy' $WORK/bin-status.txt || { echo "ABORT: google-agy missing from bin status (AGY patch feature broken?)"; exit 1; }
 grep -qi 'openrouter' $WORK/bin-status.txt || { echo "ABORT: openrouter missing from bin status"; exit 1; }
 grep -qi 'custom' $WORK/bin-status.txt || { echo "ABORT: custom providers missing from bin status"; exit 1; }
 if grep -qi 'failed to load settings' $WORK/bin-status.txt; then echo "ABORT: settings load failure in bin status"; exit 1; fi
 timeout 30 secret-tool lookup service gemini username antigravity >/dev/null 2>&1; echo "agy_secret_tool_exit:$? (0 = AGY CLI credential present)"
-timeout 120 node $BIN show > $WORK/bin-show.txt 2>&1; echo "bin_show_exit:$?"
+timeout 120 $RUNTIME $BIN show > $WORK/bin-show.txt 2>&1; echo "bin_show_exit:$?"
 head -n 40 $WORK/bin-show.txt
 grep -qi 'openrouter' $WORK/bin-show.txt || { echo "ABORT: bin show produced no openrouter/quota output"; exit 1; }
 echo "functional verification: OK (settings load, google-agy + AGY CLI credential path, openrouter, custom providers, show rendering)"
