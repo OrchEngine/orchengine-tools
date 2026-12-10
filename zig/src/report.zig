@@ -2064,6 +2064,8 @@ test "report excludes test-only types from field dot and ownership cards" {
     try m.fields.append(alloc, .{ .name = "count", .type_text = "u32", .container = "Widget", .file = 0, .line = 6, .reads = 1 });
     try m.types.items[0].fields.append(alloc, 0);
     try m.types.items[1].fields.append(alloc, 1);
+    try m.files.items[0].type_names.put(alloc, "FakeTransport", 0);
+    try m.files.items[0].type_names.put(alloc, "Widget", 1);
     try m.fns.append(alloc, .{
         .name = "fakeSend",
         .parent = "FakeTransport",
