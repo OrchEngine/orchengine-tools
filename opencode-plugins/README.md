@@ -11,3 +11,4 @@ the same tooling and release process.
   README for requirements and setup.
 
 Each entry is a regular directory in this repo. None of them are git submodules.
+- `opencode-quota/` — vendored @slkiser/opencode-quota 6.2.2 with local AGY patches. See its README; not yet registered (live copy stays in ~/.config).

@@ -1,0 +1,13 @@
+diff --git a/opencode-plugins/opencode-quota/dist/settings/schema.js b/opencode-plugins/opencode-quota/dist/settings/schema.js
+index 4bbb04c..d83d3a4 100644
+--- a/opencode-plugins/opencode-quota/dist/settings/schema.js
++++ b/opencode-plugins/opencode-quota/dist/settings/schema.js
+@@ -5,7 +5,7 @@
+  */
+ import { createHash } from "node:crypto";
+ import { isAbsolute } from "node:path";
+-import { getNodeValue } from "jsonc-parser";
++import { getNodeValue } from "../../node_modules/jsonc-parser/lib/esm/main.js";
+ import { ALL_PROVIDERS, isQuotaWindow } from "../core/windows.js";
+ import { isRecord } from "../lib/json-guards.js";
+ import { normalizeQuotaProviderId, QUOTA_PROVIDER_CATALOG } from "../lib/provider-metadata.js";

@@ -1,0 +1,12 @@
+diff --git a/opencode-plugins/opencode-quota/dist/lib/opencode-config-editor.js b/opencode-plugins/opencode-quota/dist/lib/opencode-config-editor.js
+index eec5e4f..cdd38c4 100644
+--- a/opencode-plugins/opencode-quota/dist/lib/opencode-config-editor.js
++++ b/opencode-plugins/opencode-quota/dist/lib/opencode-config-editor.js
+@@ -1,6 +1,6 @@
+ import { existsSync } from "node:fs";
+ import { readFile } from "node:fs/promises";
+-import { applyEdits, findNodeAtLocation, modify, parseTree } from "jsonc-parser";
++import { applyEdits, findNodeAtLocation, modify, parseTree } from "../../node_modules/jsonc-parser/lib/esm/main.js";
+ import { configWriteTargetsEqual, ConfigWriteTargetError, resolveConfigWriteTarget, writeResolvedConfigText, } from "./config-write-target.js";
+ import { isRecord } from "./json-guards.js";
+ import { parseOpenCodeConfig, } from "./opencode-config-files.js";
