@@ -6,8 +6,10 @@
 # signatures check, and FUNCTIONAL verification of the staging plugin CLI
 # (status/show exercise settings load, providers, the AGY CLI credential
 # patch, and custom local providers). Aborts without touching the vendored
-# tree on any gate failure. Never pushes, merges, or switches the live
-# ~/.config copy. Set QUOTA_UPDATE_APPLY=1 to apply a verified update.
+# tree on any gate failure. Never pushes or merges. Set
+# QUOTA_UPDATE_APPLY=1 to apply a verified update to the vendored branch,
+# and QUOTA_SYNC_LIVE=1 to also sync the live ~/.config copy afterwards
+# (with backup, rollback, and functional re-verification).
 set -u
 set -o pipefail
 PKG=@slkiser/opencode-quota
@@ -18,6 +20,23 @@ STATE_DIR=$STATE_DIR/opencode/quota-weekly
 mkdir -p "$STATE_DIR"
 LOG=$STATE_DIR/last-run.txt
 exec > >(tee "$LOG") 2>&1
+
+sync_live() {
+  LIVE_DIR=$HOME/.config/opencode/plugins/opencode-quota
+  [ -d "$LIVE_DIR" ] || { echo "LIVE_SYNC: no live dir, skip"; return 0; }
+  TS=$(date +%Y%m%d%H%M%S); BACKUP=$STATE_DIR/live-backup-$TS
+  mkdir -p $BACKUP; cp -r $LIVE_DIR/dist $BACKUP/dist 2>/dev/null; cp $LIVE_DIR/package.json $BACKUP/package.json 2>/dev/null; cp $LIVE_DIR/package-lock.json $BACKUP/package-lock.json 2>/dev/null
+  echo "LIVE_SYNC: backing up current live plugin to $BACKUP"
+  rm -rf $LIVE_DIR/dist; cp -r $HERE/dist $LIVE_DIR/dist; cp $HERE/package.json $LIVE_DIR/package.json; cp $HERE/package-lock.json $LIVE_DIR/package-lock.json; cp $HERE/README.upstream.md $LIVE_DIR/README.md; cp $HERE/LICENSE $LIVE_DIR/LICENSE
+  (cd $LIVE_DIR && timeout 120 npm install --ignore-scripts --legacy-peer-deps >/dev/null 2>&1; echo "LIVE_SYNC install_exit:$?")
+  timeout 120 $RUNTIME $LIVE_DIR/dist/bin/opencode-quota.js status > $WORK/live-status.txt 2>&1; LS=$?
+  echo "LIVE_SYNC bin_status_exit:$LS"
+  if [ $LS -ne 0 ] || ! grep -qi 'google-agy' $WORK/live-status.txt; then echo "LIVE_SYNC FAILED verification - rolling back"; rm -rf $LIVE_DIR/dist; cp -r $BACKUP/dist $LIVE_DIR/dist; cp $BACKUP/package.json $LIVE_DIR/package.json; cp $BACKUP/package-lock.json $LIVE_DIR/package-lock.json 2>/dev/null; (cd $LIVE_DIR && timeout 120 npm install --ignore-scripts --legacy-peer-deps >/dev/null 2>&1); echo "LIVE_SYNC rolled back to $BACKUP"; return 1; fi
+  echo "LIVE_SYNC OK (backup at $BACKUP)"
+  sleep 3; grep -i 'loading plugin' $HOME/.local/share/opencode/log/opencode.log | grep -i quota | tail -n 3 | cut -c1-260
+  return 0
+}
+
 echo "=== quota weekly update $(date -Is) ==="
 echo "vendored_dir: $HERE"
 cd "$WT" || { echo "ABORT: cannot cd worktree"; exit 1; }
@@ -27,7 +46,8 @@ CUR=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['version']
 LATEST=$(npm view $PKG dist-tags.latest 2>/dev/null)
 echo "current: $CUR latest: $LATEST"
 [ -n "$LATEST" ] || { echo "ABORT: could not query registry"; exit 1; }
-if [ "$CUR" = "$LATEST" ]; then echo "RESULT: up to date ($CUR)"; exit 0; fi
+LIVEVER=$(grep -o '"version": *"[^"]*"' $HOME/.config/opencode/plugins/opencode-quota/package.json 2>/dev/null | head -n 1 | cut -d'"' -f4); [ -z "$LIVEVER" ] && LIVEVER=none
+if [ "$CUR" = "$LATEST" ]; then if [ -n "$(printenv QUOTA_SYNC_LIVE)" ] && [ "$LIVEVER" != "$CUR" ]; then echo "vendored up to date but live ($LIVEVER) != vendored ($CUR); continuing to sync"; else echo "RESULT: up to date ($CUR)"; exit 0; fi; fi
 HIGHEST=$(printf "%s %s" "$CUR" "$LATEST" | tr " " "\n" | sort -V | tail -n 1)
 [ "$HIGHEST" = "$LATEST" ] || { echo "ABORT: latest $LATEST is not newer than $CUR"; exit 1; }
 INTEGRITY=$(npm view $PKG@$LATEST dist.integrity 2>/dev/null)
@@ -93,10 +113,12 @@ cp $NEW/package.json $HERE/package.json
 cp $NEW/README.md $HERE/README.upstream.md
 cp $NEW/LICENSE $HERE/LICENSE
 git add opencode-plugins/opencode-quota
-git -c commit.gpgsign=false commit -q -m "vendor @slkiser/opencode-quota $LATEST (pristine npm dist)" -- opencode-plugins/opencode-quota || { echo "ABORT: pristine commit failed"; exit 1; }
+if git diff --cached --quiet -- opencode-plugins/opencode-quota; then echo "pristine commit: no changes"; else git -c commit.gpgsign=false commit -q -m "vendor @slkiser/opencode-quota $LATEST (pristine npm dist)" -- opencode-plugins/opencode-quota || { echo "ABORT: pristine commit failed"; exit 1; }; fi
 git apply $HERE/patches/*.patch || { echo "ABORT: patch apply failed after pristine commit (manual fix needed)"; exit 1; }
 (cd $HERE && timeout 120 npm install --ignore-scripts --legacy-peer-deps >/dev/null 2>&1; echo "vendored_install_exit:$?")
 git add opencode-plugins/opencode-quota
-git -c commit.gpgsign=false commit -q -m "quota: reapply local patches on $LATEST" -- opencode-plugins/opencode-quota || { echo "ABORT: patch commit failed"; exit 1; }
-echo "RESULT: vendored branch updated $CUR -> $LATEST (local commits only; NOT pushed; live ~/.config copy untouched)"
+if git diff --cached --quiet -- opencode-plugins/opencode-quota; then echo "patch commit: no changes"; else git -c commit.gpgsign=false commit -q -m "quota: reapply local patches on $LATEST" -- opencode-plugins/opencode-quota || { echo "ABORT: patch commit failed"; exit 1; }; fi
+SYNC_RC=0; if [ -n "$(printenv QUOTA_SYNC_LIVE)" ]; then sync_live; SYNC_RC=$?; else echo "LIVE_SYNC not enabled (QUOTA_SYNC_LIVE unset)"; fi
+echo "RESULT: vendored branch updated $CUR -> $LATEST (local commits only; NOT pushed)"
+if [ $SYNC_RC -ne 0 ]; then echo "RESULT: live sync FAILED (vendored updated, live rolled back)"; exit 1; fi
 echo "=== done $(date -Is) ==="
