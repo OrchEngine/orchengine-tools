@@ -9,8 +9,16 @@ checks, pricing, and the AGY CLI credential patch; this Psychoscript
   lowest percent remaining, then value rows (balances, usage, flags),
   partial/error/unavailable provider lines, metric + fetched age +
   reset time per row, and a Refresh button
-- a composer pill (ctx.AddComposerPill) showing the lowest quota,
-  opening the same panel content as its menu
+- a composer pill (ctx.AddComposerPill) showing the current model's
+  limit when the host's Sessions service says which model the session
+  runs, else the lowest quota; icon + tone (danger <10%, warning <25%)
+  follow the shown percent, and the pill opens the same panel content
+  as its menu
+- a titlebar pill (ctx.AddTitlebarItem) naming the first two providers
+  by their lowest row, then "+N"; clicking toggles the side panel
+- an auxiliary usage window (ctx.AddWindow + the Windows service,
+  contract 1.14+) with the same panel content, opened from the panel's
+  "Open usage window" button, mirroring the app's usage window
 - palette/slash commands: Quota: Toggle panel (/quota), and
   Quota: Refresh from providers (or Quota: Reload cache on hosts
   without the RPC service)
@@ -37,11 +45,19 @@ file — it never asks a provider. The button is then labelled
 provider check)", and the RPC failure reason is shown.
 
 Layout: like the OpenCode app quota panel, providers are grouped under
-their provider name, with that provider's rows underneath. Freshness is
+their provider name, with that provider's rows underneath. Percent rows
+carry a small progress ring (`ui.progressCircle`, compact) when the host
+provides it. The header's "Summary only" toggle folds the panel to one
+picked row per provider (its lowest percent row), as a glanceable
+summary; "Show all" expands it again. A one-minute tick (contract
+`setInterval`) redraws relative ages and reset countdowns ("resets in
+2 d 4 h") without loading data. When the Sessions service is available,
+the panel footer shows the session's token usage and cost. Freshness is
 summarized in the header from when providers last fetched/answered
 (`okAtMs` over RPC, `fetchedAt` in the CLI export), never from the time
 this plugin re-read a snapshot; the re-read time is shown separately,
-labelled "reloaded". Rows show their reset time when they have one.
+labelled "reloaded". Rows show their relative reset time when they
+have one.
 Partial providers (some rows plus an error) keep their rows and show
 the error; value rows without a percent are shown under their provider
 instead of dropped.
@@ -63,8 +79,7 @@ snapshot instead of blocking.
 
 Install: the repo dir is symlinked to
 ~/.local/share/rune-opencode/plugins/opencode-quota-rune. First run asks
-the Rune trust prompt (plugin can run programs via Process). Titlebar
-pill (AddTitlebarItem) is intentionally omitted in v1.
+the Rune trust prompt (plugin can run programs via Process).
 
 Requires the vendored plugin at the absolute path in init.js
 (~/Projects/orchengine-tools/opencode-plugins/opencode-quota) for the

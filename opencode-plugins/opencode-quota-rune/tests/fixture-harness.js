@@ -23,6 +23,7 @@ function makeUi() {
         col: (props, children) => ({ kind: "col", props, children }),
         button: (props) => ({ kind: "button", props }),
         metric: (props) => ({ kind: "metric", props }),
+        progressCircle: (props) => ({ kind: "progressCircle", props }),
     };
 }
 
@@ -43,6 +44,18 @@ function findButton(node) {
         if (found) return found;
     }
     return null;
+}
+
+function findButtons(node, out) {
+    out = out || [];
+    if (!node || typeof node !== "object") return out;
+    if (node.kind === "button") out.push(node);
+    (node.children || []).forEach((c) => findButtons(c, out));
+    return out;
+}
+
+function findButtonByText(node, text) {
+    return findButtons(node).find((b) => String((b.props && b.props.text) || "").indexOf(text) >= 0) || null;
 }
 
 async function flush() {
@@ -68,6 +81,9 @@ async function scenario(name, setup, fn) {
         cliShowCalls: [],
         panel: null,
         pill: null,
+        titlebar: null,
+        window: null,
+        windowsOpened: [],
         commands: {},
         events: {},
     };
@@ -114,6 +130,8 @@ async function scenario(name, setup, fn) {
             Layout: { TogglePanel: () => {} },
             Server,
             Store: StoreService,
+            Sessions: setup.makeSessions ? setup.makeSessions(state) : undefined,
+            Windows: setup.makeWindows ? setup.makeWindows(state) : undefined,
         }[name]),
         CreateSignal: () => {
             let version = 0;
@@ -121,6 +139,8 @@ async function scenario(name, setup, fn) {
         },
         AddPanel: (s) => { state.panel = s; },
         AddComposerPill: (s) => { state.pill = s; },
+        AddTitlebarItem: (s) => { state.titlebar = s; },
+        AddWindow: (s) => { state.window = s; },
         AddCommand: (s) => { state.commands[s.id] = s; },
     };
     const view = { Memo: (key, ver, f) => f(), Handler: (f) => f };
@@ -130,10 +150,18 @@ async function scenario(name, setup, fn) {
         panelText: () => collectText(state.panel.render(view, { directory: "/work/proj", sessionId: "s1" }), []).join("\n"),
         pressButton: async () => {
             const tree = state.panel.render(view, { directory: "/work/proj", sessionId: "s1" });
-            const btn = findButton(tree);
+            const btn = findButtonByText(tree, "Refresh from providers") || findButtonByText(tree, "Reload cache") || findButton(tree);
             assert(btn, "refresh button rendered");
             btn.props.onPress();
             await flush();
+        },
+        pressButtonByText: async (text) => {
+            const tree = state.panel.render(view, { directory: "/work/proj", sessionId: "s1" });
+            const btn = findButtonByText(tree, text);
+            assert(btn, "button rendered: " + text);
+            btn.props.onPress();
+            await flush();
+            return btn;
         },
         pillShow: () => state.pill.show({ directory: "/work/proj", sessionId: "s1" }),
     };
@@ -433,6 +461,61 @@ async function main() {
         assert(text.indexOf("15% left") >= 0, "object-valued legacy snapshot renders:\n" + text);
         assert(text.indexOf("Provider data fetched 2 h ago") >= 0, "real fetched age shown:\n" + text);
         assert.strictEqual(api.state.cliShowCalls.length, 0, "no load inside throttle window");
+    });
+
+    // H: folded summary shows one picked (lowest) row per provider, and the
+    // usage-window button opens the auxiliary window when the host provides
+    // AddWindow + the Windows service.
+    await scenario("folded summary picks one row per provider; usage window opens", {
+        rpcAsync: (id, method) => {
+            if (method === "snapshot") {
+                const snap = rpcSnapshot({});
+                snap.providers[0].rows.push({
+                    id: "anthropic.hourly", providerId: "anthropic", label: "Hourly", type: "quota",
+                    method: "remote_api", authority: "provider_reported", window: "hour", prominence: "secondary",
+                    percentRemaining: 80, resetsAt: new Date(NOW + 3600000).toISOString(),
+                });
+                return Promise.resolve({ ok: true, status: 200, json: { output: { snapshot: snap } } });
+            }
+            return Promise.resolve({ ok: false, status: 404, json: {} });
+        },
+        makeWindows: (state) => ({ Open: (id) => state.windowsOpened.push(id) }),
+    }, async (api) => {
+        const { state } = api;
+        assert(state.window && state.window.id === "usage", "usage window contributed");
+        let text = api.panelText();
+        assert(text.indexOf("42% left") >= 0 && text.indexOf("80% left") >= 0, "full view shows every row:\n" + text);
+        assert(text.indexOf("resets in 3 d") >= 0, "precise relative reset shown:\n" + text);
+        await api.pressButtonByText("Summary only");
+        text = api.panelText();
+        assert(text.indexOf("Show all") >= 0, "fold toggle flips label");
+        assert(text.indexOf("42% left") >= 0, "folded keeps picked (lowest) anthropic row:\n" + text);
+        assert(text.indexOf("80% left") < 0, "folded hides the unpicked anthropic row:\n" + text);
+        await api.pressButtonByText("Show all");
+        text = api.panelText();
+        assert(text.indexOf("80% left") >= 0, "expanding restores every row:\n" + text);
+        await api.pressButtonByText("Open usage window");
+        assert.deepStrictEqual(state.windowsOpened, ["usage"], "usage button opens the window");
+    });
+
+    // I: with a Sessions service, the composer pill follows the model the
+    // session runs with (falling back to the global lowest otherwise, as in
+    // scenario A), and the titlebar pill summarises the first providers.
+    await scenario("pill follows the session model via Sessions; titlebar summarises", {
+        rpcAsync: (id, method) => {
+            if (method === "snapshot") return Promise.resolve({ ok: true, status: 200, json: { output: { snapshot: rpcSnapshot({}) } } });
+            return Promise.resolve({ ok: false, status: 404, json: {} });
+        },
+        makeSessions: () => ({ Get: (sessionId) => sessionId === "s1" ? { id: "s1", providerId: "anthropic", modelId: "claude-test" } : null }),
+    }, async (api) => {
+        const { state } = api;
+        const pill = api.pillShow();
+        assert.strictEqual(pill.label, "Quota 42% left", "pill shows the current model's provider, not the global lowest (7%)");
+        assert.strictEqual(pill.tone, undefined, "no tone at 42%");
+        assert(state.titlebar, "titlebar item contributed");
+        const tb = state.titlebar.show();
+        assert(tb.label.indexOf("Anthropic 42%") >= 0, "titlebar names first provider: " + tb.label);
+        assert(tb.label.indexOf("OpenCode Go 7%") >= 0, "titlebar names second provider: " + tb.label);
     });
 }
 

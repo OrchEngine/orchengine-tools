@@ -32,6 +32,25 @@ module.exports = plugin.defineWindow((ctx) => {
     const Layout = ctx.GetService("Layout");
     const Server = ctx.GetService("Server");
     const changed = ctx.CreateSignal();
+    const foldSignal = ctx.CreateSignal();
+    let folded = false;
+
+    // Optional contract 1.15 surfaces: Sessions (current-model pill pick and
+    // the session usage footer) and Windows (the auxiliary usage window).
+    // Older hosts and the fixture harness may not provide them; every use
+    // below is guarded so absence degrades to the lowest-quota behaviour.
+    function safeService(name) {
+        try {
+            const svc = ctx.GetService(name);
+            return svc && typeof svc === "object" ? svc : null;
+        } catch (e) { return null; }
+    }
+    const Sessions = safeService("Sessions");
+    const Windows = safeService("Windows");
+
+    function panelVersion() {
+        return changed.Version() + ":" + foldSignal.Version();
+    }
 
     // The Store is only a cache, so never let a differing/absent Store
     // contract block setup or rendering: fall back to an in-memory value.
@@ -428,7 +447,8 @@ module.exports = plugin.defineWindow((ctx) => {
             p.entries.forEach((e) => {
                 if (!isFiniteNumber(e.pct)) return;
                 out.push({
-                    name: e.name, windowLabel: e.windowLabel, pct: e.pct,
+                    name: e.name, providerId: p.id, providerLabel: p.label || p.id,
+                    windowLabel: e.windowLabel, pct: e.pct,
                     resetAtMs: e.resetAtMs, fetchedAtMs: p.fetchedAtMs,
                     refreshing: p.refreshing,
                 });
@@ -467,8 +487,12 @@ module.exports = plugin.defineWindow((ctx) => {
         const mins = Math.ceil((resetAtMs - nowMs) / 60000);
         if (mins < 1) return "resets now";
         if (mins < 60) return "resets in " + mins + " min";
-        if (mins < 1440) return "resets in " + Math.floor(mins / 60) + " h";
-        return "resets in " + Math.floor(mins / 1440) + " d";
+        const h = Math.floor(mins / 60);
+        const m = mins % 60;
+        if (mins < 2880) return "resets in " + h + " h" + (m ? " " + m + " min" : "");
+        const d = Math.floor(h / 24);
+        const rh = h % 24;
+        return "resets in " + d + " d" + (rh ? " " + rh + " h" : "");
     }
 
     function formatValueText(s) {
@@ -511,10 +535,69 @@ module.exports = plugin.defineWindow((ctx) => {
     function shownPct(n) { return Math.max(0, Math.min(100, Math.round(n))); }
     function pctText(n) { return shownPct(n) + "% left"; }
 
-    function buildPanel(view) {
+    // Contract Tone values (success | warning | danger | accent): only the
+    // alarming end gets a tone, matching the app pill's low-quota signalling.
+    function toneForPct(pct) {
+        if (!isFiniteNumber(pct)) return undefined;
+        if (pct < 10) return "danger";
+        if (pct < 25) return "warning";
+        return undefined;
+    }
+
+    function compactCount(n) {
+        if (!isFiniteNumber(n)) return "";
+        if (n >= 1000000) return (Math.round(n / 100000) / 10) + "M";
+        if (n >= 1000) return (Math.round(n / 100) / 10) + "k";
+        return String(Math.round(n));
+    }
+
+    // The percent row for the model the given session runs with (its lowest
+    // row), mirroring the app composer's current-model pill. Falls back to
+    // null when the host/session does not say, and the pill then shows the
+    // globally lowest row instead. Synchronous and cheap, as show() demands.
+    function currentModelPercentRow(norm, sessionId) {
+        if (!norm || !Sessions || typeof Sessions.Get !== "function" || typeof sessionId !== "string" || !sessionId) return null;
+        let session = null;
+        try { session = Sessions.Get(sessionId); } catch (e) { return null; }
+        const pid = session && session.providerId;
+        if (typeof pid !== "string" || !pid) return null;
+        const rs = percentRows(norm).filter((r) => r.providerId === pid);
+        return rs.length ? rs[0] : null;
+    }
+
+    function sessionUsageLine(props) {
+        if (!Sessions || typeof Sessions.Get !== "function" || !props || typeof props.sessionId !== "string" || !props.sessionId) return "";
+        let session = null;
+        try { session = Sessions.Get(props.sessionId); } catch (e) { return ""; }
+        if (!session) return "";
+        const parts = [];
+        const u = session.usage;
+        if (u && (u.input || u.output)) {
+            parts.push("Session " + compactCount(u.input || 0) + " in · " + compactCount(u.output || 0) + " out");
+            if (u.reasoning) parts.push(compactCount(u.reasoning) + " reasoning");
+        }
+        if (isFiniteNumber(session.cost) && session.cost > 0) parts.push("$" + (Math.round(session.cost * 100) / 100) + " cost");
+        return parts.join(" · ");
+    }
+
+    const usageWindowAvailable = typeof ctx.AddWindow === "function" && !!(Windows && typeof Windows.Open === "function");
+
+    function openUsageWindow() {
+        try { if (Windows && typeof Windows.Open === "function") Windows.Open("usage"); } catch (e) { /* host without aux windows: panel/menu still work */ }
+    }
+
+    function buildPanel(view, props) {
         load("auto");
         const kids = [];
-        kids.push(ui.text("Quota left", { size: 14, weight: "semibold" }));
+        kids.push(ui.row({ gap: 8, w: "full" }, [
+            ui.text("Quota left", { size: 14, weight: "semibold" }),
+            ui.button({
+                text: folded ? "Show all" : "Summary only",
+                help: folded ? "Show every quota row, grouped by provider" : "Show one picked row per provider",
+                size: "small",
+                onPress: view.Handler(() => { folded = !folded; foldSignal.Fire(); }),
+            }),
+        ]));
         const norm = normalize();
         if (!norm) {
             kids.push(ui.text(
@@ -563,9 +646,21 @@ module.exports = plugin.defineWindow((ctx) => {
                 } else if (p.status === "unavailable") {
                     groupKids.push(ui.text(p.label + ": " + (p.refreshing ? "checking…" : "not checked yet"), { color: "text-weak", size: 12 }));
                 }
-                entries.forEach((e) => {
+                const shownEntries = folded && entries.length > 1
+                    ? [entries.reduce((best, e) => (isFiniteNumber(e.pct) && (!isFiniteNumber(best.pct) || e.pct < best.pct) ? e : best), entries[0])]
+                    : entries;
+                shownEntries.forEach((e) => {
                     const title = entryTitle(p, e, accounts.length > 1);
-                    const rowKids = [ui.text(title, { size: 12 })];
+                    const rowKids = [];
+                    if (isFiniteNumber(e.pct) && typeof ui.progressCircle === "function") {
+                        rowKids.push(ui.progressCircle({
+                            percentage: shownPct(e.pct),
+                            appearance: "compact",
+                            size: 14,
+                            progress: e.pct < 25 ? "status-danger" : "status-success",
+                        }));
+                    }
+                    rowKids.push(ui.text(title, { size: 12 }));
                     if (isFiniteNumber(e.pct)) {
                         const mp = { value: shownPct(e.pct), text: pctText(e.pct), size: 12, weight: "semibold" };
                         if (e.pct < 25) mp.color = "status-danger";
@@ -579,6 +674,8 @@ module.exports = plugin.defineWindow((ctx) => {
                 });
                 if (groupKids.length) kids.push(ui.col({ gap: 4, w: "full" }, groupKids));
             });
+            const usageLine = sessionUsageLine(props);
+            if (usageLine) kids.push(ui.text(usageLine, { color: "text-weak", size: 12 }));
         }
         const rpcLabel = rpcCapable && !rpcFailed;
         kids.push(ui.button({
@@ -591,6 +688,14 @@ module.exports = plugin.defineWindow((ctx) => {
             loading: fetching,
             onPress: view.Handler(() => load("manual")),
         }));
+        if (usageWindowAvailable) {
+            kids.push(ui.button({
+                text: "Open usage window",
+                help: "Opens the Quota usage window for this folder and session",
+                size: "small",
+                onPress: view.Handler(() => openUsageWindow()),
+            }));
+        }
         return ui.col({ w: "full", pad: 16, gap: 12, fill: "bg-base" }, kids);
     }
 
@@ -600,7 +705,7 @@ module.exports = plugin.defineWindow((ctx) => {
         description: "Quota left by provider (opencode-quota server plugin snapshot)",
         render: (view, props) => {
             noteDirectory(props && props.directory);
-            return view.Memo("panel", changed.Version(), () => buildPanel(view));
+            return view.Memo("panel", panelVersion(), () => buildPanel(view, props));
         },
     });
 
@@ -611,15 +716,70 @@ module.exports = plugin.defineWindow((ctx) => {
             const norm = normalize();
             const rs = percentRows(norm);
             if (!rs.length) { load("auto"); return null; }
-            const r = rs[0];
+            // The current model's limit when the host says which model this
+            // session runs (Sessions.Get), else the globally lowest row.
+            const r = currentModelPercentRow(norm, props && props.sessionId) || rs[0];
             const age = isFiniteNumber(r.fetchedAtMs) ? " · fetched " + agoText(r.fetchedAtMs, Date.now()) : "";
-            return { label: "Quota " + pctText(r.pct), title: r.name + age };
+            const pillView = { label: "Quota " + pctText(r.pct), title: r.name + age, icon: "status" };
+            const tone = toneForPct(r.pct);
+            if (tone) pillView.tone = tone;
+            return pillView;
         },
         renderMenu: (view, props) => {
             noteDirectory(props && props.directory);
-            return view.Memo("pill-menu", changed.Version(), () => buildPanel(view));
+            return view.Memo("pill-menu", panelVersion(), () => buildPanel(view, props));
         },
     });
+
+    // Titlebar pill (contract 1.15): the first two providers by their lowest
+    // row, then "+N" — the collapsed-sidebar summary, as in the app. Click
+    // toggles the side panel.
+    if (typeof ctx.AddTitlebarItem === "function") {
+        ctx.AddTitlebarItem({
+            id: "quota",
+            show: () => {
+                const norm = normalize();
+                const rs = percentRows(norm);
+                if (!rs.length) {
+                    load("auto");
+                    return fetching ? { label: "Quota…", icon: "status", busy: true } : null;
+                }
+                const parts = [];
+                let counted = 0;
+                norm.providers.forEach((p) => {
+                    const prs = rs.filter((r) => r.providerId === p.id);
+                    if (!prs.length) return;
+                    counted += 1;
+                    if (parts.length < 2) parts.push((p.label || p.id) + " " + shownPct(prs[0].pct) + "%");
+                });
+                const more = counted - parts.length;
+                const lowest = rs[0];
+                return {
+                    label: parts.join(" · ") + (more > 0 ? " +" + more : ""),
+                    title: "Quota — lowest: " + lowest.name + " " + pctText(lowest.pct),
+                    icon: "status",
+                    busy: !!fetching,
+                };
+            },
+            run: () => Layout.TogglePanel("main"),
+        });
+    }
+
+    // Auxiliary usage window (contract 1.14+): the same panel content in its
+    // own window, opened from the panel button and mirroring the app's
+    // usage window instead of only ever living in the side region.
+    if (typeof ctx.AddWindow === "function") {
+        ctx.AddWindow({
+            id: "usage",
+            title: "Quota usage",
+            width: 560,
+            height: 640,
+            render: (view, props) => {
+                noteDirectory(props && props.directory);
+                return view.Memo("usage-window", panelVersion(), () => buildPanel(view, props));
+            },
+        });
+    }
 
     ctx.AddCommand({
         id: "toggle",
@@ -649,6 +809,16 @@ module.exports = plugin.defineWindow((ctx) => {
             }
         });
     } catch (e) { /* older hosts without RPC events: snapshot/refresh still work */ }
+
+    // Ticking clock (contract globals): redraw once a minute so relative
+    // resets and fetched ages stay honest. Render-only — never loads data.
+    const tickTimer = setInterval(() => { changed.Fire(); }, 60000);
+    if (tickTimer && typeof tickTimer.unref === "function") tickTimer.unref();
+    try {
+        if (ctx.Disposing && typeof ctx.Disposing.Connect === "function") {
+            ctx.Disposing.Connect(() => { try { clearInterval(tickTimer); } catch (e) {} });
+        }
+    } catch (e) {}
 
     load("auto");
 });
