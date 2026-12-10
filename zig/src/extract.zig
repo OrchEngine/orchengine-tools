@@ -128,9 +128,10 @@ fn containerFor(containers: []Container, start: u32, end: u32) ?*Container {
     return best;
 }
 
-fn collectContainers(model_ptr: *Model, ast: *const Ast, source: []const u8, file_idx: u32) ![]Container {
+fn collectContainers(model_ptr: *Model, ast: *const Ast, source: []const u8, file_idx: u32, test_spans: []const TestSpan) ![]Container {
     const gpa = model_ptr.gpa;
-    var names: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    const Decl = struct { name: []const u8, is_pub: bool };
+    var names: std.AutoHashMapUnmanaged(u32, Decl) = .empty;
     defer names.deinit(gpa);
 
     for (ast.nodes.items(.tag), 0..) |tag, raw| {
@@ -142,15 +143,20 @@ fn collectContainers(model_ptr: *Model, ast: *const Ast, source: []const u8, fil
         const vd = ast.fullVarDecl(node) orelse continue;
         const init = vd.ast.init_node.unwrap() orelse continue;
         if (!isContainerTag(ast.nodeTag(init))) continue;
-        const name = ast.tokenSlice(vd.ast.mut_token + 1);
-        try names.put(gpa, @backingInt(init), name);
+        const is_pub = vd.ast.mut_token > 0 and
+            mem.eql(u8, ast.tokenSlice(vd.ast.mut_token - 1), "pub");
+        try names.put(gpa, @backingInt(init), .{
+            .name = ast.tokenSlice(vd.ast.mut_token + 1),
+            .is_pub = is_pub,
+        });
     }
 
     var list: std.ArrayList(Container) = .empty;
     for (ast.nodes.items(.tag), 0..) |tag, raw| {
         if (!isContainerTag(tag)) continue;
         const node: Ast.Node.Index = @fromBackingInt(@intCast(raw));
-        const name = names.get(@backingInt(node)) orelse continue;
+        const decl = names.get(@backingInt(node)) orelse continue;
+        const name = decl.name;
         const start = model.spanStart(ast, node);
         const type_id: u32 = @intCast(model_ptr.types.items.len);
         try model_ptr.types.append(gpa, .{
@@ -159,6 +165,8 @@ fn collectContainers(model_ptr: *Model, ast: *const Ast, source: []const u8, fil
             .line = Model.lineOf(source, start),
             .start = start,
             .end = model.spanEnd(ast, node),
+            .is_pub = decl.is_pub,
+            .in_test = insideNamedTestSpan(test_spans, start),
         });
         try model_ptr.files.items[file_idx].type_names.put(gpa, name, type_id);
         try list.append(gpa, .{
@@ -841,6 +849,183 @@ fn markImportTestUsage(
     }
 }
 
+/// Classifies type-name references as test or production references.
+///
+/// A reference counts as production only when it sits inside a declaration
+/// reachable from a `pub` declaration (fixpoint over fn/type/const decls in
+/// this file): capture transports hang off file-scope test scaffolding
+/// (`capture_vtable`, `testContext`) that is itself only used by tests, so
+/// counting those spans as production would keep every test double visible.
+/// References inside a type's own span never count, and references from
+/// non-production declarations count as neither.
+fn markTypeTestUsage(
+    model_ptr: *Model,
+    ast: *const Ast,
+    file_idx: u32,
+    spans: []const TestSpan,
+) !void {
+    const gpa = model_ptr.gpa;
+    var has_types = false;
+    for (model_ptr.types.items) |t| {
+        if (t.file == file_idx) has_types = true;
+    }
+    if (!has_types) return;
+
+    const Decl = struct {
+        name: []const u8,
+        start: u32,
+        end: u32,
+        is_pub: bool,
+        type_idx: ?u32 = null,
+    };
+    var decls: std.ArrayList(Decl) = .empty;
+    defer decls.deinit(gpa);
+    // The decl graph is file-scope only. Locals and parameters share names
+    // across scopes (`ctx`, `capture`, ...), so including them in a
+    // name-matched reachability graph lets test locals inherit production
+    // reachability from same-named parameters in pub functions. A decl is
+    // local when its start lies strictly inside a fn/test span other than
+    // its own; container members are not inside any fn/test span.
+    const ScopeSpan = struct { start: u32, end: u32 };
+    var scope_spans: std.ArrayList(ScopeSpan) = .empty;
+    defer scope_spans.deinit(gpa);
+    for (ast.nodes.items(.tag), 0..) |tag, raw| {
+        if (tag != .fn_decl and tag != .test_decl) continue;
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(raw));
+        try scope_spans.append(gpa, .{ .start = model.spanStart(ast, node), .end = model.spanEnd(ast, node) });
+    }
+    const isLocal = struct {
+        fn inner(list: []const ScopeSpan, start: u32) bool {
+            for (list) |s| {
+                if (start > s.start and start < s.end) return true;
+            }
+            return false;
+        }
+    }.inner;
+    for (model_ptr.types.items, 0..) |t, idx| {
+        if (t.file != file_idx) continue;
+        if (isLocal(scope_spans.items, t.start)) continue;
+        try decls.append(gpa, .{
+            .name = t.name,
+            .start = t.start,
+            .end = t.end,
+            .is_pub = t.is_pub,
+            .type_idx = @intCast(idx),
+        });
+    }
+    // Fn and const declarations from the AST (FnInfo is extracted later in
+    // parseFile, so this pass does not rely on it). Container consts are
+    // already type decls above and are skipped by span.
+    var fbuf: [1]Ast.Node.Index = undefined;
+    for (ast.nodes.items(.tag), 0..) |tag, raw| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(raw));
+        switch (tag) {
+            .fn_decl => {
+                if (isLocal(scope_spans.items, model.spanStart(ast, node))) continue;
+                const proto = ast.fullFnProto(&fbuf, node) orelse continue;
+                const name_tok = proto.name_token orelse continue;
+                try decls.append(gpa, .{
+                    .name = ast.tokenSlice(name_tok),
+                    .start = model.spanStart(ast, node),
+                    .end = model.spanEnd(ast, node),
+                    .is_pub = proto.visib_token != null,
+                });
+            },
+            .simple_var_decl, .global_var_decl, .local_var_decl, .aligned_var_decl => {
+                const vd = ast.fullVarDecl(node) orelse continue;
+                const start = model.spanStart(ast, node);
+                if (isLocal(scope_spans.items, start)) continue;
+                // Container consts are already tracked as type decls.
+                if (vd.ast.init_node.unwrap()) |init| {
+                    if (isContainerTag(ast.nodeTag(init))) continue;
+                }
+                var dup = false;
+                for (decls.items) |d| {
+                    if (d.start == start) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+                try decls.append(gpa, .{
+                    .name = ast.tokenSlice(vd.ast.mut_token + 1),
+                    .start = start,
+                    .end = model.spanEnd(ast, node),
+                    .is_pub = vd.ast.mut_token > 0 and mem.eql(u8, ast.tokenSlice(vd.ast.mut_token - 1), "pub"),
+                });
+            },
+            else => continue,
+        }
+    }
+
+    const Ref = struct { name: []const u8, start: u32, enclosing: ?u32 };
+    var refs: std.ArrayList(Ref) = .empty;
+    defer refs.deinit(gpa);
+    for (ast.nodes.items(.tag), 0..) |tag, raw| {
+        if (tag != .identifier) continue;
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(raw));
+        const token = ast.nodeMainToken(node);
+        const start = ast.tokenStart(token);
+        const text = ast.tokenSlice(token);
+        var named = false;
+        for (decls.items) |d| {
+            if (mem.eql(u8, d.name, text)) {
+                named = true;
+                break;
+            }
+        }
+        if (!named) continue;
+        var enclosing: ?u32 = null;
+        var best_span: u32 = std.math.maxInt(u32);
+        for (decls.items, 0..) |d, idx| {
+            if (start >= d.start and start < d.end and d.end - d.start < best_span) {
+                best_span = d.end - d.start;
+                enclosing = @intCast(idx);
+            }
+        }
+        try refs.append(gpa, .{ .name = text, .start = start, .enclosing = enclosing });
+    }
+
+    // Production reachability: BFS from pub decls along enclosing -> named edges.
+    const prod = try gpa.alloc(bool, decls.items.len);
+    defer gpa.free(prod);
+    @memset(prod, false);
+    var queue: std.ArrayList(u32) = .empty;
+    defer queue.deinit(gpa);
+    for (decls.items, 0..) |d, idx| {
+        if (d.is_pub) {
+            prod[idx] = true;
+            try queue.append(gpa, @intCast(idx));
+        }
+    }
+    var qi: usize = 0;
+    while (qi < queue.items.len) : (qi += 1) {
+        const from = queue.items[qi];
+        for (refs.items) |r| {
+            if (r.enclosing == null or r.enclosing.? != from) continue;
+            for (decls.items, 0..) |d, idx| {
+                if (prod[idx] or !mem.eql(u8, d.name, r.name)) continue;
+                prod[idx] = true;
+                try queue.append(gpa, @intCast(idx));
+            }
+        }
+    }
+
+    for (decls.items) |d| {
+        const type_idx = d.type_idx orelse continue;
+        const t = &model_ptr.types.items[type_idx];
+        for (refs.items) |r| {
+            if (!mem.eql(u8, r.name, t.name)) continue;
+            if (r.start >= t.start and r.start < t.end) continue;
+            if (insideTestSpan(spans, r.start)) {
+                t.test_refs += 1;
+            } else if (r.enclosing) |enc| {
+                if (prod[enc]) t.prod_refs += 1;
+            }
+        }
+    }
+}
+
 fn parseFile(model_ptr: *Model, io: Io, path: []const u8, rel_path: []const u8) !void {
     const gpa = model_ptr.gpa;
 
@@ -890,7 +1075,8 @@ fn parseFile(model_ptr: *Model, io: Io, path: []const u8, rel_path: []const u8) 
     }
 
     var fbuf: [1]Ast.Node.Index = undefined;
-    const containers = try collectContainers(model_ptr, &ast, source, file_idx);
+    const containers = try collectContainers(model_ptr, &ast, source, file_idx, test_spans);
+    try markTypeTestUsage(model_ptr, &ast, file_idx, test_spans);
 
     // Functions.
     for (ast.nodes.items(.tag), 0..) |tag, raw| {
@@ -1413,4 +1599,146 @@ test "marks public import aliases as exported" {
 
     try std.testing.expect((try importByAlias(&m, 0, "public_helper")).exported);
     try std.testing.expect(!(try importByAlias(&m, 0, "private_helper")).exported);
+}
+
+fn extractTypesTestSource(alloc: Gpa, source: [:0]const u8) !Model {
+    var m = Model{
+        .gpa = alloc,
+        .root = ".",
+        .title = "test",
+        .settings = .{},
+    };
+    const file_idx = try m.addFile("src/a.zig", source);
+    var ast = try Ast.parse(alloc, source, .{});
+    const test_spans = try collectTestSpans(alloc, &ast);
+    _ = try collectContainers(&m, &ast, source, file_idx, test_spans);
+    try markTypeTestUsage(&m, &ast, file_idx, test_spans);
+    return m;
+}
+
+fn typeByName(m: *const Model, name: []const u8) !model.TypeInfo {
+    for (m.types.items) |t| {
+        if (mem.eql(u8, t.name, name)) return t;
+    }
+    return error.TestExpectedType;
+}
+
+test "marks a private type used only in tests as test-only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const m = try extractTypesTestSource(alloc,
+        \\const std = @import("std");
+        \\const CaptureHttp = struct {
+        \\    url: []u8 = &.{},
+        \\    fn send(self: *CaptureHttp) void {
+        \\        _ = self;
+        \\    }
+        \\};
+        \\const capture_vtable = CaptureHttp.send;
+        \\fn testContext() void {
+        \\    _ = capture_vtable;
+        \\}
+        \\pub fn prod() void {}
+        \\test "uses capture" {
+        \\    var c = CaptureHttp{};
+        \\    c.send();
+        \\    _ = c.url;
+        \\}
+    );
+
+    const capture = try typeByName(&m, "CaptureHttp");
+    try std.testing.expect(!capture.is_pub);
+    try std.testing.expectEqual(@as(u32, 1), capture.test_refs);
+    // The self-reference inside the struct's own methods is not a prod use.
+    try std.testing.expectEqual(@as(u32, 0), capture.prod_refs);
+    try std.testing.expect(capture.isTestOnly());
+}
+
+test "keeps a private type referenced from production code" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const m = try extractTypesTestSource(alloc,
+        \\const Helper = struct {
+        \\    x: u32 = 0,
+        \\};
+        \\pub fn use() u32 {
+        \\    const h = Helper{};
+        \\    return h.x;
+        \\}
+        \\test "also in test" {
+        \\    _ = Helper{};
+        \\}
+    );
+
+    const helper = try typeByName(&m, "Helper");
+    try std.testing.expectEqual(@as(u32, 1), helper.prod_refs);
+    try std.testing.expectEqual(@as(u32, 1), helper.test_refs);
+    try std.testing.expect(!helper.isTestOnly());
+}
+
+test "keeps a private type reachable only through production helpers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const m = try extractTypesTestSource(alloc,
+        \\const Helper = struct {
+        \\    x: u32 = 0,
+        \\};
+        \\fn inner() u32 {
+        \\    return Helper{}.x;
+        \\}
+        \\pub fn outer() u32 {
+        \\    return inner();
+        \\}
+        \\test "also in test" {
+        \\    _ = Helper{};
+        \\}
+    );
+
+    const helper = try typeByName(&m, "Helper");
+    try std.testing.expectEqual(@as(u32, 1), helper.prod_refs);
+    try std.testing.expect(!helper.isTestOnly());
+}
+
+test "keeps a public type referenced only from tests" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const m = try extractTypesTestSource(alloc,
+        \\pub const PublicCapture = struct {
+        \\    url: []u8 = &.{},
+        \\};
+        \\test "uses public capture" {
+        \\    _ = PublicCapture{};
+        \\}
+    );
+
+    const capture = try typeByName(&m, "PublicCapture");
+    try std.testing.expect(capture.is_pub);
+    try std.testing.expect(!capture.isTestOnly());
+}
+
+test "marks a type declared inside a test as test-only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const m = try extractTypesTestSource(alloc,
+        \\test "local case" {
+        \\    const Case = struct {
+        \\        x: u32,
+        \\    };
+        \\    _ = Case{ .x = 1 };
+        \\}
+    );
+
+    const case = try typeByName(&m, "Case");
+    try std.testing.expect(case.in_test);
+    try std.testing.expect(case.isTestOnly());
 }

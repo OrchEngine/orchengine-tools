@@ -839,6 +839,7 @@ fn writeFileStructs(s: *std.json.Stringify, model_ptr: *const Model, file_idx: u
     try s.beginArray();
     for (model_ptr.types.items, 0..) |t, type_idx| {
         if (t.file != file_idx) continue;
+        if (t.isTestOnly()) continue;
         try s.beginObject();
         try s.objectField("id");
         try s.write(@as(u32, @intCast(type_idx)));

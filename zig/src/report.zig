@@ -242,6 +242,7 @@ fn writeFieldDot(model_ptr: *Model, io: Io, path: []const u8) !void {
     }
 
     for (model_ptr.types.items, 0..) |t, type_idx| {
+        if (t.isTestOnly()) continue;
         if (!type_used[type_idx]) continue;
         var allocator_field = false;
         var io_field = false;
@@ -277,6 +278,7 @@ fn writeFieldDot(model_ptr: *Model, io: Io, path: []const u8) !void {
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     defer seen.deinit(gpa);
     for (model_ptr.field_accesses.items) |access| {
+        if (model_ptr.types.items[access.type_id].isTestOnly()) continue;
         const key = try gpa.print("{d}:{d}:{d}:{d}", .{
             access.fn_idx,
             access.type_id,
@@ -715,7 +717,10 @@ fn writeHtml(
             var io_types: u32 = 0;
             var pointer_types: u32 = 0;
             var no_deinit: u32 = 0;
+            var visible_types: usize = 0;
             for (model_ptr.types.items) |t| {
+                if (t.isTestOnly()) continue;
+                visible_types += 1;
                 var has_alloc_field = false;
                 var has_io_field = false;
                 var has_pointer = false;
@@ -734,7 +739,7 @@ fn writeHtml(
             try w.writeAll("<section><h2>Object ownership &amp; field access</h2>\n");
             try w.writeAll("<p class=\"muted\">Field access is resolved through <code>self</code>, typed parameters/locals, and nested fields. Ownership markers are signals, not verification: allocator/Io fields, pointer/slice fields, and init/deinit candidates.</p>\n");
             try w.writeAll("<div class=\"cards\">\n");
-            try card(w, "Types", model_ptr.types.items.len, false, false);
+            try card(w, "Types", visible_types, false, false);
             try card(w, "Fields", model_ptr.fields.items.len, false, false);
             try card(w, "Field accesses", model_ptr.field_accesses.items.len, false, false);
             try card(w, "Allocator types", allocator_types, false, false);
@@ -747,6 +752,7 @@ fn writeHtml(
                 try w.writeAll("<h3>Ownership signals</h3><p class=\"muted\">Types with an allocator/Io field but no detected <code>deinit</code>/<code>destroy</code>/<code>free</code> method.</p><div class=\"chain\">\n");
                 var shown_signals: u32 = 0;
                 for (model_ptr.types.items) |t| {
+                    if (t.isTestOnly()) continue;
                     if (shown_signals >= 30) break;
                     var has_alloc_field = false;
                     var has_io_field = false;
@@ -769,6 +775,7 @@ fn writeHtml(
             // Type table.
             try w.writeAll("<h3>Types</h3><div class=\"table-wrap\"><table><thead><tr><th>Type</th><th>Location</th><th data-sort=\"num\">Fields</th><th data-sort=\"num\">Reads</th><th data-sort=\"num\">Writes</th><th>Lifecycle</th></tr></thead><tbody>\n");
             for (model_ptr.types.items) |t| {
+                if (t.isTestOnly()) continue;
                 var reads: u32 = 0;
                 var writes: u32 = 0;
                 var has_alloc_field = false;
@@ -804,6 +811,9 @@ fn writeHtml(
             var field_shown: usize = 0;
             for (field_order) |field_id| {
                 const field = model_ptr.fields.items[field_id];
+                if (model_ptr.files.items[field.file].type_names.get(field.container)) |tid| {
+                    if (model_ptr.types.items[tid].isTestOnly()) continue;
+                }
                 if (field.reads + field.writes == 0) break;
                 if (field_shown >= 100) break;
                 field_shown += 1;

@@ -1020,12 +1020,14 @@ fn matchTypes(gpa: Gpa, base_model: *const Model, head_model: *const Model) !Typ
     var head_groups: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty;
     var base_groups: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty;
     for (head_model.types.items, 0..) |t, idx| {
+        if (t.isTestOnly()) continue;
         const k = try typeKey(gpa, head_model.fileLabel(t.file), t.name);
         const gop = try head_groups.getOrPut(gpa, k);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         try gop.value_ptr.append(gpa, @intCast(idx));
     }
     for (base_model.types.items, 0..) |t, idx| {
+        if (t.isTestOnly()) continue;
         const k = try typeKey(gpa, base_model.fileLabel(t.file), t.name);
         const gop = try base_groups.getOrPut(gpa, k);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
@@ -1086,6 +1088,7 @@ fn computeStructChanges(
     var changes: std.ArrayList(StructChange) = .empty;
 
     for (head_model.types.items, 0..) |ht, head_idx| {
+        if (ht.isTestOnly()) continue;
         const fl = head_model.fileLabel(ht.file);
         const base_idx = head_matches[head_idx];
 
@@ -1237,6 +1240,7 @@ fn computeStructChanges(
     }
 
     for (base_model.types.items, 0..) |bt, base_idx| {
+        if (bt.isTestOnly()) continue;
         if (base_matched[base_idx]) continue;
         const fl = base_model.fileLabel(bt.file);
 

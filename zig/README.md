@@ -304,6 +304,12 @@ project-specific test roots to the built-in `src/unit_tests.zig` and
 files are skipped. The finding key is `<file>:<alias>`, or `<file>:<raw>` for a
 direct import. Test-only imports do not contribute to `module-cycle` edges.
 
+Test-only types are excluded from the structural report. A non-`pub` type
+referenced only inside `test` declarations (or declared inside one) is test
+scaffolding — capture/fake transports, case tables — so the Types table,
+ownership cards/signals, field graph, and `--diff` struct changes skip it.
+Public types are API and always shown.
+
 `suppressions` entries require `rule`, `key`, and `reason`. The key is the
 stable identity of the finding: sorted cycle members for cycles, the function
 name for uncalled functions, or `<file>:<alias>` for test-only imports. Unknown
