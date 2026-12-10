@@ -1020,12 +1020,14 @@ fn matchTypes(gpa: Gpa, base_model: *const Model, head_model: *const Model) !Typ
     var head_groups: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty;
     var base_groups: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty;
     for (head_model.types.items, 0..) |t, idx| {
+        if (t.isTestOnly()) continue;
         const k = try typeKey(gpa, head_model.fileLabel(t.file), t.name);
         const gop = try head_groups.getOrPut(gpa, k);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         try gop.value_ptr.append(gpa, @intCast(idx));
     }
     for (base_model.types.items, 0..) |t, idx| {
+        if (t.isTestOnly()) continue;
         const k = try typeKey(gpa, base_model.fileLabel(t.file), t.name);
         const gop = try base_groups.getOrPut(gpa, k);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
@@ -1086,6 +1088,7 @@ fn computeStructChanges(
     var changes: std.ArrayList(StructChange) = .empty;
 
     for (head_model.types.items, 0..) |ht, head_idx| {
+        if (ht.isTestOnly()) continue;
         const fl = head_model.fileLabel(ht.file);
         const base_idx = head_matches[head_idx];
 
@@ -1237,6 +1240,7 @@ fn computeStructChanges(
     }
 
     for (base_model.types.items, 0..) |bt, base_idx| {
+        if (bt.isTestOnly()) continue;
         if (base_matched[base_idx]) continue;
         const fl = base_model.fileLabel(bt.file);
 
@@ -1668,6 +1672,32 @@ test "diff detects struct contract and capability changes" {
     try std.testing.expectEqual(@as(usize, 2), d.capability_changes.len);
     try std.testing.expectEqual(diffCapFor(&d, "init").?, .added);
     try std.testing.expectEqual(diffCapFor(&d, "top").?, .added);
+}
+
+test "diff ignores test-only type changes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var base = Model{ .gpa = alloc, .root = ".", .title = "base", .settings = .{} };
+    var head = Model{ .gpa = alloc, .root = ".", .title = "head", .settings = .{} };
+    for ([_]*Model{ &base, &head }) |m| {
+        try m.files.append(alloc, .{ .path = "src/thing.zig", .dir = "src", .source = "" });
+    }
+    // Test-only fake whose field shape changes between base and head.
+    try base.types.append(alloc, .{ .name = "FakeTransport", .file = 0, .line = 1, .start = 0, .end = 100, .test_refs = 1 });
+    try base.fields.append(alloc, .{ .name = "count", .type_text = "u16", .container = "FakeTransport", .file = 0, .line = 2 });
+    try base.types.items[0].fields.append(alloc, 0);
+    try head.types.append(alloc, .{ .name = "FakeTransport", .file = 0, .line = 1, .start = 0, .end = 100, .test_refs = 1 });
+    try head.fields.append(alloc, .{ .name = "count", .type_text = "u32", .container = "FakeTransport", .file = 0, .line = 2 });
+    try head.fields.append(alloc, .{ .name = "extra", .type_text = "u32", .container = "FakeTransport", .file = 0, .line = 3 });
+    try head.types.items[0].fields.append(alloc, 0);
+    try head.types.items[0].fields.append(alloc, 1);
+
+    const base_h = try graph.build(&base);
+    const head_h = try graph.build(&head);
+    const d = try compute(alloc, &base, &base_h, &head, &head_h, "main", .{});
+    try std.testing.expectEqual(@as(usize, 0), d.struct_changes.len);
 }
 
 fn diffCapFor(d: *const DiffReport, name: []const u8) ?CapDelta {

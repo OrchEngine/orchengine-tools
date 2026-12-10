@@ -107,6 +107,25 @@ pub const TypeInfo = struct {
     fields: std.ArrayList(u32) = .empty,
     has_init: bool = false,
     has_deinit: bool = false,
+    is_pub: bool = false,
+    /// Declared inside a named test (for example a local struct in a test body).
+    in_test: bool = false,
+    /// Identifier references to this type name in its file, split by
+    /// production/test reachability from `pub` and test declarations.
+    /// References from decls reachable by neither count as neither, and
+    /// references inside the type's own span never count.
+    test_refs: u32 = 0,
+    prod_refs: u32 = 0,
+
+    /// Non-public type used only from tests. The report excludes these the
+    /// way test-only imports are excluded from cycle checks: they are test
+    /// scaffolding (capture/fake transports, case tables), not production
+    /// structure. Public types are API and always shown.
+    pub fn isTestOnly(self: TypeInfo) bool {
+        if (self.is_pub) return false;
+        if (self.in_test) return true;
+        return self.test_refs > 0 and self.prod_refs == 0;
+    }
 };
 
 pub const FieldAccess = struct {

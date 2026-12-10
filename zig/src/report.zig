@@ -225,7 +225,12 @@ fn writeFieldDot(model_ptr: *Model, io: Io, path: []const u8) !void {
     const gpa = model_ptr.gpa;
     var aw = std.Io.Writer.Allocating.init(gpa);
     defer aw.deinit();
-    const w = &aw.writer;
+    try buildFieldDot(model_ptr, &aw.writer);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = aw.written() });
+}
+
+fn buildFieldDot(model_ptr: *Model, w: *std.Io.Writer) !void {
+    const gpa = model_ptr.gpa;
 
     try w.writeAll("digraph fields {\n");
     try w.writeAll("  graph [rankdir=LR, bgcolor=\"white\", fontname=\"Helvetica\", fontsize=10, nodesep=0.35, ranksep=0.7];\n");
@@ -237,11 +242,13 @@ fn writeFieldDot(model_ptr: *Model, io: Io, path: []const u8) !void {
     @memset(type_used, false);
     @memset(fn_used, false);
     for (model_ptr.field_accesses.items) |access| {
+        if (model_ptr.types.items[access.type_id].isTestOnly()) continue;
         type_used[access.type_id] = true;
         fn_used[access.fn_idx] = true;
     }
 
     for (model_ptr.types.items, 0..) |t, type_idx| {
+        if (t.isTestOnly()) continue;
         if (!type_used[type_idx]) continue;
         var allocator_field = false;
         var io_field = false;
@@ -277,6 +284,7 @@ fn writeFieldDot(model_ptr: *Model, io: Io, path: []const u8) !void {
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     defer seen.deinit(gpa);
     for (model_ptr.field_accesses.items) |access| {
+        if (model_ptr.types.items[access.type_id].isTestOnly()) continue;
         const key = try gpa.print("{d}:{d}:{d}:{d}", .{
             access.fn_idx,
             access.type_id,
@@ -308,7 +316,6 @@ fn writeFieldDot(model_ptr: *Model, io: Io, path: []const u8) !void {
     }
 
     try w.writeAll("}\n");
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = aw.written() });
 }
 
 fn lessDebt(model_ptr: *Model, a: u32, b: u32) bool {
@@ -715,7 +722,16 @@ fn writeHtml(
             var io_types: u32 = 0;
             var pointer_types: u32 = 0;
             var no_deinit: u32 = 0;
+            var visible_types: usize = 0;
+            var visible_fields: usize = 0;
+            var visible_accesses: usize = 0;
+            for (model_ptr.field_accesses.items) |access| {
+                if (!model_ptr.types.items[access.type_id].isTestOnly()) visible_accesses += 1;
+            }
             for (model_ptr.types.items) |t| {
+                if (t.isTestOnly()) continue;
+                visible_types += 1;
+                visible_fields += t.fields.items.len;
                 var has_alloc_field = false;
                 var has_io_field = false;
                 var has_pointer = false;
@@ -734,9 +750,9 @@ fn writeHtml(
             try w.writeAll("<section><h2>Object ownership &amp; field access</h2>\n");
             try w.writeAll("<p class=\"muted\">Field access is resolved through <code>self</code>, typed parameters/locals, and nested fields. Ownership markers are signals, not verification: allocator/Io fields, pointer/slice fields, and init/deinit candidates.</p>\n");
             try w.writeAll("<div class=\"cards\">\n");
-            try card(w, "Types", model_ptr.types.items.len, false, false);
-            try card(w, "Fields", model_ptr.fields.items.len, false, false);
-            try card(w, "Field accesses", model_ptr.field_accesses.items.len, false, false);
+            try card(w, "Types", visible_types, false, false);
+            try card(w, "Fields", visible_fields, false, false);
+            try card(w, "Field accesses", visible_accesses, false, false);
             try card(w, "Allocator types", allocator_types, false, false);
             try card(w, "Io types", io_types, false, false);
             try card(w, "No deinit", no_deinit, false, true);
@@ -747,6 +763,7 @@ fn writeHtml(
                 try w.writeAll("<h3>Ownership signals</h3><p class=\"muted\">Types with an allocator/Io field but no detected <code>deinit</code>/<code>destroy</code>/<code>free</code> method.</p><div class=\"chain\">\n");
                 var shown_signals: u32 = 0;
                 for (model_ptr.types.items) |t| {
+                    if (t.isTestOnly()) continue;
                     if (shown_signals >= 30) break;
                     var has_alloc_field = false;
                     var has_io_field = false;
@@ -769,6 +786,7 @@ fn writeHtml(
             // Type table.
             try w.writeAll("<h3>Types</h3><div class=\"table-wrap\"><table><thead><tr><th>Type</th><th>Location</th><th data-sort=\"num\">Fields</th><th data-sort=\"num\">Reads</th><th data-sort=\"num\">Writes</th><th>Lifecycle</th></tr></thead><tbody>\n");
             for (model_ptr.types.items) |t| {
+                if (t.isTestOnly()) continue;
                 var reads: u32 = 0;
                 var writes: u32 = 0;
                 var has_alloc_field = false;
@@ -804,6 +822,9 @@ fn writeHtml(
             var field_shown: usize = 0;
             for (field_order) |field_id| {
                 const field = model_ptr.fields.items[field_id];
+                if (model_ptr.files.items[field.file].type_names.get(field.container)) |tid| {
+                    if (model_ptr.types.items[tid].isTestOnly()) continue;
+                }
                 if (field.reads + field.writes == 0) break;
                 if (field_shown >= 100) break;
                 field_shown += 1;
@@ -2028,4 +2049,72 @@ fn embedSvg(w: *std.Io.Writer, io: Io, path: []const u8) !void {
     if (mem.find(u8, data, "<svg")) |idx| start = idx;
     const end = mem.findLast(u8, data, "</svg>") orelse return;
     try w.writeAll(data[start .. end + 6]);
+}
+
+test "report excludes test-only types from field dot and ownership cards" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var m = Model{ .gpa = alloc, .root = ".", .title = "test", .settings = .{} };
+    _ = try m.addFile("src/a.zig", "");
+    try m.types.append(alloc, .{ .name = "FakeTransport", .file = 0, .line = 1, .test_refs = 1 });
+    try m.types.append(alloc, .{ .name = "Widget", .file = 0, .line = 5 });
+    try m.fields.append(alloc, .{ .name = "url", .type_text = "[]u8", .container = "FakeTransport", .file = 0, .line = 2, .reads = 1 });
+    try m.fields.append(alloc, .{ .name = "count", .type_text = "u32", .container = "Widget", .file = 0, .line = 6, .reads = 1 });
+    try m.types.items[0].fields.append(alloc, 0);
+    try m.types.items[1].fields.append(alloc, 1);
+    try m.files.items[0].type_names.put(alloc, "FakeTransport", 0);
+    try m.files.items[0].type_names.put(alloc, "Widget", 1);
+    try m.fns.append(alloc, .{
+        .name = "fakeSend",
+        .parent = "FakeTransport",
+        .file = 0,
+        .line = 3,
+        .end_line = 4,
+        .start = 10,
+        .end = 40,
+        .params = 1,
+        .complexity = 1,
+        .nesting = 0,
+        .loc = 2,
+        .is_pub = false,
+        .has_doc = false,
+    });
+    try m.fns.append(alloc, .{
+        .name = "prodUse",
+        .file = 0,
+        .line = 7,
+        .end_line = 9,
+        .start = 50,
+        .end = 90,
+        .params = 0,
+        .complexity = 1,
+        .nesting = 0,
+        .loc = 3,
+        .is_pub = true,
+        .has_doc = false,
+    });
+    try m.field_accesses.append(alloc, .{ .fn_idx = 0, .type_id = 0, .field_id = 0, .line = 3, .kind = .read });
+    try m.field_accesses.append(alloc, .{ .fn_idx = 1, .type_id = 1, .field_id = 1, .line = 8, .kind = .read });
+
+    var dot_aw = std.Io.Writer.Allocating.init(alloc);
+    defer dot_aw.deinit();
+    try buildFieldDot(&m, &dot_aw.writer);
+    const dot = dot_aw.written();
+    try std.testing.expect(mem.find(u8, dot, "FakeTransport") == null);
+    try std.testing.expect(mem.find(u8, dot, "fakeSend") == null);
+    try std.testing.expect(mem.find(u8, dot, "ty0 [") == null);
+    try std.testing.expect(mem.find(u8, dot, "prodUse") != null);
+    try std.testing.expect(mem.find(u8, dot, "ty1") != null);
+
+    var html_aw = std.Io.Writer.Allocating.init(alloc);
+    defer html_aw.deinit();
+    try writeHtml(&m, std.testing.io, &html_aw.writer, "", "", false, false, false, "{}", null);
+    const html = html_aw.written();
+    try std.testing.expect(mem.find(u8, html, "FakeTransport") == null);
+    try std.testing.expect(mem.find(u8, html, ">Widget<") != null);
+    try std.testing.expect(mem.find(u8, html, "<b>1</b><span>Types</span>") != null);
+    try std.testing.expect(mem.find(u8, html, "<b>1</b><span>Fields</span>") != null);
+    try std.testing.expect(mem.find(u8, html, "<b>1</b><span>Field accesses</span>") != null);
 }
