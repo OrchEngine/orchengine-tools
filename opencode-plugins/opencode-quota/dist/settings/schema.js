@@ -5,7 +5,7 @@
  */
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
-import { getNodeValue } from "jsonc-parser";
+import { getNodeValue } from "../../node_modules/jsonc-parser/lib/esm/main.js";
 import { ALL_PROVIDERS, isQuotaWindow } from "../core/windows.js";
 import { isRecord } from "../lib/json-guards.js";
 import { normalizeQuotaProviderId, QUOTA_PROVIDER_CATALOG } from "../lib/provider-metadata.js";

@@ -6,7 +6,7 @@
 import { unwatchFile, watch, watchFile } from "node:fs";
 import { chmod, lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { applyEdits, createScanner, findNodeAtLocation, modify, parseTree, printParseErrorCode, } from "jsonc-parser";
+import { applyEdits, createScanner, findNodeAtLocation, modify, parseTree, printParseErrorCode, } from "../../node_modules/jsonc-parser/lib/esm/main.js";
 import { configWriteTargetsEqual, NEW_CONFIG_DIRECTORY_MODE, NEW_CONFIG_FILE_MODE, resolveConfigWriteTarget, writeResolvedConfigText, } from "../lib/config-write-target.js";
 import { LockLostError, withFileLock } from "../lib/file-lock.js";
 import { getOpencodeRuntimeDirs } from "../lib/opencode-runtime-paths.js";
