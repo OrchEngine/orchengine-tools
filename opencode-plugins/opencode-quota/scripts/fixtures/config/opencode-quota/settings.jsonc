@@ -1,0 +1,45 @@
+{
+  // Fixture quota settings for quota-verify-features. Comments and the trailing
+  // comma after the custom list prove JSONC parsing; every value is inert.
+  "version": 6,
+  "toast": { "seconds": 7 },
+  "providers": {
+    "off": [],
+    "pricing": { "source": "bundled" },
+    "custom": [
+      {
+        "id": "fixture-local",
+        "providerId": "fixture-local",
+        "label": "Fixture Local",
+        "mode": "local-estimate",
+        "windows": [
+          { "id": "daily-calls", "label": "Daily calls", "type": "utc-day", "requestLimit": 100 },
+          { "id": "daily", "label": "Daily", "type": "utc-day", "requestLimit": 1000 }
+        ]
+      },
+      {
+        "id": "fixture-remote",
+        "providerId": "fixture-remote",
+        "label": "Fixture Remote",
+        "mode": "remote-api",
+        "url": "https://fixture.invalid/quota",
+        "format": "json-v1",
+        "apiKeyEnv": "FIXTURE_CUSTOM_API_KEY",
+        "adapter": {
+          "mappings": [
+            {
+              "resultType": "quota",
+              "name": "Daily remaining",
+              "resetTime": { "path": ["resetAt"], "encoding": "iso-8601" },
+              "metric": {
+                "type": "percentage",
+                "percentage": { "path": ["remainingPercent"] },
+                "meaning": "remaining"
+              }
+            }
+          ]
+        }
+      },
+    ],
+  },
+}

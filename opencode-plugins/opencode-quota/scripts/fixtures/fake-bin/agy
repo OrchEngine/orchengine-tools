@@ -1,0 +1,4 @@
+#!/bin/sh
+# Fixture agy binary: records invocations (refresh runs `agy models`), does nothing else.
+printf '%s\n' "$*" >> "${FAKE_STATE_DIR:?FAKE_STATE_DIR unset}/agy-args.log"
+exit 0

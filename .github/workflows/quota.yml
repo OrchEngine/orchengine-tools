@@ -1,0 +1,129 @@
+name: OpenCode Quota
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/quota.yml"
+      - "opencode-plugins/opencode-quota/**"
+      - "opencode-plugins/opencode-quota-rune/**"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/quota.yml"
+      - "opencode-plugins/opencode-quota/**"
+      - "opencode-plugins/opencode-quota-rune/**"
+  schedule:
+    - cron: "17 17 * * 4"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quota-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && 'update' || github.ref }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    defaults:
+      run:
+        working-directory: opencode-plugins/opencode-quota
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "26.15.0"
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.5"
+      - name: Install sandbox
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap rsync
+      - name: Resolve dependency candidate
+        id: resolve
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        run: |
+          node scripts/update-dependencies.mjs
+          if ! git diff --quiet -- package.json package-lock.json; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify and build quota
+        env:
+          HAS_UPDATE: ${{ steps.resolve.outputs.changed }}
+        run: |
+          if [[ "$HAS_UPDATE" == true ]]; then
+            bash scripts/verify.sh "$RUNNER_TEMP/quota-dist"
+          else
+            bash scripts/verify.sh
+          fi
+      - name: Package verified changes
+        if: steps.resolve.outputs.changed == 'true'
+        run: |
+          rsync -a --delete -- "$RUNNER_TEMP/quota-dist/" dist/
+          git add -A -- package.json package-lock.json dist/
+          git diff --cached --binary --no-ext-diff --no-textconv -- package.json package-lock.json dist/ \
+            > "$RUNNER_TEMP/quota.patch"
+          test -s "$RUNNER_TEMP/quota.patch"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload
+        if: steps.resolve.outputs.changed == 'true'
+        with:
+          name: quota-dependencies-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/quota.patch
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: verify
+    if: >-
+      needs.verify.outputs.artifact-id != '' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.verify.outputs.artifact-id }}
+          path: ${{ runner.temp }}/verified-quota
+      - name: Open dependency pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh auth setup-git
+          main=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          if [[ "$main" != "$GITHUB_SHA" ]]; then
+            echo "::notice::Main has advanced since verification; skipping this proposal."
+            exit 0
+          fi
+          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --limit 1000 \
+            --json headRefName,isCrossRepository,url \
+            --jq '.[] | select(.isCrossRepository == false and (.headRefName | startswith("automation/quota-dependencies-"))) | .url')
+          if [[ -n "$existing" ]]; then
+            echo "Open quota dependency PR: $existing"
+            exit 0
+          fi
+          quota=opencode-plugins/opencode-quota
+          git apply --cached \
+            --include="$quota/package.json" \
+            --include="$quota/package-lock.json" \
+            --include="$quota/dist/**" \
+            "$RUNNER_TEMP/verified-quota/quota.patch"
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "chore(quota): update npm dependencies"
+          branch="automation/quota-dependencies-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+            --title "chore(quota): update npm dependencies" \
+            --body "This dependency update passed the npm integrity, signature and advisory checks, the quota build, and the sandboxed quota and Rune fixtures in [this workflow run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT)."

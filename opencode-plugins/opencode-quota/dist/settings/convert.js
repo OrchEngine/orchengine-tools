@@ -8,7 +8,7 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { parse } from "../../node_modules/jsonc-parser/lib/esm/main.js";
+import { parse } from "jsonc-parser";
 import { isRecord } from "../lib/json-guards.js";
 import { checkSetting, PROVIDER_IDS, SETTINGS_SCHEMA, settingsFrom, } from "./schema.js";
 const SIDECAR_NAMES = ["quota-toast.jsonc", "quota-toast.json"];

@@ -170,7 +170,7 @@ export interface GoogleAgyQuotaBucket {
     resetTimeIso?: string;
     remainingAmount?: string;
     accountEmail?: string;
-    sourceKey: GoogleAgyAuthSourceKey;
+    sourceKey: GoogleAgyAuthSourceKey | "agy-cli";
 }
 export interface QuotaError {
     success: false;

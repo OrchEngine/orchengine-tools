@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { agyCompanion } from "./google-companion-credentials.js";
 import { createGoogleTokenCache } from "./google-token-cache.js";
-import { nonEmptyString } from "./json-guards.js";
+import { isRecord, nonEmptyString } from "./json-guards.js";
 export const AGY_AUTH_KEYS = [
     "google",
     "google-agy",
@@ -66,7 +66,7 @@ export function compareAgyBuckets(left, right) {
         (left.bucketId ?? "").localeCompare(right.bucketId ?? ""));
 }
 function toAgyBucket(bucket, family, account) {
-    if (!bucket || typeof bucket !== "object" || bucket.disabled)
+    if (!isRecord(bucket) || bucket.disabled)
         return undefined;
     const window = normalizeWindow(bucket.window);
     const remainingFraction = bucket.remainingFraction;
@@ -94,7 +94,7 @@ function toAgyBucket(bucket, family, account) {
  * Rows of the grouped summary, or of the top-level buckets when no group has a
  * usable row. Duplicate rows keep the most constrained one.
  */
-function toAgyBuckets(response, account) {
+export function toAgyBuckets(response, account) {
     const rows = [];
     const addRows = (buckets, family) => {
         if (!family || !Array.isArray(buckets))
@@ -105,9 +105,10 @@ function toAgyBuckets(response, account) {
                 rows.push(row);
         }
     };
-    if (response && typeof response === "object") {
+    if (isRecord(response)) {
         for (const group of Array.isArray(response.groups) ? response.groups : []) {
-            addRows(group?.buckets, normalizeFamily(group?.displayName));
+            if (isRecord(group))
+                addRows(group.buckets, normalizeFamily(group.displayName));
         }
         if (rows.length === 0) {
             addRows(response.buckets, normalizeFamily(response.description) ?? "Quota Summary");

@@ -1,0 +1,9 @@
+{
+  // Fixture OpenCode config for quota verification. Provider ids only; no keys, no endpoints.
+  "provider": {
+    "google-agy": {},
+    "openrouter": {},
+    "fixture-local": {},
+    "fixture-remote": {}
+  }
+}

@@ -5,17 +5,58 @@ plugin in ../opencode-quota/. The server plugin keeps doing provider
 checks, pricing, and the AGY CLI credential patch; this Psychoscript
 (CommonJS) window plugin only renders:
 
-- a side-region Quota panel (ctx.AddPanel): providers sorted by
-  lowest percent remaining, metric + reset time per window, Refresh button
+- a side-region Quota panel (ctx.AddPanel): percent rows sorted by
+  lowest percent remaining, then value rows (balances, usage, flags),
+  partial/error/unavailable provider lines, metric + fetched age +
+  reset time per row, and a Refresh button
 - a composer pill (ctx.AddComposerPill) showing the lowest quota,
   opening the same panel content as its menu
-- palette/slash commands: Quota: Toggle panel (/quota), Quota: Refresh
+- palette/slash commands: Quota: Toggle panel (/quota), and
+  Quota: Refresh from providers (or Quota: Reload cache on hosts
+  without the RPC service)
 
-Data path: on open, after each assistant turn, and on Refresh it spawns
-the vendored plugin CLI (bun, dist/bin/opencode-quota.js show --json,
-last-known snapshot) via the Process service, caches the parsed snapshot
-in the plugin Store, and redraws via signal. Bun is resolved by probing
-mise installs, then bun on PATH.
+Data path (primary): the server plugin RPC via `Server.RpcAsync`
+(contract 1.15+; `POST /api/rpc/slkiser.opencode-quota/<method>`):
+
+- automatic loads call `snapshot` (last known rows, instantly; the
+  server starts a background provider check when one is due and pushes
+  the result on the RPC `changed` event, which this plugin follows)
+- the Refresh button / command calls `refresh` with
+  `{ reason: "manual" }`, which asks every provider for fresh quota now
+  and returns the new snapshot
+
+This is a genuine provider refresh: unlike the CLI below, the manual
+RPC bypasses the store's poll intervals and waits for the checks.
+
+Data path (fallback): when the host has no `RpcAsync` (contract < 1.15)
+or the server plugin is not loaded for the folder, it spawns the
+vendored plugin CLI (`bun dist/bin/opencode-quota.js show --json`) via
+the Process service. That command only reads the last known snapshot
+file — it never asks a provider. The button is then labelled
+"Reload cache", the panel says "Cached snapshot from disk (not a
+provider check)", and the RPC failure reason is shown.
+
+Freshness: the panel header and each row show when providers last
+fetched/answered (`okAtMs` over RPC, `fetchedAt` in the CLI export),
+never the time this plugin re-read a snapshot. The re-read time is
+shown separately, labelled "reloaded". Partial providers (some rows
+plus an error) keep their rows and show the error; value rows without
+a percent are shown after the percent rows instead of dropped.
+
+Automatic loads are throttled to one per minute (manual presses are
+single-flight but always allowed), so a failing backend cannot spin a
+render → load → render retry loop. A failed RPC does not suppress
+later automatic retries: each automatic attempt tries RPC first (at
+most once per minute) and falls back to cache for that attempt; the
+button stays labelled "Reload cache" until an RPC call succeeds.
+
+Bun is resolved by probing mise installs, then bun on PATH.
+
+Cache: the last snapshot is kept in the plugin Store (RPC snapshots
+are trimmed to provider rows and times) and redrawn via signal. The
+Store is treated as an optional cache only: if it is unavailable or
+its shape differs, setup and rendering continue with an in-memory
+snapshot instead of blocking.
 
 Install: the repo dir is symlinked to
 ~/.local/share/rune-opencode/plugins/opencode-quota-rune. First run asks
@@ -23,5 +64,10 @@ the Rune trust prompt (plugin can run programs via Process). Titlebar
 pill (AddTitlebarItem) is intentionally omitted in v1.
 
 Requires the vendored plugin at the absolute path in init.js
-(~/Projects/orchengine-tools/opencode-plugins/opencode-quota) with
-node_modules installed there (npm install --legacy-peer-deps).
+(~/Projects/orchengine-tools/opencode-plugins/opencode-quota) for the
+CLI fallback, with dependencies installed there from the verified lockfile
+(`npm ci --ignore-scripts` in ../opencode-quota). The RPC path needs the
+server plugin loaded in OpenCode for the current folder.
+
+Tests: `node tests/fixture-harness.js` runs the plugin against stubbed
+Rune host services and fixture RPC/CLI payloads.

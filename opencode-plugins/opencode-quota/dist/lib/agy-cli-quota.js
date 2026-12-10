@@ -1,41 +1,42 @@
+/**
+ * Local patch (port of `patches/lib-agy-cli-quota.js.patch`, which added
+ * `dist/lib/agy-cli-quota.js` to the vendored upstream build): quota for the
+ * Antigravity CLI (`agy`) login, whose credential lives in the desktop secret
+ * service (`secret-tool lookup service gemini username antigravity`) rather
+ * than in OpenCode's auth store. Upstream base: slkiser/opencode-quota
+ * v6.3.0 (commit 9e1b654c68b90b9f5760c7207086ee49fc368f8a); MIT, see LICENSE.
+ */
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { AGY_FLAVOR, compareAgyBuckets } from "./google-agy.js";
-import { failureFacts, requestJson } from "./http.js";
-import { nonEmptyString } from "./json-guards.js";
-import { deriveResolvedAuthIdentity } from "./resolved-auth-identity.js";
 import { fetchError } from "../providers/contract.js";
-
+import { AGY_FLAVOR, toAgyBuckets } from "./google-agy.js";
+import { failureFacts, requestJson } from "./http.js";
+import { isRecord, nonEmptyString } from "./json-guards.js";
+import { deriveResolvedAuthIdentity } from "./resolved-auth-identity.js";
 const execFileAsync = promisify(execFile);
 const TOKEN_EXPIRY_SKEW_MS = 2 * 60_000;
 const QUOTA_TIMEOUT_MS = 6_000;
 const AGY_REFRESH_TIMEOUT_MS = 15_000;
-
 function resolveAgyBinary() {
     const localBin = join(homedir(), ".local", "bin", "agy");
     return existsSync(localBin) ? localBin : "agy";
 }
-
 export async function readAgyCliCredential() {
     try {
-        const { stdout } = await execFileAsync(
-            "secret-tool",
-            ["lookup", "service", "gemini", "username", "antigravity"],
-            { timeout: 3000 },
-        );
+        const { stdout } = await execFileAsync("secret-tool", ["lookup", "service", "gemini", "username", "antigravity"], { timeout: 3000 });
         const parsed = JSON.parse(stdout.trim());
-        const token = parsed?.token;
-        if (!token || typeof token !== "object")
+        const token = isRecord(parsed) ? parsed.token : undefined;
+        if (!isRecord(token))
             return null;
         const accessToken = nonEmptyString(token.access_token);
         const refreshToken = nonEmptyString(token.refresh_token);
         if (!accessToken && !refreshToken)
             return null;
         const expiryMs = Date.parse(nonEmptyString(token.expiry) ?? "");
-        const email = nonEmptyString(parsed.id_token_email);
+        const email = isRecord(parsed) ? nonEmptyString(parsed.id_token_email) : undefined;
         return {
             accessToken,
             refreshToken,
@@ -47,11 +48,9 @@ export async function readAgyCliCredential() {
         return null;
     }
 }
-
 export async function hasAgyCliAuth() {
     return (await readAgyCliCredential()) !== null;
 }
-
 export async function getAgyCliIdentity() {
     const cred = await readAgyCliCredential();
     if (!cred)
@@ -67,7 +66,6 @@ export async function getAgyCliIdentity() {
         qualifiers: ["agy-cli"],
     });
 }
-
 async function refreshViaAgyCli() {
     try {
         await execFileAsync(resolveAgyBinary(), ["models"], { timeout: AGY_REFRESH_TIMEOUT_MS });
@@ -77,7 +75,6 @@ async function refreshViaAgyCli() {
         return null;
     }
 }
-
 async function requestAgyQuota(accessToken, timeoutMs) {
     return requestJson(AGY_FLAVOR.quotaUrl, {
         method: "POST",
@@ -91,7 +88,6 @@ async function requestAgyQuota(accessToken, timeoutMs) {
         timeoutMs: timeoutMs ?? QUOTA_TIMEOUT_MS,
     });
 }
-
 export async function fetchAgyCliAccount(cred, toRow, requestTimeoutMs) {
     const accountName = cred.email ? `Google AGY (${cred.email})` : "Google AGY (CLI)";
     let activeCred = cred;
@@ -113,7 +109,9 @@ export async function fetchAgyCliAccount(cred, toRow, requestTimeoutMs) {
         }
     }
     let reply = await requestAgyQuota(activeCred.accessToken, requestTimeoutMs);
-    if (!reply.ok && reply.failure.kind === "http" && (reply.failure.status === 401 || reply.failure.status === 403)) {
+    if (!reply.ok &&
+        reply.failure.kind === "http" &&
+        (reply.failure.status === 401 || reply.failure.status === 403)) {
         const refreshed = await refreshViaAgyCli();
         if (refreshed?.accessToken) {
             activeCred = refreshed;
@@ -138,10 +136,10 @@ export async function fetchAgyCliAccount(cred, toRow, requestTimeoutMs) {
         };
     }
     try {
-        const buckets = AGY_FLAVOR.toBuckets(reply.json, {
+        const buckets = toAgyBuckets(reply.json, {
             sourceKey: "agy-cli",
-            ...(activeCred.email ? { email: activeCred.email } : {}),
-        }).sort(compareAgyBuckets);
+            email: activeCred.email,
+        });
         const rows = buckets.flatMap((bucket) => toRow(bucket) ?? []);
         return {
             name: accountName,
@@ -159,3 +157,4 @@ export async function fetchAgyCliAccount(cred, toRow, requestTimeoutMs) {
         };
     }
 }
+//# sourceMappingURL=agy-cli-quota.js.map

@@ -1,4 +1,4 @@
-import { fetchAgyCliAccount, getAgyCliIdentity, hasAgyCliAuth, readAgyCliCredential } from "../lib/agy-cli-quota.js";
+import { fetchAgyCliAccount, getAgyCliIdentity, hasAgyCliAuth, readAgyCliCredential, } from "../lib/agy-cli-quota.js";
 import { AGY_AUTH_KEYS, AGY_FLAVOR, compareAgyBuckets } from "../lib/google-agy.js";
 import { parseProviderModelRef } from "../lib/provider-model-matching.js";
 import { composeResolvedAuthIdentities } from "../lib/resolved-auth-identity.js";
@@ -52,9 +52,14 @@ export const googleAgyProvider = {
     id: "google-agy",
     cachePolicy: {
         kind: "resolved-auth",
-        resolveIdentity: async (ctx) => {
+        resolveIdentity: async (ctx, cacheContext) => {
+            // googleCachePolicy always returns the resolved-auth variant; the guard
+            // only narrows the union for the type checker (the JS patch called it
+            // directly).
             const [baseId, cliId] = await Promise.all([
-                baseCachePolicy.resolveIdentity(ctx),
+                baseCachePolicy.kind === "resolved-auth"
+                    ? baseCachePolicy.resolveIdentity(ctx, cacheContext)
+                    : Promise.resolve(null),
                 getAgyCliIdentity(),
             ]);
             if (baseId && cliId) {

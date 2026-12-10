@@ -16,7 +16,7 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { parse } from "../../node_modules/jsonc-parser/lib/esm/main.js";
+import { parse } from "jsonc-parser";
 import { isRecord } from "./json-guards.js";
 import { getOpencodeRuntimeDirs } from "./opencode-runtime-paths.js";
 const configReadScope = new AsyncLocalStorage();
