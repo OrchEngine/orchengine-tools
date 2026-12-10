@@ -6,10 +6,13 @@
 # signatures check, and FUNCTIONAL verification of the staging plugin CLI
 # (status/show exercise settings load, providers, the AGY CLI credential
 # patch, and custom local providers). Aborts without touching the vendored
-# tree on any gate failure. Never pushes or merges. Set
-# QUOTA_UPDATE_APPLY=1 to apply a verified update to the vendored branch,
-# and QUOTA_SYNC_LIVE=1 to also sync the live ~/.config copy afterwards
-# (with backup, rollback, and functional re-verification).
+# tree on any gate failure. Never pushes or merges except: with
+# QUOTA_PUSH_MAIN=1 (and QUOTA_UPDATE_APPLY=1, main checkout only) it
+# fast-forward pushes the two update commits to origin main and
+# re-verifies live afterwards; on failure it reverts its own commits and
+# pushes the revert. Never force-pushes.
+# QUOTA_SYNC_LIVE=1 additionally syncs a separate ~/.config copy (legacy
+# layout; not used when live loads from this repo path).
 set -u
 set -o pipefail
 PKG=@slkiser/opencode-quota
@@ -106,6 +109,12 @@ grep -qi 'openrouter' $WORK/bin-show.txt || { echo "ABORT: bin show produced no 
 echo "functional verification: OK (settings load, google-agy + AGY CLI credential path, openrouter, custom providers, show rendering)"
 echo "== gates passed =="
 if [ -z "$(printenv QUOTA_UPDATE_APPLY)" ]; then echo "RESULT: check-only OK. $CUR -> $LATEST verified; not applied (set QUOTA_UPDATE_APPLY=1)."; exit 0; fi
+if [ -n "$(printenv QUOTA_PUSH_MAIN)" ]; then
+  [ "$(git branch --show-current)" = "main" ] || { echo "ABORT: QUOTA_PUSH_MAIN requires main branch"; exit 1; }
+  git fetch origin main >/dev/null 2>&1
+  [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || { echo "ABORT: HEAD != origin/main (diverged or unpushed); manual review needed"; exit 1; }
+  echo "push guard: on main at origin/main OK"
+fi
 echo "== applying to vendored branch =="
 rm -rf $HERE/dist
 cp -r $NEW/dist $HERE/dist
@@ -119,6 +128,14 @@ git apply $HERE/patches/*.patch || { echo "ABORT: patch apply failed after prist
 git add opencode-plugins/opencode-quota
 if git diff --cached --quiet -- opencode-plugins/opencode-quota; then echo "patch commit: no changes"; else git -c commit.gpgsign=false commit -q -m "quota: reapply local patches on $LATEST" -- opencode-plugins/opencode-quota || { echo "ABORT: patch commit failed"; exit 1; }; fi
 SYNC_RC=0; if [ -n "$(printenv QUOTA_SYNC_LIVE)" ]; then sync_live; SYNC_RC=$?; else echo "LIVE_SYNC not enabled (QUOTA_SYNC_LIVE unset)"; fi
-echo "RESULT: vendored branch updated $CUR -> $LATEST (local commits only; NOT pushed)"
 if [ $SYNC_RC -ne 0 ]; then echo "RESULT: live sync FAILED (vendored updated, live rolled back)"; exit 1; fi
+if [ -n "$(printenv QUOTA_PUSH_MAIN)" ]; then
+  echo "== pushing main =="
+  git -c credential.helper='!gh auth git-credential' push origin main 2>&1 | tail -n 4
+  timeout 120 $RUNTIME $HERE/dist/bin/opencode-quota.js status > $WORK/post-push-status.txt 2>&1; PP=$?
+  echo "post_push_bin_status_exit:$PP"
+  if [ $PP -ne 0 ] || ! grep -qi 'google-agy' $WORK/post-push-status.txt; then echo "POST-PUSH VERIFY FAILED - reverting update commits"; git revert --no-edit HEAD~1..HEAD >/dev/null 2>&1; echo revert_exit:$?; git -c credential.helper='!gh auth git-credential' push origin main 2>&1 | tail -n 3; echo "RESULT: post-push verification failed; update reverted and pushed"; exit 1; fi
+  echo "post-push verification OK"
+fi
+echo "RESULT: vendored branch updated $CUR -> $LATEST"
 echo "=== done $(date -Is) ==="
