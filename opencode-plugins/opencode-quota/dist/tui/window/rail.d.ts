@@ -2,7 +2,6 @@ import type { JSX } from "@opentui/solid";
 import type { WindowTheme } from "./shell.js";
 /** The longest label of either list: Usage's "This session". */
 export declare const RAIL_LABEL_WIDTH = 12;
-/** An item of the list: what it picks, its label and its element id. */
 export type RailItem<Key extends string> = {
     key: Key;
     label: string;

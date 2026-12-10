@@ -11,7 +11,6 @@ export function keySlug(text) {
         .replace(/[^a-z0-9]+/gu, "_")
         .replace(/^_+|_+$/gu, "");
 }
-/** The common windows: row key, default label and window. */
 export const FIVE_HOUR = { key: "five_hour", label: "5h", window: "five_hour" };
 export const WEEKLY = { key: "weekly", label: "Weekly", window: "week" };
 export const MONTHLY = { key: "monthly", label: "Monthly", window: "month" };
@@ -59,11 +58,9 @@ export function windowRows(windows, method = "remote_api") {
     }
     return rows;
 }
-/** An account with one error and no rows. */
 export function failedAccount(name, message, facts) {
     return { name, rows: [], errors: [fetchError(message, facts)] };
 }
-/** An error with its request's facts, when there are some. */
 export function fetchError(message, facts) {
     return facts ? { message, facts } : { message };
 }

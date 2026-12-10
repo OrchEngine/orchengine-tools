@@ -69,7 +69,6 @@ function parseDeepSeekBalance(payload) {
     }
     return { success: true, rows, parseIssues };
 }
-/** The DeepSeek balance of one API key. */
 async function queryDeepSeekBalance(apiKey, requestTimeoutMs) {
     const reply = await requestJson(DEEPSEEK_BALANCE_URL, {
         method: "GET",

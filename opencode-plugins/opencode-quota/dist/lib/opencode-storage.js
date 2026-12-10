@@ -37,6 +37,7 @@ function mapRowToOpenCodeMessage(row) {
     const reasoning = normalizeNumber(row.tokens_reasoning);
     const cacheRead = normalizeNumber(row.tokens_cache_read);
     const cacheWrite = normalizeNumber(row.tokens_cache_write);
+    const errorType = normalizeString(row.error_type);
     const hasTokens = [input, output, reasoning, cacheRead, cacheWrite].some((value) => value !== undefined);
     return {
         id: row.id,
@@ -52,6 +53,10 @@ function mapRowToOpenCodeMessage(row) {
                 cache: { read: cacheRead ?? 0, write: cacheWrite ?? 0 },
             }
             : undefined,
+        ...(row.has_usage_metadata === undefined
+            ? {}
+            : { hasUsageMetadata: row.has_usage_metadata === 1 }),
+        ...(errorType === undefined ? {} : { errorType }),
         cost: normalizeNumber(row.cost),
         time: {
             created: row.time_created,
@@ -283,6 +288,9 @@ const USAGE_MESSAGE_COLUMNS = [
     `${guardedJsonScalar("$.tokens.reasoning", "message.data")} AS tokens_reasoning`,
     `${guardedJsonScalar("$.tokens.cache.read", "message.data")} AS tokens_cache_read`,
     `${guardedJsonScalar("$.tokens.cache.write", "message.data")} AS tokens_cache_write`,
+    `${guardedJsonScalar("$.time.completed", "message.data")} AS time_completed`,
+    `(CASE WHEN json_valid(message.data) THEN json_type(message.data, '$.tokens') END = 'object') AS has_usage_metadata`,
+    `${guardedJsonScalar("$.error.type", "message.data")} AS error_type`,
 ].join(", ");
 const USAGE_MESSAGE_FILTERS = [
     // Assistant messages, and compactions that recorded usage (a running one has none yet).

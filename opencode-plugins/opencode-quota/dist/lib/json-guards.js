@@ -17,7 +17,6 @@ export function nonEmptyString(value) {
 export function finiteNumber(value) {
     return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
-/** True when every key of `value` is one of `allowed`. */
 export function hasOnlyKeys(value, allowed) {
     const allowedSet = new Set(allowed);
     return Object.keys(value).every((key) => allowedSet.has(key));

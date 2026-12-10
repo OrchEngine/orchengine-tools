@@ -10,7 +10,6 @@ import { type CredentialRow } from "../lib/opencode-auth.js";
 export type ProviderRow = Omit<QuotaRow, "id" | "providerId" | "account"> & {
     key: string;
 };
-/** One error: its words, and the facts of the request that failed when it gave them. */
 export type FetchError = {
     message: string;
     facts?: ErrorFacts;
@@ -36,7 +35,6 @@ export type ProviderFetchResult = {
 };
 /** A row key part from provider text: lower case, `_` for anything else ("Claude/GPT" → "claude_gpt"). */
 export declare function keySlug(text: string): string;
-/** The common windows: row key, default label and window. */
 export declare const FIVE_HOUR: {
     readonly key: "five_hour";
     readonly label: "5h";
@@ -61,8 +59,6 @@ export declare function quotaRow(fields: {
     resetsAt?: string;
     windowStartedAt?: string;
 }): ProviderRow;
-/** One window of a provider reply: the percent left, the counts when it has them, when it resets
- * and when it started. */
 export type WindowValue = {
     percentRemaining: number;
     resetTimeIso?: string;
@@ -73,13 +69,11 @@ export type WindowValue = {
     used?: Amount;
     limit?: Amount;
 };
-/** One window's slot: the row key it takes, the label it shows and the window it is. */
 export type Slot = {
     key: string;
     label: string;
     window: QuotaWindow;
 };
-/** One window of a provider reply: the slot that names it and the value it reported. */
 export type WindowRow = {
     slot: Slot;
     value: WindowValue | undefined;
@@ -87,9 +81,7 @@ export type WindowRow = {
 /** A quota row for each window the provider reported, in the given order. A window the provider
  * reports no quota for has no row: there is nothing to show for it. */
 export declare function windowRows(windows: readonly WindowRow[], method?: ProviderRow["method"]): ProviderRow[];
-/** An account with one error and no rows. */
 export declare function failedAccount(name: string, message: string, facts?: ErrorFacts): AccountResult;
-/** An error with its request's facts, when there are some. */
 export declare function fetchError(message: string, facts?: ErrorFacts): FetchError;
 /** What one login gave: its rows and errors, or null when it had nothing to query. */
 export type LoginFetch = {

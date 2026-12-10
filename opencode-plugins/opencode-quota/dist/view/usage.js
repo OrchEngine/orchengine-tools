@@ -1,7 +1,7 @@
 import { usageRangeLabel } from "../core/usage-ranges.js";
 import { getQuotaProviderDisplayLabel } from "../lib/provider-metadata.js";
 import { columnsOf, padEndColumns, padStartColumns, sliceColumns, truncateColumns, } from "./columns.js";
-import { cacheHit, formatShare, formatTokens, formatUsd, LOW_CACHE_MARK, } from "./format.js";
+import { cacheHit, formatCount, formatShare, formatTokens, formatUsd, LOW_CACHE_MARK, } from "./format.js";
 /** The chart sits beside the total and the providers, like a dashboard, when it gets this much. */
 const BESIDE_CHART_MIN_WIDTH = 32;
 /** The total and the provider list never get wider than this, so their numbers stay close. */
@@ -175,7 +175,6 @@ function metricRole(view, metric, text) {
         return "muted";
     return metric === view.mode ? "value" : "text";
 }
-/** Each metric column's width: its header or its widest number. */
 function metricWidths(view, metrics, rows) {
     return metrics.map((metric) => Math.max(columnsOf(METRIC_HEADERS[metric]), ...rows.map((row) => columnsOf(metricText(view, metric, row)))));
 }
@@ -396,6 +395,7 @@ function totalsLines(view, width) {
         [span("Totals", "heading")],
         ...grid([
             ["Processed tokens", formatTokens(tokens.processed)],
+            ["Requests", formatCount(view.report.totals.requests)],
             ["Cached input", formatTokens(tokens.cachedInput)],
             ["Uncached input", formatTokens(tokens.uncachedInput)],
             ["Output", formatTokens(tokens.output)],
@@ -611,7 +611,6 @@ function breakdownLines(view, fullWidth, maxRows, colored) {
     }
     return { lines, modelLines };
 }
-/** `right` beside `left`, starting at column `rightStart`. */
 function sideBySide(left, right, rightStart) {
     return Array.from({ length: Math.max(left.length, right.length) }, (_, index) => {
         const leftLine = left[index] ?? [];
@@ -624,7 +623,7 @@ function sideBySide(left, right, rightStart) {
 }
 function buildView(report, options, contents) {
     const width = Math.max(0, Math.floor(options.width));
-    if (report.totals.tokens.processed <= 0) {
+    if (report.totals.tokens.processed <= 0 && report.totals.requests <= 0) {
         return { lines: [clip([span("No usage in this range.", "muted")], width)], modelLines: [] };
     }
     const view = {

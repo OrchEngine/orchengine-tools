@@ -73,11 +73,10 @@ export type QuotaProviderCachePolicy = {
     resolveScope?: (ctx: QuotaProviderContext) => Promise<string>;
 };
 export interface QuotaProvider {
-    /** Stable id used by config.enabledProviders */
+    /** Stable id; the `providers.off` setting names providers by it. */
     id: string;
     /** Best-effort availability check (no network if possible) */
     isAvailable: (ctx: QuotaProviderContext) => Promise<boolean>;
-    /** Fetch quota as the row contract. */
     fetch: (ctx: QuotaProviderContext, cacheContext?: QuotaProviderCacheContext) => Promise<ProviderFetchResult>;
     /**
      * Shared-cache safety policy: how the store tells the signed-in accounts apart. Every

@@ -48,7 +48,6 @@ export function roleColor(theme, display, role, percent = 100, paceLevel) {
         ? levelColor(theme, display, percent, paceLevel)
         : fixedColor(theme, choice, "text");
 }
-/** The color of one line segment. */
 export function segmentColor(theme, display, segment) {
     return segment.role === "bar"
         ? levelColor(theme, display, segment.percent ?? 100, segment.paceLevel)

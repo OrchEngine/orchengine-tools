@@ -90,6 +90,18 @@ const OPENAI_AUTH_CACHE_MAX_AGE_MS = 5_000;
 // Not `opencode`: in OpenCode 2 its OAuth entry is the Console login, which
 // authorizes Console APIs, not OpenAI.
 export const OPENAI_AUTH_SOURCE_KEYS = ["openai", "codex", "chatgpt"];
+/** Credits only for an account OpenAI says has them (or unlimited); decimal strings stay exact. */
+function parseCredits(value) {
+    if (!isRecord(value) || (value.has_credits !== true && value.unlimited !== true))
+        return undefined;
+    const balance = value.balance;
+    return {
+        ...(typeof balance === "string" && /^(?:0|[1-9]\d*)(?:\.\d+)?$/u.test(balance)
+            ? { balance }
+            : {}),
+        ...(value.unlimited === true ? { unlimited: true } : {}),
+    };
+}
 /** One row's OpenAI sign-in: `none` for a row that is not an OAuth login or has no token. */
 export function resolveOpenAIOAuth(row) {
     const sourceKey = OPENAI_AUTH_SOURCE_KEYS.find((key) => key === row.integrationId);
@@ -203,10 +215,16 @@ function parseUsageResponse(data) {
     const codeReview = parseWindowValue(data.code_review_rate_limit?.primary_window, observedAtMs);
     if (codeReview)
         windows.codeReview = codeReview;
-    if (Object.keys(windows).length === 0) {
+    const credits = parseCredits(data.credits);
+    if (Object.keys(windows).length === 0 && credits === undefined) {
         return { success: false, error: "No quota data" };
     }
-    return { success: true, label: derivePlanLabel(data.plan_type), windows };
+    return {
+        success: true,
+        label: derivePlanLabel(data.plan_type),
+        windows,
+        ...(credits ? { credits } : {}),
+    };
 }
 export async function queryOpenAIQuota(options) {
     const { auth } = options;

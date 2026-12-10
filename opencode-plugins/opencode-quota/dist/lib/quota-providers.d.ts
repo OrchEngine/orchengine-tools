@@ -142,6 +142,8 @@ interface QuotaProviderDefinitionBase {
     mode: QuotaProviderMode;
     /** Exact OpenCode model ids, without a provider prefix. Omission covers the provider. */
     modelIds?: string[];
+    /** Hard minimum between automatic checks of this definition, in whole milliseconds. */
+    minIntervalMs?: number;
     /**
      * `false` switches the definition off: it is never fetched and its key is never sent. Omission
      * means on. Agents add definitions switched off; only the user switches them on.

@@ -10,5 +10,4 @@ export type RetrieveUserQuotaResponse = {
         modelId?: string;
     }[];
 };
-/** The Google OAuth quota flow of Gemini CLI. */
 export declare const GEMINI_CLI_FLAVOR: GoogleQuotaFlavor<GeminiCliAuthSourceKey, RetrieveUserQuotaResponse, GeminiCliQuotaBucket>;

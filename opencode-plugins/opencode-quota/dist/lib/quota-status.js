@@ -42,7 +42,6 @@ const ROW_LIST_LIMIT = 8;
 const UNPRICED_LIST_LIMIT = 5;
 /** Shown for a path outside the known folders, or with a part this plugin did not name. */
 const CUSTOM_PATH = "(custom path)";
-/** The quota providers' ids. */
 const PROVIDER_IDS = new Set(Object.keys(QUOTA_PROVIDER_CATALOG));
 /** The provider ids OpenCode uses for them ("github-copilot", "codex", …), and theirs. */
 const OPENCODE_PROVIDER_IDS = new Set([
@@ -114,6 +113,7 @@ const KEY_VENDORS = {
     openrouter: { envVars: ["OPENROUTER_API_KEY"] },
     cursor: { envVars: ["CURSOR_API_KEY"] },
     xiaomi: { envVars: ["MIMO_USAGE_COOKIE"] },
+    "anthropic-api": { envVars: ["ANTHROPIC_CONSOLE_COOKIE"] },
 };
 const ORIGINS = {
     slash_command: "/quota_status",
@@ -173,7 +173,6 @@ function joinOrNone(values) {
 function kvSection(id, rows) {
     return { title: `${id}:`, rows };
 }
-/** "1 other detail not shown", "3 other details not shown". */
 function countText(count, one, many) {
     return `${count} ${count === 1 ? one : many}`;
 }
@@ -300,7 +299,6 @@ function issueCodeText(message) {
         return `syntax error on line ${inRange(Number(line), 1, 9999)}`;
     return codeOf(ISSUE_CODES, message) ?? "invalid";
 }
-/** The code of the first pattern the text matches. */
 function codeOf(codes, text) {
     return codes.find(([pattern]) => pattern.test(text))?.[1];
 }
@@ -689,7 +687,6 @@ function listOf(values) {
     const allowed = new Set(values);
     return (value) => (value.split(",").every((item) => allowed.has(item)) ? value : undefined);
 }
-/** The same rule for each named key. */
 function each(rule, ...keys) {
     return Object.fromEntries(keys.map((key) => [key, rule]));
 }
@@ -936,6 +933,7 @@ const DEBUG_DETAILS = {
     "google-gemini-cli": GOOGLE_DETAILS,
     "google-agy": GOOGLE_DETAILS,
     openrouter: {},
+    commandcode: {},
     zai: {},
     zhipu: {},
     deepseek: {},
@@ -964,6 +962,10 @@ const DEBUG_DETAILS = {
         budget_source: oneOf("member_budget", "credit_limit"),
         member_budget_note: oneOf(MEMBER_BUDGET_NOTE),
         auto_reload: bool,
+    },
+    "anthropic-api": {
+        config_state: oneOf("none", "configured", "invalid"),
+        config_source: keySource,
     },
     "quota-providers": {},
 };

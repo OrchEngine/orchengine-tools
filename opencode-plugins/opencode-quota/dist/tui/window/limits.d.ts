@@ -6,9 +6,10 @@
  * All rows share one grid: label │ bar │ percent │ reset │ pace, each column as wide as its
  * widest entry, the percent right-aligned. The bar has your bar shape (the thin ━─ line when bars
  * are off) with the even-use marker ┃ (`core/pace.ts`) when `layout.evenUse` is on, and takes the room the other columns
- * leave, so the grid always spans the window. A provider's line has its name and plan; an error
- * gets its own line under it. Like the window's other tabs, a provider's line starts one column
- * in, its rows and its error three.
+ * leave, so the grid always spans the window. A provider's line has its name, its plan and how
+ * long ago its rows were checked (the tab checks again each time it shows); an error gets its
+ * own line under it. Like the window's other tabs, a provider's line starts one column in, its
+ * rows and its error three.
  *
  * A narrower window first shortens "resets in 2h 30m" to "2h", then the labels, and then puts
  * the reset and the pace on a line under the bar (on two lines when they don't fit together).

@@ -10,7 +10,6 @@ const CONSOLE_METER_KEYS = {
     monthly: "month",
 };
 const OFFSET_ISO_TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-](\d{2}):(\d{2}))$/;
-/** Redact the token, strip control characters, collapse whitespace, cap at 120 characters. */
 function sanitizeMessage(text, accessToken) {
     const redacted = accessToken ? text.replaceAll(accessToken, "[redacted]") : text;
     const sanitized = sanitizeDisplayText(redacted).replace(/\s+/g, " ").trim();
@@ -204,9 +203,9 @@ export async function queryOpenCodeGoConsoleStatus(credential, options = {}) {
         };
     }
     const root = asRecord(reply.json);
-    if (!root)
+    if (reply.json !== null && !root)
         return contractError("console root must be an object");
-    const access = asRecord(root.access);
+    const access = asRecord(root?.access);
     if (!access) {
         return {
             success: false,

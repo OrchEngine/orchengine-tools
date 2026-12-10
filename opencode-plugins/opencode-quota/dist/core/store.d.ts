@@ -1,6 +1,5 @@
 import type { QuotaExportProvider } from "../lib/quota-export-types.js";
-import type { DebugDetail, QuotaError, QuotaRow, QuotaSnapshot, SessionModel } from "./types.js";
-/** One provider fetch, already turned into rows. */
+import type { DebugDetail, ProviderSnapshot, QuotaError, QuotaRow, QuotaSnapshot, SessionModel } from "./types.js";
 export type ProviderFetch = {
     rows: QuotaRow[];
     /**
@@ -21,7 +20,6 @@ export type CheckForExport = {
     error?: QuotaError;
     checkedAtMs: number;
 };
-/** Whose rows a fetch returns. */
 export type ProviderIdentity = {
     /** Changes whenever the rows would differ: another account or other provider settings. */
     key: string;
@@ -33,12 +31,16 @@ export type ProviderIdentity = {
 };
 export type StoreProvider = {
     id: string;
+    /** Independent check slot for definitions sharing the same display provider id. */
+    key?: string;
     /** Registration label, for example "Anthropic". */
     label: string;
-    /** Overrides the source's minimum interval (0 for providers that only read local data). */
+    /** Overrides the source's minimum, including turns (0 for providers reading local data). */
     minIntervalMs?: number;
     identity: () => Promise<ProviderIdentity>;
     fetch: () => Promise<ProviderFetch>;
+    /** Rebuilds export metadata from a saved check without fetching or recording a new check. */
+    restoreExportPart?: (snapshot: ProviderSnapshot) => QuotaExportProvider;
 };
 /** The providers to show and refresh now (enabled and available, in registration order). */
 export type StoreSource = {

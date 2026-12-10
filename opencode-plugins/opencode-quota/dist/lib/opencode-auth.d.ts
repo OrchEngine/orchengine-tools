@@ -149,6 +149,5 @@ export declare function readActiveCredentialRowsCached(params: {
     integrationIds: readonly string[];
     methods?: readonly CredentialMethod[];
 }): Promise<CredentialRow[]>;
-/** Test helper to clear cached logins between test cases. */
 export declare function clearCredentialRowCacheForTests(): void;
 export {};

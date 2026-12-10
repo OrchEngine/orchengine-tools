@@ -7,7 +7,6 @@ export declare function errorKind(error: QuotaError): string;
 /** Local programs named in provider messages, longest names first. */
 export declare const LOCAL_TOOLS: readonly string[];
 export declare function classifyError(message: string, nowMs?: number): QuotaError;
-/** What a failed request says about itself: its code, HTTP status and when to try again. */
 export type ErrorFacts = Pick<QuotaError, "code" | "status" | "retryAtMs">;
 /** The latest retry time a provider's reply may set: a daily quota resets within it. */
 export declare const RETRY_WAIT_MAX_MS: number;

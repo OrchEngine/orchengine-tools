@@ -102,26 +102,6 @@ export async function collectLocalQuotaProviderEstimate(definition, dependencies
     const rows = [];
     for (const { window, requests, resetsAt, windowStartedAt } of counts) {
         const started = windowStartedAt ? { windowStartedAt } : {};
-        // An id ending "-calls" is a count-only window: its row is the day's request count,
-        // with no percent and no bar, and no row at all until the model has been called.
-        // Stock validation still requires requestLimit, so it stays as a fallback only.
-        if (window.id.endsWith("-calls")) {
-            if (requests.length === 0)
-                continue;
-            rows.push({
-                ...customRow({
-                    key: window.id,
-                    name: window.label,
-                    resultType: "usage",
-                    method: "local_estimation",
-                    value: { text: `${requests.length} ${requests.length === 1 ? "call" : "calls"}` },
-                    resetsAt,
-                }),
-                used: requestCount(requests.length),
-                ...started,
-            });
-            continue;
-        }
         rows.push({
             ...customRow({
                 key: window.id,

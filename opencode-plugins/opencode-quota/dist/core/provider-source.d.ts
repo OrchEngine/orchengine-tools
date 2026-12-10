@@ -9,7 +9,6 @@ export type ProviderSourceHost = {
     workspaceRoot: string;
     /** The folder OpenCode runs the session in; see `QuotaProviderContext.locationDirectory`. */
     locationDirectory: string;
-    /** The server settings now. */
     settings: () => LoadedSettings;
     /** The registered providers in display order; `getProviders()` when absent. */
     providers?: () => readonly QuotaProvider[];
@@ -25,9 +24,7 @@ export type ServerSettings = {
     /** Quota gauges through the host's OpenTelemetry MeterProvider. */
     telemetry: boolean;
 };
-/** The start of every row id of the custom definition `definitionId`. */
 export declare function customRowPrefix(definitionId: string): string;
-/** The host's registered providers. */
 export declare function registeredProviders(host: ProviderSourceHost): readonly QuotaProvider[];
 /** What every provider reads from the settings when it checks its quota. */
 export declare function providerContext(host: ProviderSourceHost, loaded?: LoadedSettings, model?: SessionModel): QuotaProviderContext;

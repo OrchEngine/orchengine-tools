@@ -5,6 +5,7 @@ const COMPACT = new Intl.NumberFormat("en-US", {
     minimumSignificantDigits: 3,
     maximumSignificantDigits: 3,
 });
+const COUNT = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
 /** "$1,234.56", "$0.00", and "<$0.01" for an amount above 0 that would show as $0.00. */
 export function formatUsd(usd) {
     const text = USD.format(usd);
@@ -14,6 +15,10 @@ export function formatUsd(usd) {
 export function formatTokens(count) {
     const whole = Math.round(count);
     return whole < 1000 ? String(whole) : COMPACT.format(whole);
+}
+/** A request count shown exactly, with grouped digits rather than token-style compact notation. */
+export function formatCount(count) {
+    return COUNT.format(Math.round(count));
 }
 /** A 0..1 share with one decimal: "92.5%", "5.0%", "100.0%"; "<0.1%" above 0; "0%" for 0. */
 export function formatShare(share) {
@@ -93,6 +98,24 @@ export function formatDuration(ms, style, decimals) {
     if (style === "short")
         parts = parts.slice(0, days ? 2 : 1);
     return parts.join(style === "compact" ? "" : " ");
+}
+/**
+ * How old a provider's rows are, from `okAtMs` (its last good check), for the Limits tabs, where
+ * you can refresh: "checked just now" under a minute (and for a time ahead of `nowMs`), else
+ * "checked 4 min ago", "checked 2 h ago", "checked 3 d ago", rounded down. Undefined before
+ * the provider's first good check.
+ */
+export function checkedAgoText(okAtMs, nowMs) {
+    if (okAtMs === undefined)
+        return undefined;
+    const minutes = Math.floor((nowMs - okAtMs) / 60_000);
+    if (minutes < 1)
+        return "checked just now";
+    if (minutes < 60)
+        return `checked ${minutes} min ago`;
+    if (minutes < 1440)
+        return `checked ${Math.floor(minutes / 60)} h ago`;
+    return `checked ${Math.floor(minutes / 1440)} d ago`;
 }
 /** A time in its largest unit ("28d", "2h", "40m"); "now" for the past. The "percent" reset style uses it. */
 export function largestUnit(ms) {
@@ -203,7 +226,6 @@ export function sessionTokensText(tokens) {
 const LOW_CACHE_MIN_INPUT_TOKENS = 200_000;
 /** A cache hit below this share is low. */
 const LOW_CACHE_HIT_BELOW = 0.5;
-/** Marks a low cache hit. */
 export const LOW_CACHE_MARK = "⚠";
 /**
  * The cache hit of `tokens`; undefined without input tokens, or without cache reads and cache

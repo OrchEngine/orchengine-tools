@@ -92,100 +92,53 @@ function toMicroCents(dollars) {
     return Math.round(dollars * OPENCODE_ZEN_BILLING_UNITS_PER_DOLLAR);
 }
 /**
- * True only for no selector, or a selector made only of known Console keys that does not
- * restrict models: `models`/`vendors` must be string arrays (empty = no filter),
- * `inputPriceAtLeast` filters as soon as it is present, and `includeUnknownPrice` alone
- * does not. Anything else (null, wrong types, unknown keys) counts as a filter.
+ * Current budgets already have their policies resolved by the Console. Select the least
+ * USD left among whole-set caps covering all models; a $0 per-model cap also blocks all
+ * models. Filtered caps, nonzero per-model caps and caps of an unknown `per` do not compete. Missing amounts on an
+ * applicable cap make the binding budget unknown, so the credit-limit fallback applies.
  */
-function ruleSelectorUnfiltered(selector) {
-    if (selector === undefined)
-        return true;
-    const spec = asRecord(selector);
-    if (!spec)
-        return false;
-    const known = new Set(["models", "vendors", "inputPriceAtLeast", "includeUnknownPrice"]);
-    if (Object.keys(spec).some((key) => !known.has(key)))
-        return false;
-    for (const key of ["models", "vendors"]) {
-        const filter = spec[key];
-        if (filter === undefined)
-            continue;
-        if (!Array.isArray(filter) || filter.some((entry) => typeof entry !== "string"))
-            return false;
-        if (filter.length > 0)
-            return false;
-    }
-    if (spec.inputPriceAtLeast !== undefined)
-        return false;
-    return spec.includeUnknownPrice === undefined || typeof spec.includeUnknownPrice === "boolean";
-}
-/**
- * The binding monthly budget from the member detail that `policies/members/{account id}`
- * returns for the signed-in account: the smallest remaining USD among the budgets that
- * provably apply. The reply must name the same account.
- *
- * A budget counts only when its `policyID` matches a policy and its `ruleID` matches a
- * `kind: "budget"`, `period: "month"` rule in it with the same `scope` (`each` per member,
- * `combined` shared over the rule's audience) and `per` (default `set`), whose selector
- * does not restrict models. A `per: "model"` budget has no per-model spend here, so only a
- * $0 limit counts (it blocks every model). One budget that cannot be evaluated could be
- * the binding one, so then none is used; `budgetCount` still tells a member without
- * budgets from one with budgets Zen cannot evaluate.
- */
-function parseMemberBudgets(json, accountId) {
-    const member = asRecord(json);
-    if (!member || member.userID !== accountId)
+function parseMemberBudgets(json) {
+    if (!Array.isArray(json))
         return invalidResponse();
-    if (!Array.isArray(member.budgets) || !Array.isArray(member.policies)) {
-        return invalidResponse();
-    }
     let selected = null;
     let skipped = false;
-    let budgetCount = 0;
-    for (const item of member.budgets) {
+    for (const item of json) {
         const budget = asRecord(item);
         if (!budget)
             return invalidResponse();
-        const { policyID, ruleID, scope } = budget;
-        if (typeof policyID !== "string" || typeof ruleID !== "string")
-            return invalidResponse();
-        if (scope !== "each" && scope !== "combined")
-            return invalidResponse();
-        const per = budget.per ?? "set";
-        if (per !== "set" && per !== "model")
-            return invalidResponse();
-        budgetCount += 1;
+        const { per } = budget;
         const limit = parseBudgetDollars(budget.limitDollars);
         const spent = parseBudgetDollars(budget.spentDollars);
+        if (budget.coverage !== "all")
+            continue;
+        if (per !== "set" && !(per === "model" && limit === 0))
+            continue;
         if (limit === null || spent === null) {
             skipped = true;
             continue;
         }
-        const policy = member.policies.map(asRecord).find((candidate) => candidate?.id === policyID);
-        const rule = Array.isArray(policy?.rules)
-            ? policy.rules.map(asRecord).find((candidate) => candidate?.id === ruleID)
-            : undefined;
-        const applies = rule?.kind === "budget" &&
-            rule.period === "month" &&
-            rule.scope === scope &&
-            (rule.per ?? "set") === per &&
-            ruleSelectorUnfiltered(rule.selector) &&
-            (per === "set" || limit === 0);
-        if (!applies) {
-            skipped = true;
-            continue;
-        }
         if (selected === null || limit - spent < selected.limit - selected.spent) {
-            selected = { limit, spent };
+            const resetMs = typeof budget.resetsAt === "string" ? Date.parse(budget.resetsAt) : NaN;
+            selected = {
+                limit,
+                spent,
+                resetsAtIso: Number.isFinite(resetMs) ? new Date(resetMs).toISOString() : null,
+            };
         }
     }
     if (skipped || selected === null) {
-        return { limitMicroCents: null, spentMicroCents: null, budgetCount };
+        return {
+            limitMicroCents: null,
+            spentMicroCents: null,
+            budgetCount: json.length,
+            resetsAtIso: null,
+        };
     }
     return {
         limitMicroCents: toMicroCents(selected.limit),
         spentMicroCents: toMicroCents(selected.spent),
-        budgetCount,
+        budgetCount: json.length,
+        resetsAtIso: selected.resetsAtIso,
     };
 }
 /** 00:00 UTC on the 1st of the month after `now`. */
@@ -193,8 +146,7 @@ function nextUtcMonthStartIso(now) {
     return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)).toISOString();
 }
 /**
- * The token, org id and account id. The member route puts the trimmed, URL-encoded account id
- * in its path, so both forms are secrets.
+ * The token, org id and account id are kept out of error text in raw and encoded forms.
  */
 function consoleSecrets(credential) {
     const accountId = credential.accountId?.trim();
@@ -206,8 +158,7 @@ function consoleSecrets(credential) {
     ];
 }
 async function fetchConsoleRoute(params) {
-    const path = params.path ?? params.route;
-    const reply = await requestJson(`${consoleBaseUrl(params.credential)}/api/${path}`, {
+    const reply = await requestJson(`${consoleBaseUrl(params.credential)}/api/${params.route}`, {
         method: "GET",
         redirect: "manual",
         headers: consoleHeaders(params.credential),
@@ -254,22 +205,6 @@ async function fetchConsoleRoute(params) {
         return notParsed;
     }
 }
-/** The signed-in account's member budgets; a sign-in without an account id has none to ask for. */
-async function fetchMemberBudget(request) {
-    const accountId = request.credential.accountId?.trim();
-    if (!accountId) {
-        return {
-            success: false,
-            error: "OpenCode Console member budgets unavailable: the Console sign-in has no account id",
-        };
-    }
-    return fetchConsoleRoute({
-        ...request,
-        route: "policies/members",
-        path: `policies/members/${encodeURIComponent(accountId)}`,
-        parse: (json) => parseMemberBudgets(json, accountId),
-    });
-}
 export async function queryOpenCodeZenQuota(credential, options = {}) {
     const request = {
         credential,
@@ -280,7 +215,7 @@ export async function queryOpenCodeZenQuota(credential, options = {}) {
         fetchConsoleRoute({ ...request, route: "billing/status", parse: parseBalance }),
         fetchConsoleRoute({ ...request, route: "billing/account", parse: parseCreditLimit }),
         fetchConsoleRoute({ ...request, route: "billing/auto-recharge", parse: parseAutoRecharge }),
-        fetchMemberBudget(request),
+        fetchConsoleRoute({ ...request, route: "policies/current-budgets", parse: parseMemberBudgets }),
         fetchConsoleRoute({
             ...request,
             route: "usage/cost-by-day",
@@ -294,7 +229,7 @@ export async function queryOpenCodeZenQuota(credential, options = {}) {
     if (!balance.success)
         return balance;
     // Prefer a member budget ($0 included: it blocks). Otherwise (no member budgets, budgets
-    // that cannot all be evaluated, or a failed member route) fall back to the credit limit
+    // that cannot be evaluated, or a failed budget route) fall back to the credit limit
     // plus this month's usage costs.
     let monthlyLimit = creditLimit.success ? creditLimit.data : null;
     let usage = monthlyUsage.success ? monthlyUsage.data : null;
@@ -302,11 +237,11 @@ export async function queryOpenCodeZenQuota(credential, options = {}) {
     let budgetSource = "credit_limit";
     let memberBudgetsSkipped = false;
     if (member.success) {
-        const { limitMicroCents, spentMicroCents, budgetCount } = member.data;
+        const { limitMicroCents, spentMicroCents, budgetCount, resetsAtIso } = member.data;
         if (limitMicroCents !== null && spentMicroCents !== null) {
             monthlyLimit = limitMicroCents / OPENCODE_ZEN_BILLING_UNITS_PER_DOLLAR;
             usage = spentMicroCents;
-            budgetResetIso = nextUtcMonthStartIso(now);
+            budgetResetIso = resetsAtIso ?? nextUtcMonthStartIso(now);
             budgetSource = "member_budget";
         }
         else if (budgetCount > 0) {

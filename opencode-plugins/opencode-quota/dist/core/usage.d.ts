@@ -40,6 +40,8 @@ export type UsageProviderRow = UsageRow & {
     /** OpenCode's provider id, for example "anthropic" or "github-copilot". */
     providerID: string;
     sessions: number;
+    /** This provider's requests, counted like `totals.requests`. */
+    requests: number;
 };
 /** `date` is a local day like "2026-01-31". */
 export type UsageDayRow = UsageRow & {
@@ -74,6 +76,8 @@ export type UsageReport = {
     totals: {
         costUsd: number;
         sessions: number;
+        /** Completed assistant messages with usage metadata, plus usage-bearing compactions. */
+        requests: number;
         tokens: UsageTokens;
         tokensByType: UsageByType;
         costByType: UsageByType;

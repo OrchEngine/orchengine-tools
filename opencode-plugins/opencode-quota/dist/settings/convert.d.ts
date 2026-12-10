@@ -1,5 +1,4 @@
 import { type Settings } from "./schema.js";
-/** A v5 key and its destination in settings.jsonc. */
 export type ConvertedKey = {
     key: string;
     to: string;

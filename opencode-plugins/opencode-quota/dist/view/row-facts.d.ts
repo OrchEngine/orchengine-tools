@@ -1,7 +1,6 @@
 import type { Words } from "../core/types.js";
 import { type Level } from "./format.js";
 import type { Group, VisibleRow } from "./select.js";
-/** How one place shows rows. */
 export type Place = {
     words: Words;
     nowMs: number;
@@ -17,6 +16,8 @@ export type Place = {
      * "58%" in the bare style. "usedWord": "58%", but "42% used", which bare would read as left.
      */
     percent: "number" | "words" | "usedWord";
+    /** Exact Codex count without the repeated unit on compact surfaces. */
+    codexCredits?: "compact";
     /** Reset and pace times in this style, whatever the words (Limits: always "exact"). */
     times?: Words["reset"];
     /** The place draws the even-use mark, so its facts have `evenLeft`. */
@@ -28,7 +29,6 @@ export type Place = {
     pace?: "runsOut" | "fast" | "all";
 };
 export type RowFacts = {
-    /** The row's id, for the lines that show it. */
     id: string;
     name: string;
     /** Its percent left as the row has it, for bars and level colors; undefined without one. */
@@ -66,3 +66,5 @@ export declare function resetAlone(reset: string): string;
 export declare function rowFacts(item: VisibleRow, group: Pick<Group, "rows">, place: Place): RowFacts;
 /** The words for a group's last error ("Sign in again"); undefined when its last check worked. */
 export declare function errorWords(group: Pick<Group, "error" | "name">, nowMs: number): string | undefined;
+/** Retained credit balances stay visible alongside a failed refresh warning. */
+export declare function retainedStatusBalance(row: Pick<RowFacts, "id" | "value"> | undefined, error: string | undefined): string | undefined;

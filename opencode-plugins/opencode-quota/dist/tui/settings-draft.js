@@ -9,7 +9,6 @@
 import { createSignal } from "solid-js";
 import { isRecord } from "../lib/json-guards.js";
 import { CHANGED_SINCE_REVIEW, RECORD_KINDS, UNSET_IS_NOT_DEFAULT } from "../settings/shared.js";
-/** The shape of the settings these rules describe. */
 export function settingsShape(rules) {
     const entries = Object.entries(rules).filter(([key, rule]) => key !== "version" && rule.fileOnly !== true);
     return {
@@ -282,7 +281,6 @@ export function createSettingsDraft(rpc, initialShape) {
         dirty,
         /** How many settings and custom provider switches the draft changes. */
         count,
-        /** The settings the draft changes, by dotted key. */
         changedKeys: () => Object.keys(changes()),
         async load() {
             await readSaved();

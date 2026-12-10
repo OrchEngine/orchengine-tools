@@ -8,14 +8,13 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { parse } from "../../node_modules/jsonc-parser/lib/esm/main.js";
+import { parse } from "jsonc-parser";
 import { isRecord } from "../lib/json-guards.js";
 import { checkSetting, PROVIDER_IDS, SETTINGS_SCHEMA, settingsFrom, } from "./schema.js";
 const SIDECAR_NAMES = ["quota-toast.jsonc", "quota-toast.json"];
 /** v5 applied opencode.json first, so opencode.jsonc won per key. */
 const HOST_FILE_NAMES = ["opencode.json", "opencode.jsonc"];
 const NO_FORMAT_STYLE = "no v6 equivalent: the sidebar shows every row and the collapsed sidebar one per provider";
-/** v5 keys v6 does not keep, and why. */
 const DROPPED = new Map(Object.entries({
     enabled: "v6 has no switch of its own; turn the plugin off in OpenCode's plugin list",
     tuiCommandDisplay: "the TUI shows /quota, /quota_usage and /quota_status in its quota window",
@@ -30,7 +29,7 @@ const DROPPED = new Map(Object.entries({
     "layout.maxWidth": "OpenCode sizes toasts",
     "layout.narrowAt": "OpenCode sizes toasts",
     "layout.tinyAt": "OpenCode sizes toasts",
-    "tuiCompactStatus.maxWidth": "the status line uses the room the footer leaves free",
+    "tuiCompactStatus.maxWidth": "the status line uses the space the footer leaves free",
     alibabaCodingPlanTier: "removed in v4; the alibaba-coding-plan id now belongs to the built-in CLI provider, so a leftover tuning tunes nothing",
     customSources: 'removed in v4; use "providers.custom"',
 }));
@@ -264,7 +263,6 @@ function readV5Values(sources) {
     }
     return { values, dropped, invalid };
 }
-/** Where every valid v5 value goes. */
 function mapV5Values(values) {
     const server = {};
     const converted = [];

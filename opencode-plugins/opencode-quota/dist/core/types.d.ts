@@ -94,7 +94,6 @@ export type ProviderSnapshot = {
      * snapshot holds neither.
      */
     debug?: DebugDetail[];
-    /** This provider's part of the export file. */
     exportPart?: QuotaExportProvider;
 };
 /** A quota window that reset since the last check; each TUI shows it once (by `id`). */

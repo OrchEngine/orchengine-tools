@@ -44,7 +44,13 @@ export declare const QUOTA_PROVIDER_REGISTRATION_SOURCE: readonly [{
     readonly label: "OpenAI";
     readonly runtimeIds: readonly ["openai", "chatgpt", "codex"];
     readonly synonyms: readonly [];
-    readonly rowKeys: readonly ["five_hour", "weekly", "monthly", "code_review", "status"];
+    readonly rowKeys: readonly ["five_hour", "weekly", "monthly", "code_review", "codex_credits", "status"];
+}, {
+    readonly id: "anthropic-api";
+    readonly label: "Claude API";
+    readonly runtimeIds: readonly ["anthropic", "claude-code", "claude-agent"];
+    readonly synonyms: readonly [];
+    readonly rowKeys: readonly ["balance"];
 }, {
     readonly id: "openrouter";
     readonly label: "OpenRouter";
@@ -58,6 +64,16 @@ export declare const QUOTA_PROVIDER_REGISTRATION_SOURCE: readonly [{
     readonly synonyms: readonly ["cursor-acp", "open-cursor", "@rama_nigg/open-cursor"];
     readonly liveLocalUsage: true;
     readonly rowKeys: readonly ["api", "auto_composer"];
+}, {
+    readonly id: "commandcode";
+    readonly label: "Command Code";
+    readonly runtimeIds: readonly ["commandcode"];
+    readonly synonyms: readonly [];
+    readonly rowKeys: readonly ["five_hour", "weekly"];
+    readonly apiKey: {
+        readonly envVars: readonly ["CMD_API_KEY"];
+        readonly providerKeys: readonly ["commandcode"];
+    };
 }, {
     readonly id: "alibaba-coding-plan";
     readonly label: "Alibaba Coding Plan";

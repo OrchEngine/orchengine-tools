@@ -7,7 +7,7 @@
 import { describeError } from "../core/errors.js";
 import { paceOf } from "../core/pace.js";
 import { WINDOWS } from "../core/windows.js";
-import { formatDuration, largestUnit, paceLevel, percentText, rowValueText, } from "./format.js";
+import { amountText, formatDuration, largestUnit, paceLevel, percentText, rowValueText, } from "./format.js";
 function nameOf(item, group, place) {
     const { window } = item.row;
     if (place.names === "label" || !window)
@@ -70,7 +70,15 @@ export function rowFacts(item, group, place) {
     const name = nameOf(item, group, place);
     const percent = row.percentRemaining;
     if (percent === undefined) {
-        return { id: row.id, name, value: rowValueText(row), reset: "", shortReset: "" };
+        const compact = place.codexCredits === "compact" &&
+            row.id === "openai.codex_credits" &&
+            row.type === "balance" &&
+            row.text === undefined &&
+            row.amount?.unit.kind === "count" &&
+            row.amount.unit.unit === "credit"
+            ? amountText({ ...row.amount, unit: { kind: "count", unit: "unit" } })
+            : undefined;
+        return { id: row.id, name, value: compact ?? rowValueText(row), reset: "", shortReset: "" };
     }
     const withWord = place.percent === "words" || (place.percent === "usedWord" && words.percent === "used");
     const times = place.times ?? words.reset;
@@ -103,6 +111,15 @@ export function rowFacts(item, group, place) {
 }
 /** The words for a group's last error ("Sign in again"); undefined when its last check worked. */
 export function errorWords(group, nowMs) {
+    if (group.name === "Claude API" && group.error?.code === "not_configured") {
+        return "Set ANTHROPIC_CONSOLE_ORGANIZATION";
+    }
     return group.error ? describeError(group.error, group.name, nowMs) : undefined;
+}
+/** Retained credit balances stay visible alongside a failed refresh warning. */
+export function retainedStatusBalance(row, error) {
+    return row && ["openai.codex_credits", "anthropic-api.balance"].includes(row.id) && error
+        ? `${row.value} (${error})`
+        : undefined;
 }
 //# sourceMappingURL=row-facts.js.map

@@ -1,5 +1,5 @@
 import { columnsOf, padEndColumns, padStartColumns, sliceColumns } from "../../view/columns.js";
-import { fit } from "../../view/format.js";
+import { checkedAgoText, fit } from "../../view/format.js";
 import { errorWords, rowFacts } from "../../view/row-facts.js";
 import { visibleGroups } from "../../view/select.js";
 import { barSegments, trimEnd, withPaceLevel, } from "../../view/text.js";
@@ -133,12 +133,13 @@ function clipped(line, width) {
     }
     return { id: line.id, segments };
 }
-/** The provider's line: its name and plan. */
-function providerLine(group) {
+/** The provider's line: its name, its plan and `checked` ("checked 4 min ago"), when it has one. */
+function providerLine(group, checked) {
     const indent = { text: HEADING_INDENT, role: "label" };
     const name = { text: group.name, role: "provider", bold: true };
     const account = group.account ? [{ text: `  ${group.account}`, role: "account" }] : [];
-    return { id: group.id, segments: [indent, name, ...account] };
+    const age = checked ? [{ text: `${WIDE_GAP}${checked}`, role: "value" }] : [];
+    return { id: group.id, segments: [indent, name, ...account, ...age] };
 }
 export function limitsLines(input) {
     const { snapshot, display, nowMs, width } = input;
@@ -176,7 +177,8 @@ export function limitsLines(input) {
     const shape = display.layout.bar === "none" ? "line" : display.layout.bar;
     return groups.flatMap((group, index) => {
         const lines = index > 0 ? [{ id: "", segments: [] }] : [];
-        lines.push(providerLine(group));
+        const okAtMs = snapshot.providers.find((provider) => provider.providerId === group.providerId)?.okAtMs;
+        lines.push(providerLine(group, checkedAgoText(okAtMs, nowMs)));
         const error = errorWords(group, nowMs);
         if (error) {
             lines.push({

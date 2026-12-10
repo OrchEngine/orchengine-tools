@@ -1,7 +1,7 @@
 import { columnsOf } from "./columns.js";
 import { barParts, cacheHit, evenUseCell, fit, LOW_CACHE_MARK, percentWord, sessionTokensText, shownEvenLeft, shownPercent, } from "./format.js";
-import { afterPercent, errorWords, joinsPercent, resetAlone, rowFacts, } from "./row-facts.js";
-import { pickRow, visibleGroups, windowFor, } from "./select.js";
+import { afterPercent, errorWords, joinsPercent, resetAlone, retainedStatusBalance, rowFacts, } from "./row-facts.js";
+import { pickRow, statusGroups, visibleGroups, windowFor, } from "./select.js";
 /** `segments` with the row's level by pace on each one that follows the bar color. */
 export function withPaceLevel(segments, paceLevel) {
     if (!paceLevel)
@@ -76,6 +76,7 @@ function alwaysOnPlace(input, percent) {
         nowMs: input.nowMs,
         names: "words",
         percent,
+        codexCredits: "compact",
         evenUse: input.layout.evenUse,
         pace: input.runsOut ? "runsOut" : undefined,
     };
@@ -204,7 +205,7 @@ export function sidebarLines(input) {
     const rowLine = (row) => {
         const { percent } = row;
         if (percent === undefined) {
-            const start = valueRowStart(layout.indent, row.name, layout.labelWidth, barColumn);
+            const start = valueRowStart(layout.indent, row.name, row.id === "openai.codex_credits" ? columnsOf(row.name) : layout.labelWidth, barColumn);
             return {
                 id: row.id,
                 segments: clip([
@@ -336,7 +337,9 @@ const STATUS_LEVELS = ["full", "bar", "reset", "numbers"];
 const STATUS_BAR_WIDTH = 5;
 /** A provider's name on the status line: with its account only when it shows several. */
 function statusName(input, group) {
-    const accounts = input.groups.filter((other) => other.providerId === group.providerId).length;
+    const accounts = new Set(input.groups
+        .filter((other) => other.providerId === group.providerId)
+        .map((other) => other.account)).size;
     return accounts > 1 ? group.title : group.name;
 }
 /**
@@ -350,6 +353,16 @@ function statusSegment(input, group, level) {
     const percent = picked?.percent;
     const name = { text: statusName(input, group), role: "statusName", percent };
     if (!picked || percent === undefined) {
+        const error = errorWords(group, nowMs);
+        if (retainedStatusBalance(picked, error))
+            return {
+                id: group.id,
+                segments: [
+                    name,
+                    { text: ` ${picked.value}`, role: "value" },
+                    { text: ` (${error})`, role: "error" },
+                ],
+            };
         const value = groupState(group, nowMs) ?? { text: picked?.value ?? "", role: "value" };
         return { id: group.providerId, segments: [name, { ...value, text: ` ${value.text}` }] };
     }
@@ -547,7 +560,7 @@ function groupedToastLines(input) {
     const rowLines = (row) => {
         const { percent } = row;
         if (percent === undefined) {
-            const start = valueRowStart(GROUPED_INDENT, row.name, GROUPED_NAME_MAX, barColumn);
+            const start = valueRowStart(GROUPED_INDENT, row.name, row.id === "openai.codex_credits" ? columnsOf(row.name) : GROUPED_NAME_MAX, barColumn);
             const value = { text: row.value, role: "value" };
             return [{ id: row.id, segments: clip([{ text: start, role: "label" }, value], room) }];
         }
@@ -699,8 +712,10 @@ export function sidebarPanel(snapshot, settings, view) {
 }
 /** §4.3: what the status line lays out (`statusLayout`, `bigStatusLine`). */
 export function statusLineInput(snapshot, settings, nowMs) {
+    const input = surfaceInput("statusLine", snapshot, settings, nowMs);
     return {
-        ...surfaceInput("statusLine", snapshot, settings, nowMs),
+        ...input,
+        groups: statusGroups(input.groups, settings.statusLine.window),
         window: settings.statusLine.window,
     };
 }

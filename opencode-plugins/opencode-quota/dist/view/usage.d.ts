@@ -5,8 +5,8 @@
  * `/quota` and the CLI print the same words as plain text (`usageText`).
  *
  * Sections, top to bottom: the total, the providers as a small table, a daily chart (beside
- * the total and the providers when it gets 32 columns there, as tall as they are), totals by
- * token kind, cost (or tokens) by type, the breakdown by model or by day, and the share of
+ * the total and the providers when it gets 32 columns there, as tall as they are), the request
+ * count and token totals, cost (or tokens) by type, the breakdown by model or by day, and the share of
  * tokens without a price. In the TUI the chart fills its width with each day split by provider
  * in the providers' colors, the "by type" bar is a thin line across the view and each breakdown
  * row has a bar of its amount. `modelDetailView` lays out one model of the breakdown. Every line

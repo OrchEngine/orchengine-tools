@@ -3,7 +3,6 @@ import { type Settings, type SettingsIssue, type SettingsPatch } from "./schema.
 export declare function settingsPath(): string;
 export type LoadedSettings = {
     path: string;
-    /** False while settings.jsonc does not exist. */
     exists: boolean;
     settings: Settings;
     issues: SettingsIssue[];
@@ -41,7 +40,6 @@ export type SettingsFileEdit = {
     value: unknown;
 };
 type SettingsEdit = (current: Settings) => SettingsPatch | undefined;
-/** A custom provider switch: on or off, for the definition with this fingerprint. */
 export type CustomSwitch = {
     enabled: boolean;
     fingerprint: string;

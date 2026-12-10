@@ -1,8 +1,8 @@
 /**
  * Words and numbers every quota and usage surface shows: percents, reset times, bars, amounts,
- * money, token counts and shares. Pure functions, shared by the TUI, the Web text and the CLI.
- * Money, token counts and shares are written the way a billing dashboard writes them, always
- * in US English, so the text is the same on every machine.
+ * money, token and request counts and shares. Pure functions, shared by the TUI, the Web text and
+ * the CLI. Money, token counts, request counts and shares are written the way a billing dashboard
+ * writes them, always in US English, so the text is the same on every machine.
  */
 import type { Pace } from "../core/pace.js";
 import type { Amount, QuotaRow, SessionTokens, Words } from "../core/types.js";
@@ -11,6 +11,8 @@ import type { Settings } from "../settings/schema.js";
 export declare function formatUsd(usd: number): string;
 /** Whole below 1,000, then always three significant digits: "950", "12.3K", "8.00M", "13.4B". */
 export declare function formatTokens(count: number): string;
+/** A request count shown exactly, with grouped digits rather than token-style compact notation. */
+export declare function formatCount(count: number): string;
 /** A 0..1 share with one decimal: "92.5%", "5.0%", "100.0%"; "<0.1%" above 0; "0%" for 0. */
 export declare function formatShare(share: number): string;
 /** The words until the server sends its own (docs/v6-build.local.md §5). */
@@ -38,6 +40,13 @@ export type DurationStyle = Exclude<Words["reset"], "percent">;
  * is "1.0d".
  */
 export declare function formatDuration(ms: number, style: DurationStyle, decimals: number): string;
+/**
+ * How old a provider's rows are, from `okAtMs` (its last good check), for the Limits tabs, where
+ * you can refresh: "checked just now" under a minute (and for a time ahead of `nowMs`), else
+ * "checked 4 min ago", "checked 2 h ago", "checked 3 d ago", rounded down. Undefined before
+ * the provider's first good check.
+ */
+export declare function checkedAgoText(okAtMs: number | undefined, nowMs: number): string | undefined;
 /** A time in its largest unit ("28d", "2h", "40m"); "now" for the past. The "percent" reset style uses it. */
 export declare function largestUnit(ms: number): string;
 export type BarShape = Settings["layout"]["bar"];
@@ -79,7 +88,6 @@ export declare function amountText(amount: Amount): string;
 export declare function rowValueText(row: QuotaRow): string;
 /** "12.3K (1.20K) in · 2.10K out", with cached input only when it is non-zero. */
 export declare function sessionTokensText(tokens: SessionTokens): string;
-/** Marks a low cache hit. */
 export declare const LOW_CACHE_MARK = "\u26A0";
 /** A model's input tokens by kind: new input, cache reads and cache writes. */
 export type InputTokens = {

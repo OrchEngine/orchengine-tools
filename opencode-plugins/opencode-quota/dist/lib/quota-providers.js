@@ -128,7 +128,15 @@ export function selectEligibleQuotaProviderDefinitions(params) {
     return runtimeEligible.filter((definition) => definition.providerId === identity.providerId &&
         (definition.modelIds === undefined || definition.modelIds.includes(identity.modelId)));
 }
-const BASE_FIELDS = ["id", "providerId", "label", "mode", "modelIds", "enabled"];
+const BASE_FIELDS = [
+    "id",
+    "providerId",
+    "label",
+    "mode",
+    "modelIds",
+    "enabled",
+    "minIntervalMs",
+];
 const REMOTE_FIELDS = [...BASE_FIELDS, "url", "format", "apiKeyEnv", "adapter"];
 const LOCAL_FIELDS = [...BASE_FIELDS, "windows", "pricingModelMap"];
 /** Every top-level field a definition can have, in either mode. */
@@ -1068,6 +1076,17 @@ export function validateQuotaProviders(value) {
             issues.push({ key: `${providerKey}.enabled`, message: "expected true or false" });
         }
         const switchField = typeof enabled === "boolean" ? { enabled } : {};
+        const minIntervalMs = raw.minIntervalMs;
+        if (hasOwnKey(raw, "minIntervalMs") &&
+            !(typeof minIntervalMs === "number" &&
+                Number.isSafeInteger(minIntervalMs) &&
+                minIntervalMs > 0)) {
+            issues.push({
+                key: `${providerKey}.minIntervalMs`,
+                message: "expected positive whole milliseconds (a safe integer)",
+            });
+        }
+        const intervalField = typeof minIntervalMs === "number" ? { minIntervalMs } : {};
         const modelIdsValid = !hasOwnKey(raw, "modelIds") ||
             (Array.isArray(raw.modelIds) && modelIds?.length === raw.modelIds.length);
         if (mode === "remote-api") {
@@ -1145,6 +1164,7 @@ export function validateQuotaProviders(value) {
                     ...(apiKeyEnv !== undefined ? { apiKeyEnv: apiKeyEnv } : {}),
                     ...(modelIds ? { modelIds } : {}),
                     ...switchField,
+                    ...intervalField,
                 };
                 definitions.push({
                     index,
@@ -1177,6 +1197,7 @@ export function validateQuotaProviders(value) {
                         ...(modelIds ? { modelIds } : {}),
                         ...(pricingModelMap ? { pricingModelMap } : {}),
                         ...switchField,
+                        ...intervalField,
                     },
                 });
             }

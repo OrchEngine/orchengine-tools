@@ -23,7 +23,6 @@ export type SurfaceRows = {
 };
 /** The window a provider shows in the collapsed sidebar and the status line. */
 export type WindowChoice = "lowest" | QuotaWindow;
-/** The part of the settings that picks rows: every surface's section. */
 export type RowSettings = Record<Surface, SurfaceRows>;
 /** A row as a place shows it: `label` is your name for it, or its own; `named` says you named it. */
 export type VisibleRow = {
@@ -31,7 +30,6 @@ export type VisibleRow = {
     label: string;
     named: boolean;
 };
-/** `row` under your name for it in `names`, else its own label. */
 export declare function visibleRow(row: QuotaRow, names: Readonly<Record<string, string>>): VisibleRow;
 /** One provider account on a surface: its title, its rows, and its last error. */
 export type Group = {
@@ -66,3 +64,6 @@ export declare function windowFor(windows: Readonly<Record<string, WindowChoice>
  * least left; else the first row.
  */
 export declare function pickRow(group: Pick<Group, "rows">, choice?: WindowChoice): VisibleRow | undefined;
+/** Keep the independent Codex balance beside the chosen window on the status line.
+ * Rows already carry surface hiding, ordering and custom names. */
+export declare function statusGroups(groups: Group[], windows: Readonly<Record<string, WindowChoice>>): Group[];

@@ -1,5 +1,4 @@
 import { ALL_PROVIDERS } from "../core/windows.js";
-/** `row` under your name for it in `names`, else its own label. */
 export function visibleRow(row, names) {
     const name = names[row.id];
     return { row, label: name ?? row.label, named: name !== undefined };
@@ -92,5 +91,28 @@ export function pickRow(group, choice = "lowest") {
     const candidates = primary.length > 0 ? primary : withPercent;
     const lowest = [...candidates].sort((a, b) => a.row.percentRemaining - b.row.percentRemaining)[0];
     return lowest ?? group.rows[0];
+}
+/** Keep the independent Codex balance beside the chosen window on the status line.
+ * Rows already carry surface hiding, ordering and custom names. */
+export function statusGroups(groups, windows) {
+    return groups.flatMap((group) => {
+        const credits = group.rows.find(({ row }) => row.id === "openai.codex_credits");
+        if (!credits)
+            return [group];
+        const creditGroup = {
+            ...group,
+            id: `${group.id}.codex_credits`,
+            name: credits.label,
+            title: group.account ? `${credits.label} (${group.account})` : credits.label,
+            rows: [credits],
+        };
+        // A snapshot cannot attribute a failed refresh to a login: warn on all its balances.
+        const providerError = groups.find((other) => other.providerId === group.providerId && other.error)?.error;
+        if (providerError)
+            creditGroup.error = providerError;
+        if (pickRow(group, windowFor(windows, group)) === credits)
+            return [creditGroup];
+        return [group, creditGroup];
+    });
 }
 //# sourceMappingURL=select.js.map

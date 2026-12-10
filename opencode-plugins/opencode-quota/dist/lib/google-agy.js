@@ -8,7 +8,6 @@ export const AGY_AUTH_KEYS = [
     "opencode-agy-auth",
     "google-agy-auth",
 ];
-/** The Google OAuth quota flow of Google AGY. */
 export const AGY_FLAVOR = {
     providerId: "google-agy",
     name: "Google AGY",
@@ -21,7 +20,7 @@ export const AGY_FLAVOR = {
     companion: agyCompanion,
     quotaUrl: "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
     quotaHeaders: () => ({
-        "User-Agent": "antigravity/cli/1.4.12 darwin/amd64",
+        "User-Agent": "antigravity/cli/1.5.8 darwin/amd64",
         "x-activity-request-id": crypto.randomUUID(),
     }),
     tokenCache: createGoogleTokenCache(),

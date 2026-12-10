@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { applyEdits, findNodeAtLocation, modify, parseTree } from "../../node_modules/jsonc-parser/lib/esm/main.js";
+import { applyEdits, findNodeAtLocation, modify, parseTree } from "jsonc-parser";
 import { configWriteTargetsEqual, ConfigWriteTargetError, resolveConfigWriteTarget, writeResolvedConfigText, } from "./config-write-target.js";
 import { isRecord } from "./json-guards.js";
 import { parseOpenCodeConfig, } from "./opencode-config-files.js";

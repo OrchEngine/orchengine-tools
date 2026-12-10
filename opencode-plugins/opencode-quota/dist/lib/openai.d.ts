@@ -17,10 +17,15 @@ type OpenAIWindowValue = {
 type OpenAIWindows = Partial<Record<OpenAIWindowKind | "codeReview", OpenAIWindowValue>>;
 export declare const OPENAI_AUTH_SOURCE_KEYS: readonly ["openai", "codex", "chatgpt"];
 type OpenAIAuthSourceKey = (typeof OPENAI_AUTH_SOURCE_KEYS)[number];
+export type OpenAICredits = {
+    balance?: string;
+    unlimited?: boolean;
+};
 export type OpenAIResult = {
     success: true;
     label: string;
     windows: OpenAIWindows;
+    credits?: OpenAICredits;
 } | QuotaError;
 /** A stored OpenAI login: one OpenCode could not return, or one with an access token. */
 export type OpenAIOAuthLogin = {

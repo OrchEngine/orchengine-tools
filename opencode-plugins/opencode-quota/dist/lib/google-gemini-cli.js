@@ -8,7 +8,6 @@ export const GEMINI_CLI_AUTH_KEYS = [
     "gemini",
     "google",
 ];
-/** The Google OAuth quota flow of Gemini CLI. */
 export const GEMINI_CLI_FLAVOR = {
     providerId: "google-gemini-cli",
     name: "Gemini CLI",

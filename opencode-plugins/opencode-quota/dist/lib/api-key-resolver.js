@@ -34,7 +34,6 @@ export function firstLoginRow(rows, authKeys) {
     }
     return undefined;
 }
-/** True when `value` is missing or passes `check`, like an optional field of a schema. */
 function isMissingOr(value, check) {
     return value === undefined || check(value);
 }

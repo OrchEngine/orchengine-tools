@@ -1,7 +1,5 @@
-import { fetchAgyCliAccount, getAgyCliIdentity, hasAgyCliAuth, readAgyCliCredential } from "../lib/agy-cli-quota.js";
 import { AGY_AUTH_KEYS, AGY_FLAVOR, compareAgyBuckets } from "../lib/google-agy.js";
 import { parseProviderModelRef } from "../lib/provider-model-matching.js";
-import { composeResolvedAuthIdentities } from "../lib/resolved-auth-identity.js";
 import { FIVE_HOUR, keySlug, quotaRow, WEEKLY } from "./contract.js";
 import { fetchGoogleProviderQuota, googleCachePolicy, isGoogleProviderAvailable, remainingCount, } from "./google-oauth-provider.js";
 function formatFamilyLabel(family) {
@@ -38,57 +36,18 @@ const AGY_PROVIDER = {
     compareBuckets: compareAgyBuckets,
     row: agyRow,
 };
-/** An AGY runtime id, an `antigravity` ACP model, or an opencode-antigravity-auth model (`google/antigravity-…`). */
+/** An AGY runtime id, or an opencode-antigravity-auth model (`google/antigravity-…`). */
 function isAgyModel(model) {
     const { providerId, modelId } = parseProviderModelRef(model);
-    if (providerId === "antigravity")
-        return true;
     if (providerId === "google")
         return modelId.startsWith("antigravity-");
     return AGY_AUTH_KEYS.includes(providerId);
 }
-const baseCachePolicy = googleCachePolicy(AGY_PROVIDER);
 export const googleAgyProvider = {
     id: "google-agy",
-    cachePolicy: {
-        kind: "resolved-auth",
-        resolveIdentity: async (ctx) => {
-            const [baseId, cliId] = await Promise.all([
-                baseCachePolicy.resolveIdentity(ctx),
-                getAgyCliIdentity(),
-            ]);
-            if (baseId && cliId) {
-                return composeResolvedAuthIdentities({
-                    providerId: "google-agy",
-                    identities: [baseId, cliId],
-                });
-            }
-            return baseId ?? cliId;
-        },
-    },
-    isAvailable: async (ctx) => (await isGoogleProviderAvailable(AGY_PROVIDER, ctx)) || (await hasAgyCliAuth()),
+    cachePolicy: googleCachePolicy(AGY_PROVIDER),
+    isAvailable: (ctx) => isGoogleProviderAvailable(AGY_PROVIDER, ctx),
     matchesCurrentModel: isAgyModel,
-    fetch: async (ctx) => {
-        const [ocResult, cliCred] = await Promise.all([
-            fetchGoogleProviderQuota(AGY_PROVIDER, ctx),
-            readAgyCliCredential(),
-        ]);
-        const debug = [
-            ...ocResult.debug,
-            { key: "agy_cli_auth", value: cliCred ? "present" : "absent" },
-        ];
-        if (!cliCred) {
-            return { ...ocResult, debug };
-        }
-        const requestTimeoutMs = ctx.config?.requestTimeoutMsConfigured
-            ? ctx.config.requestTimeoutMs
-            : undefined;
-        const cliAccount = await fetchAgyCliAccount(cliCred, agyRow, requestTimeoutMs);
-        return {
-            attempted: true,
-            accounts: [...ocResult.accounts, cliAccount],
-            debug,
-        };
-    },
+    fetch: (ctx) => fetchGoogleProviderQuota(AGY_PROVIDER, ctx),
 };
 //# sourceMappingURL=google-agy.js.map

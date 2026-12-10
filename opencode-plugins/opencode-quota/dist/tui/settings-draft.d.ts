@@ -1,13 +1,11 @@
 import type { QuotaRpcSaveSettingsInput, QuotaRpcSaveSettingsOutput, QuotaRpcSettingsOutput } from "../rpc.js";
 import type { SettingRule } from "../settings/schema.js";
-/** What a draft needs to know of the settings. */
 export type SettingsShape = {
     /** Each key's default as a client sees it: no `version`, file-only key or unset color. */
     defaults: Readonly<Record<string, unknown>>;
     /** The keys whose value is an object by id ("sidebar.names"), merged entry by entry. */
     recordKeys: ReadonlySet<string>;
 };
-/** The shape of the settings these rules describe. */
 export declare function settingsShape(rules: Readonly<Record<string, SettingRule>>): SettingsShape;
 /** The ids switched off; every other provider is checked when found. */
 export declare const PROVIDERS_KEY = "providers.off";
@@ -50,7 +48,6 @@ export declare function createSettingsDraft(rpc: ServerSettingsRpc, initialShape
     dirty: () => boolean;
     /** How many settings and custom provider switches the draft changes. */
     count: () => number;
-    /** The settings the draft changes, by dotted key. */
     changedKeys: () => string[];
     load(): Promise<void>;
     /**

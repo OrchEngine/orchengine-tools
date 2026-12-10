@@ -28,6 +28,10 @@ export interface OpenCodeMessage {
     providerID?: string;
     modelID?: string;
     tokens?: OpenCodeTokens;
+    /** True when the stored message has token usage metadata, even when its values are all zero. */
+    hasUsageMetadata?: boolean;
+    /** OpenCode's structured assistant error type, e.g. `aborted` for an interrupted step. */
+    errorType?: string;
     cost?: number;
     time?: {
         created?: number;

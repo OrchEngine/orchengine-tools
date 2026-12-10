@@ -40,5 +40,4 @@ export declare function namedColor(theme: Theme, name: ColorName): RGBA;
 export declare function levelColor(theme: Theme, display: DisplaySettings, percent: number, paceLevel?: Level): RGBA;
 /** A role's color. A role set to "bar" takes the level color of the row's percent. */
 export declare function roleColor(theme: Theme, display: DisplaySettings, role: ColorRole, percent?: number, paceLevel?: Level): RGBA;
-/** The color of one line segment. */
 export declare function segmentColor(theme: Theme, display: DisplaySettings, segment: Segment): RGBA;

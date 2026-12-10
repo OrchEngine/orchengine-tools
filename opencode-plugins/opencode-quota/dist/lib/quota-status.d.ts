@@ -16,7 +16,6 @@ type ProviderAvailability = {
     available: boolean;
     matchesCurrentModel?: boolean;
 };
-/** Where the report was asked for. */
 export type StatusOrigin = "slash_command" | "tool" | "tui" | "cli";
 /** What the report is made from: the facts gathered once, for the text and the JSON payload. */
 export type QuotaStatusReportParams = {
@@ -26,7 +25,6 @@ export type QuotaStatusReportParams = {
         version: string;
         channel: string;
     };
-    /** The server settings as read now. */
     settings: Pick<LoadedSettings, "path" | "exists" | "issues" | "notRead" | "settings" | "fromFile">;
     /** The v5 settings conversion: written when this server started, or done in memory. */
     conversion?: V5Conversion;
@@ -79,7 +77,7 @@ export type QuotaStatusPayload = {
     config: {
         settingsPath: string;
         settingsFileExists: boolean;
-        /** The `providers.off` ids that are on, or "auto" when none is off. */
+        /** Ids, as `providers.off` names them, of the providers not switched off; "auto" when none is off. */
         enabledProviders: string[] | "auto";
         onlyCurrentModel: boolean;
         pricingSnapshotSource: PricingSnapshotSource;

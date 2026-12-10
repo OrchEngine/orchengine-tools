@@ -14,11 +14,9 @@ import { getProviders } from "../providers/registry.js";
 import { offProviderId } from "../settings/schema.js";
 import { rowsFromProviderResult } from "./rows.js";
 import { matchesQuotaProviderCurrentSelection } from "./selection.js";
-/** The start of every row id of the custom definition `definitionId`. */
 export function customRowPrefix(definitionId) {
     return `${QUOTA_PROVIDERS_AGGREGATE_ID}.custom.${definitionId}.`;
 }
-/** The host's registered providers. */
 export function registeredProviders(host) {
     return host.providers ? host.providers() : getProviders();
 }
@@ -51,7 +49,6 @@ export function providerContext(host, loaded = host.settings(), model) {
         },
     };
 }
-/** The providers that serve `model`, by the settings in `ctx`. */
 function providerIdsForModel(providers, ctx, model) {
     return providers
         .filter((provider) => matchesQuotaProviderCurrentSelection({
@@ -135,14 +132,42 @@ export async function keyedLogins(providerId, logins) {
                 .digest("base64url"));
     }));
 }
-function storeProvider(provider, ctx, settingsKey) {
+function storeProvider(provider, ctx, settingsKey, definition) {
+    const cacheContext = () => definition
+        ? Promise.resolve({ runtimeEligibleQuotaProviders: [definition] })
+        : cacheContextFor(provider, ctx);
+    const buildExportPart = (check, accounts) => exportProviderFromCheck({
+        ...check,
+        providerId: provider.id,
+        label: getQuotaProviderDisplayLabel(provider.id),
+        customDefinitions: ctx.config.quotaProviders ?? [],
+        accounts,
+    });
     return {
         id: provider.id,
+        ...(definition ? { key: `${provider.id}:${definition.id}` } : {}),
         label: getQuotaProviderDisplayLabel(provider.id),
         // Cursor counts OpenCode's own history: cheap, and stale at once.
         ...(isLiveLocalUsageProviderId(provider.id) ? { minIntervalMs: 0 } : {}),
+        ...(definition?.minIntervalMs === undefined ? {} : { minIntervalMs: definition.minIntervalMs }),
+        ...(definition
+            ? {
+                restoreExportPart(snapshot) {
+                    // The saved rows can predate a failed check; only that check determines source status.
+                    const answered = snapshot.okAtMs === snapshot.checkedAtMs;
+                    return buildExportPart({ ...snapshot, checkedAtMs: snapshot.checkedAtMs }, [
+                        {
+                            name: definition.label,
+                            login: definition.id,
+                            rows: answered ? snapshot.rows.map((row) => ({ ...row, key: row.id })) : [],
+                            errors: snapshot.error ? [{ message: "" }] : [],
+                        },
+                    ]);
+                },
+            }
+            : {}),
         async identity() {
-            const account = await accountIdentity(provider, ctx, await cacheContextFor(provider, ctx));
+            const account = await accountIdentity(provider, ctx, await cacheContext());
             if (account === null) {
                 const scope = provider.cachePolicy?.kind === "resolved-auth"
                     ? await provider.cachePolicy.resolveScope?.(ctx)
@@ -154,21 +179,15 @@ function storeProvider(provider, ctx, settingsKey) {
             return { key: `${account}\u001f${settingsKey}`, persist };
         },
         async fetch() {
-            const result = await provider.fetch(ctx, await cacheContextFor(provider, ctx));
+            const result = await provider.fetch(ctx, await cacheContext());
             const fetched = rowsFromProviderResult(provider.id, result);
-            const buildExportPart = (check) => exportProviderFromCheck({
-                ...check,
-                providerId: provider.id,
-                label: getQuotaProviderDisplayLabel(provider.id),
-                customDefinitions: ctx.config.quotaProviders ?? [],
-                accounts: result.accounts,
-            });
+            const exportPart = (check) => buildExportPart(check, result.accounts);
             if (!fetched.rowLogins)
-                return { ...fetched, buildExportPart };
+                return { ...fetched, buildExportPart: exportPart };
             return {
                 ...fetched,
                 rowLogins: await keyedLogins(provider.id, fetched.rowLogins),
-                buildExportPart,
+                buildExportPart: exportPart,
             };
         },
     };
@@ -213,11 +232,18 @@ async function readProviderSource(host, model) {
     const availableProviderIds = config.quotaProviders?.length
         ? await openCodeProviderIds(ctx)
         : new Set();
+    const customDefinitions = selectEligibleQuotaProviderDefinitions({
+        definitions: config.quotaProviders ?? [],
+        availableProviderIds,
+    });
+    const separateCustomChecks = customDefinitions.some((definition) => definition.minIntervalMs !== undefined);
     return {
         ...(scoped.length ? { scope: JSON.stringify(scoped) } : {}),
         providers: enabled
             .filter((_, index) => available[index])
-            .map((provider) => storeProvider(provider, ctx, settingsKey)),
+            .flatMap((provider) => provider.id === QUOTA_PROVIDERS_AGGREGATE_ID && separateCustomChecks
+            ? customDefinitions.map((definition) => storeProvider(provider, ctx, JSON.stringify([settingsKey, definition.id]), definition))
+            : [storeProvider(provider, ctx, settingsKey)]),
         minIntervalMs: loaded.settings.providers.checking.minIntervalMs,
         providerIdsForModel: (model) => providerIdsForModel(providers, ctx, model),
         // A custom definition's rows serve only the models the definition serves.

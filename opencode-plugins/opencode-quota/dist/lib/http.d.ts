@@ -4,7 +4,6 @@
  */
 import { type ErrorFacts } from "../core/errors.js";
 import type { QuotaErrorCode } from "../core/types.js";
-/** Request timeout in milliseconds. */
 export declare const REQUEST_TIMEOUT_MS = 5000;
 type FetchWithTimeoutOptions<T> = {
     request: Omit<RequestInit, "signal">;

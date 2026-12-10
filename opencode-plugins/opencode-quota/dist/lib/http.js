@@ -5,7 +5,6 @@
 import { RETRY_WAIT_MAX_MS } from "../core/errors.js";
 import { secretValuesRedactor } from "../core/redact.js";
 import { sanitizeDisplayText } from "./display-sanitize.js";
-/** Request timeout in milliseconds. */
 export const REQUEST_TIMEOUT_MS = 5000;
 /** Thrown by `fetchWithTimeout` at the deadline; its message never holds the URL. */
 class RequestTimeoutError extends Error {

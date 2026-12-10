@@ -12,7 +12,6 @@ import { fetchStoredKeys, isKeyVendorAvailable } from "./key-vendor.js";
 import { statusDetailsFromRecord, vendorKeyDetails, vendorKeyState } from "./result-helpers.js";
 const USER_AGENT = "OpenCode-Quota-Toast/1.0";
 const REQUEST_UNIT = { kind: "count", unit: "request" };
-/** Each region's quota URL. */
 const MINIMAX_QUOTA_URLS = {
     international: "https://api.minimax.io/v1/api/openplatform/coding_plan/remains",
     // CN Token Plan docs use this path on minimaxi.com; api.minimaxi.com returns MiniMax base_resp auth errors for it.

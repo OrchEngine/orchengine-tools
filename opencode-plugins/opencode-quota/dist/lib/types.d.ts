@@ -89,7 +89,6 @@ export interface CopilotPlanResult {
     plan?: string;
     resetTimeIso?: string;
 }
-/** Result from fetching organization-scoped Copilot AI Credit usage. */
 export interface CopilotOrganizationUsageResult {
     success: true;
     mode: "organization_usage";
@@ -109,7 +108,6 @@ export interface CopilotOrganizationUsageResult {
     warnings?: string[];
     resetTimeIso?: string;
 }
-/** Result from fetching enterprise-scoped Copilot AI Credit usage. */
 export interface CopilotEnterpriseUsageResult {
     success: true;
     mode: "enterprise_usage";
@@ -174,14 +172,11 @@ export interface GoogleAgyQuotaBucket {
     accountEmail?: string;
     sourceKey: GoogleAgyAuthSourceKey;
 }
-/** Error result */
 export interface QuotaError {
     success: false;
     error: string;
-    /** The facts of the request that failed, when it gave them. */
     facts?: ErrorFacts;
 }
-/** Combined quota result */
 export type CopilotResult = CopilotQuotaResult | CopilotPlanResult | CopilotOrganizationUsageResult | CopilotEnterpriseUsageResult | QuotaError | null;
 export type OpenCodeGoWindowKey = "rolling" | "weekly" | "monthly";
 /** Single normalized usage window from the OpenCode Go API. */

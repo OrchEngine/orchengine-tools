@@ -170,7 +170,6 @@ function parseOllamaCloudBalance(payload) {
         ],
     };
 }
-/** The Ollama Cloud limits and balance of one API key. */
 async function queryOllamaCloudQuota(apiKey, requestTimeoutMs) {
     const reply = await requestJson(OLLAMA_CLOUD_BALANCE_URL, {
         method: "GET",

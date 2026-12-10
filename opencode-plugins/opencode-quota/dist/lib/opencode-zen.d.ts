@@ -7,7 +7,7 @@ import { type OpenCodeConsoleCredential } from "./opencode-console-auth.js";
 export declare const OPENCODE_ZEN_BILLING_UNITS_PER_DOLLAR = 100000000;
 /**
  * Where the monthly limit and usage come from: a member budget
- * (policies/members/{account id}), or the credit limit (billing/account) plus this
+ * (policies/current-budgets), or the credit limit (billing/account) plus this
  * month's usage costs (usage/cost-by-day).
  */
 type OpenCodeZenBudgetSource = "member_budget" | "credit_limit";
@@ -28,15 +28,14 @@ interface OpenCodeZenBillingData {
     reloadAmount: number | null;
     reloadTrigger: number | null;
     /**
-     * Member-budget reset ISO timestamp: the start of the next UTC month, because Console
-     * monthly budgets run per UTC calendar month. Null for the credit limit.
+     * Member-budget reset ISO timestamp from the Console, else the start of the next UTC
+     * month. Null for the credit limit.
      */
     budgetResetIso: string | null;
     budgetSource: OpenCodeZenBudgetSource;
     /**
-     * True when the member has budgets but not all of them can be safely evaluated (model
-     * filter, per-model limit, unmatched rule, missing amount). No member budget is used
-     * then, and the credit-limit fallback applies.
+     * True when the member has budgets but none can be used, or an applicable budget has
+     * missing amounts. The credit-limit fallback applies.
      */
     memberBudgetsSkipped: boolean;
 }

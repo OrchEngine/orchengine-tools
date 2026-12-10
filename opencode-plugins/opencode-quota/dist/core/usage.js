@@ -8,6 +8,9 @@
  * - Messages are OpenCode's assistant messages and the compactions that recorded usage, picked
  *   by creation time. A fork starts with copies of its parent's messages; only the parent
  *   counts them, in every range (`readUsageMessagePages` leaves them out).
+ * - Requests count completed, non-aborted assistant messages with token usage metadata, plus
+ *   compactions with recorded usage. Assistant messages without completion or usage metadata are
+ *   not requests.
  * - Cost comes from the shared pricing resolver (models.dev snapshot, Cursor's own table). A
  *   model without a price adds tokens but no cost; its tokens are the unpriced share. A failed
  *   compaction names no model, so its tokens are unpriced too (provider and model "unknown").
@@ -41,7 +44,6 @@ const RANGE_DAYS = {
 const HOUR_MS = 60 * 60 * 1000;
 /** Rows read in one go: one page holds the event loop for a few milliseconds. */
 const PAGE_ROWS = 250;
-/** How long a report answers the same question again. */
 const REPORT_REUSE_MS = 30_000;
 /**
  * The local midnight that starts a day; `day` may run past the month. Unlike
@@ -156,7 +158,6 @@ function messageUse(buckets, price) {
         cacheSavingsUsd: price.cacheSavingsUsd,
     };
 }
-/** `map`'s value for `key`, created and stored first when missing. */
 function entryFor(map, key, create) {
     let value = map.get(key);
     if (value === undefined) {
@@ -197,7 +198,6 @@ function toRow(tally, total) {
 function byCostThenTokens(a, b) {
     return b.costUsd - a.costUsd || b.tokens - a.tokens;
 }
-/** Every local day from the one holding `firstMs` to the one holding `lastMs`. */
 function localDays(firstMs, lastMs) {
     const days = [];
     for (let dayMs = localMidnight(firstMs, 0); dayMs <= lastMs; dayMs = localMidnight(dayMs, 1)) {
@@ -257,6 +257,7 @@ async function buildUsageReport(query, nowMs) {
     const tokensByType = emptyByType();
     const costByType = emptyByType();
     const total = emptyTally();
+    let requests = 0;
     let cacheSavingsUsd = 0;
     const sessions = new Set();
     const topSessionIDs = new Map();
@@ -272,6 +273,15 @@ async function buildUsageReport(query, nowMs) {
             const createdMs = message.time?.created;
             if (typeof createdMs !== "number")
                 continue;
+            const completedMs = message.time?.completed;
+            const completedAssistant = message.role === "assistant" &&
+                message.errorType !== "aborted" &&
+                typeof completedMs === "number" &&
+                Number.isFinite(completedMs) &&
+                completedMs > 0;
+            const isRequest = message.hasUsageMetadata === true && (completedAssistant || message.role === "compaction");
+            if (isRequest)
+                requests += 1;
             const providerID = message.providerID ?? "unknown";
             const modelID = message.modelID ?? "unknown";
             const modelKey = `${providerID}\n${modelID}`;
@@ -290,9 +300,12 @@ async function buildUsageReport(query, nowMs) {
             const provider = entryFor(providers, providerID, () => ({
                 tally: emptyTally(),
                 sessions: new Set(),
+                requests: 0,
             }));
             addUse(provider.tally, use);
             provider.sessions.add(topSession);
+            if (isRequest)
+                provider.requests += 1;
             const model = entryFor(models, modelKey, () => ({
                 providerID,
                 modelID,
@@ -335,6 +348,7 @@ async function buildUsageReport(query, nowMs) {
         totals: {
             costUsd: total.costUsd,
             sessions: sessions.size,
+            requests,
             tokens: totalTokens,
             tokensByType,
             costByType,
@@ -346,6 +360,7 @@ async function buildUsageReport(query, nowMs) {
             .map(([providerID, provider]) => ({
             providerID,
             sessions: provider.sessions.size,
+            requests: provider.requests,
             ...toRow(provider.tally, rowTotal),
         }))
             .sort((a, b) => byCostThenTokens(a, b) || a.providerID.localeCompare(b.providerID)),

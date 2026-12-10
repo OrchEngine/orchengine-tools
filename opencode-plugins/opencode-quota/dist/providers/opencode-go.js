@@ -3,6 +3,7 @@ import { API_KEY_VENDORS, hasVendorKey, readVendorKeys, } from "../lib/api-key-r
 import { selectConnectionCredentialRows } from "../lib/opencode-auth.js";
 import { consoleLoginIdentity, consoleSignInFailure, resolveOpenCodeConsoleAuth, } from "../lib/opencode-console-auth.js";
 import { queryOpenCodeGoConsoleStatus, queryOpenCodeGoQuota } from "../lib/opencode-go.js";
+import { isCanonicalProviderAvailable } from "../lib/provider-availability.js";
 import { normalizeQuotaProviderId } from "../lib/provider-metadata.js";
 import { composeResolvedAuthIdentities } from "../lib/resolved-auth-identity.js";
 import { vendorKeysIdentity } from "./cache-policies.js";
@@ -75,9 +76,14 @@ export const opencodeGoProvider = {
         },
     },
     async isAvailable(ctx) {
-        // Any Console sign-in counts, even a failed one, so fetch() can show its error when there
-        // is no API key.
-        if ((await resolveOpenCodeConsoleAuth()).state !== "none")
+        // OpenCode lists opencode-go only for an account with Go access, so a Console sign-in
+        // without Go adds no Go line. A key works without the listing.
+        const listed = await isCanonicalProviderAvailable({
+            ctx,
+            providerId: "opencode-go",
+            fallbackOnError: false,
+        });
+        if (listed)
             return true;
         if (vendorKeyState(await readGoKeys(ctx.locationDirectory)).state === "configured")
             return true;
@@ -122,6 +128,7 @@ export const opencodeGoProvider = {
                 return {
                     attempted: true,
                     accounts: [],
+                    empty: true,
                     debug: [
                         { key: "console_auth_state", value: "configured" },
                         NOT_SUBSCRIBED_DETAIL,
@@ -157,11 +164,15 @@ export const opencodeGoProvider = {
  */
 async function fetchWithApiKey(ctx, keys, debug, consoleFailure) {
     const windows = OPENCODE_GO_WINDOW_ORDER;
-    const notSubscribed = {
-        attempted: true,
-        accounts: [],
-        debug: [...debug, NOT_SUBSCRIBED_DETAIL],
-    };
+    // Keys without a Go plan mean nothing to show, unless the Console failed: then its failure is
+    // Go's one error row, so the Console's last rows stay.
+    const notSubscribed = consoleFailure
+        ? {
+            attempted: true,
+            accounts: [{ name: LABEL, rows: [], errors: [consoleFailure] }],
+            debug: [...debug, NOT_SUBSCRIBED_DETAIL],
+        }
+        : { attempted: true, accounts: [], empty: true, debug: [...debug, NOT_SUBSCRIBED_DETAIL] };
     if (!keys.envOrConfig) {
         const storedKeys = keys.logins.flatMap(({ auth }) => auth.state === "configured" ? [auth.apiKey] : []);
         retainCurrentCredentialFingerprints(new Set(storedKeys.map(fingerprintCredential)));
@@ -196,11 +207,9 @@ async function fetchWithApiKey(ctx, keys, debug, consoleFailure) {
             },
         });
         const nothingShown = accounts.every((account) => account.rows.length === 0 && account.errors.length === 0);
-        return {
-            attempted: true,
-            accounts,
-            debug: nothingShown && storedKeys.length > 0 ? [...debug, NOT_SUBSCRIBED_DETAIL] : debug,
-        };
+        if (nothingShown && storedKeys.length > 0)
+            return notSubscribed;
+        return { attempted: true, accounts, debug };
     }
     const apiKey = keys.envOrConfig.key;
     const fingerprint = fingerprintCredential(apiKey);

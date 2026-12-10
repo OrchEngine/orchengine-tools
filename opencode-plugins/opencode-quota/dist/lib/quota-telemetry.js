@@ -47,7 +47,6 @@ function removeOwnerSnapshots(state, ownerId) {
             state.snapshots.delete(key);
     }
 }
-/** Keeps the highest value seen for `key`. */
 function keepHighest(observations, key, observation) {
     const existing = observations.get(key);
     if (!existing || observation.value > existing.value)

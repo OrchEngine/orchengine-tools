@@ -23,11 +23,9 @@ const LOCK_STALE_MS = 10_000;
 const LOCK_FILE_MODE = 0o600;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const errorCode = (error) => error && typeof error === "object" && "code" in error ? String(error.code) : "";
-/** What a lock file of this process holds: our pid and a token of our own. */
 function lockOwnerText(token) {
     return JSON.stringify({ pid: process.pid, token });
 }
-/** Creates `path` holding `text`; false when it already exists. */
 async function createExclusive(path, text) {
     try {
         await writeFile(path, text, { flag: "wx", mode: LOCK_FILE_MODE });

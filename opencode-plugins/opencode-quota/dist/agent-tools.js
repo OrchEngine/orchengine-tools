@@ -25,7 +25,6 @@ const AGENT_GROUPS = ["providers"];
 const TOP_LEVEL_SETTINGS = new Set(Object.keys(SETTINGS_SCHEMA).map((key) => key.split(".")[0]));
 const DEFINITION_SECRET_MESSAGE = "looks like a key or other secret, so nothing was saved. Put the key in an environment " +
     "variable and set apiKeyEnv to its name, or leave apiKeyEnv out to use OpenCode's key.";
-/** How the agent tells the user to switch a provider on. */
 function switchOnStep() {
     return (`Ask the user to switch it on: "enabled": true in ${settingsPath()}, or ` +
         "/quota_settings → Providers");
@@ -91,7 +90,6 @@ function definitionSecretIssues(definition) {
  * saves, always switched off) is never read: until the user switches it on, nothing touches it.
  */
 async function credentialValues(host) {
-    // Each provider's key variable and OpenCode provider.
     const sources = host.settings
         .current()
         .settings.providers.custom.filter((definition) => definition.enabled !== false)

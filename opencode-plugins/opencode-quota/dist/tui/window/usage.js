@@ -65,12 +65,9 @@ const PART_SHADES = {
 
 /** Where the tab's keyboard is: the range list, or the content with its model rows. */
 
-/** A range's line in the range list. */
 function rangeId(range) {
   return `quota-usage-range-${range}`;
 }
-
-/** The range list's items, each with its element id. */
 const RANGE_ITEMS = USAGE_RANGES.map(item => ({
   key: item.range,
   label: item.label,
@@ -81,8 +78,6 @@ const RANGE_ITEMS = USAGE_RANGES.map(item => ({
 function modelRowId(index) {
   return `quota-usage-model-${index}`;
 }
-
-/** `from` moved `share` of the way to `to`. */
 function mix(from, to, share) {
   const step = (a, b) => a + (b - a) * share;
   return RGBA.fromValues(step(from.r, to.r), step(from.g, to.g), step(from.b, to.b), step(from.a, to.a));
@@ -319,7 +314,6 @@ export function createUsageTab(api, scroll) {
   let fromInput;
   let toInput;
   let windowBox = () => undefined;
-  /** The date input that has the keyboard, if any. */
   const [dateFocus, setDateFocus] = createSignal();
   function dateInput(field) {
     return field === "from" ? fromInput : toInput;

@@ -4,7 +4,7 @@ export type CursorQuotaPlan = "none" | "pro" | "pro-plus" | "ultra";
 type CursorResolvedModel = {
     kind: "local";
     model: CursorLocalPricingModel;
-    pool: "auto_composer";
+    pool: "auto_composer" | "api";
 } | {
     kind: "official";
     providerHint: string;
@@ -20,6 +20,12 @@ declare const CURSOR_LOCAL_PRICING: {
         input: number;
         output: number;
         cache_read: number;
+    };
+    "claude-fable-5-2": {
+        input: number;
+        output: number;
+        cache_read: number;
+        cache_write: number;
     };
     "composer-1": {
         input: number;
@@ -47,6 +53,11 @@ declare const CURSOR_LOCAL_PRICING: {
         cache_read: number;
     };
     "composer-2.5-fast": {
+        input: number;
+        output: number;
+        cache_read: number;
+    };
+    "deepseek-v41-flash-1017": {
         input: number;
         output: number;
         cache_read: number;

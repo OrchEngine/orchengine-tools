@@ -1,6 +1,6 @@
 import type { Settings } from "../settings/schema.js";
 type PricingSettings = Settings["providers"]["pricing"];
-/** Which price list reports use: "auto" (runtime when valid, else bundled), or one of them. */
+/** Which price list reports use: "auto" (the newer of runtime and bundled), or one of them. */
 export type PricingSnapshotSource = PricingSettings["source"];
 export type CostBuckets = {
     input?: number;

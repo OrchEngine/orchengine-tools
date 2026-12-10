@@ -21,7 +21,6 @@ export declare function lineKey(id: string): string;
  * custom provider switch goes back to its saved state.
  */
 export declare function resetPage(server: ServerSettings, tab: SettingsTab): void;
-/** What a page needs from OpenCode's TUI: its theme, its light/dark mode and its commands. */
 export type PageHost = Pick<WindowHost, "theme" | "themeMode" | "keymap">;
 export type SettingsPage = ReturnType<typeof settingsPage>;
 /** A window choice as its ‹ › shows it: "lowest left", "5h", … */

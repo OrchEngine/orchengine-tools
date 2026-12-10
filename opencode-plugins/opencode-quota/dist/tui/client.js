@@ -1,17 +1,19 @@
 /**
- * The TUI's quota data: the server's last snapshot, kept in Solid signals so every surface
+ * The TUI's quota data: each folder's last snapshot, kept in Solid signals so every surface
  * redraws when it changes. It asks the server over the quota RPC (`snapshot` when a surface
  * shows, `refresh` after a turn), applies every `changed` event, and asks again every minute
  * in case an event was missed. Nothing reaches OpenCode until a surface shows or a turn ends.
  *
  * Answers can arrive out of order. The newest snapshot per credential source wins; a snapshot
- * from another server (a new `serverId`: OpenCode restarted it) always wins, as its revisions
- * start over, and from then on the old server's answers are ignored. A session's model follows
- * its newest revision; its token totals come from the latest call about it.
+ * from a new `serverId` for the same folder always wins, as its revisions start over, and from
+ * then on that folder's old server is ignored. Each folder keeps its own server and snapshots
+ * when global tabs switch between folders. A session's model follows its newest revision;
+ * its token totals come from the latest call about it.
  *
  * Every TUI on a shared background service hears the `changed` events of every folder, and each
- * folder's server plugin has its own `serverId`. So a TUI takes only the events of its own
- * folder (`ownFolderEvents`); another folder's would look like a restart and retire its server.
+ * folder's server plugin has its own `serverId`. A TUI takes only the events of its current
+ * folder (`ownFolderEvents`). Calls keep the folder they named, even if a tab switches before
+ * the answer arrives; events name the folder they update.
  */
 import { createSignal } from "solid-js";
 import { sanitizeDisplayText } from "../lib/display-sanitize.js";
@@ -79,10 +81,8 @@ export function reportFailure(error) {
  *   through an earlier `host.client` (a server since restarted) reports nothing here.
  */
 export function createQuotaClient(host, onSnapshot = () => { }, onFailure = () => { }) {
-    const [latest, setLatest] = createSignal();
-    const [sources, setSources] = createSignal({});
+    const [folders, setFolders] = createSignal({});
     const [sessions, setSessions] = createSignal({});
-    const [defaultScope, setDefaultScope] = createSignal();
     const [homeLine, setHomeLine] = createSignal("");
     /** Sessions on screen, with how many surfaces show each. */
     const watched = new Map();
@@ -96,8 +96,6 @@ export function createQuotaClient(host, onSnapshot = () => { }, onFailure = () =
     const sessionRevisions = new Map();
     /** Least recently read first, including reads in the same millisecond. */
     const sessionReads = new Map();
-    /** Servers this client moved away from; their answers are ignored. */
-    const retiredServers = new Set();
     /** Bumped when the TUI stops: answers to calls made before then are dropped. */
     let mount = 0;
     /** Snapshot calls on their way, by session ("" for none), with their call numbers. */
@@ -140,38 +138,47 @@ export function createQuotaClient(host, onSnapshot = () => { }, onFailure = () =
         return read;
     }
     /** `call` numbers the request a session's part came from. */
-    function apply(snapshot, session) {
+    function apply(snapshot, directory, session) {
         forgetInactiveSessions();
         const { sessionID: snapshotSessionID, currentModelProviderIds, currentModelRowPrefixes, sessionTokens, ...shared } = snapshot;
-        if (retiredServers.has(shared.serverId))
+        const folder = {
+            ...(folders()[directory] ?? { sources: {}, retiredServers: new Set() }),
+        };
+        if (folder.retiredServers.has(shared.serverId))
             return;
-        // An answer that left before a newer snapshot arrived must not undo it.
-        const current = latest();
+        // Revisions compare only within one folder's current server.
+        const current = folder.latest;
         if (current && current.serverId !== shared.serverId) {
-            retiredServers.add(current.serverId);
-            setSources({});
-            sessionRevisions.clear();
-        }
-        if (!current || current.serverId !== shared.serverId || current.revision < shared.revision) {
-            setLatest(shared);
+            folder.retiredServers.add(current.serverId);
+            folder.sources = {};
         }
         const scope = shared.sourceScope ?? "";
-        const previous = sources()[scope];
-        if (!previous || previous.revision < shared.revision) {
-            setSources((all) => ({ ...all, [scope]: shared }));
-        }
-        if (session && !session.id)
-            setDefaultScope(scope);
+        const previous = folder.sources[scope];
+        setFolders((all) => ({
+            ...all,
+            [directory]: {
+                ...folder,
+                latest: !current || current.serverId !== shared.serverId || current.revision < shared.revision
+                    ? shared
+                    : current,
+                sources: !previous || previous.revision < shared.revision
+                    ? { ...folder.sources, [scope]: shared }
+                    : folder.sources,
+                defaultScope: session && !session.id ? scope : folder.defaultScope,
+            },
+        }));
         const sessionID = session?.id ?? snapshotSessionID;
         // An old event or a late answer cannot recreate an expired session's records.
         const read = sessionID ? sessionReads.get(sessionID) : undefined;
         if (sessionID && read && (!session || session.read === read)) {
             const newerCall = session && session.call > (sessionCalls.get(sessionID) ?? 0);
-            const newerModel = shared.revision > (sessionRevisions.get(sessionID) ?? 0);
+            const model = sessionRevisions.get(sessionID);
+            const newerModel = !model || model.serverId !== shared.serverId || shared.revision > model.revision;
             if (newerCall)
                 sessionCalls.set(sessionID, session.call);
-            if (newerModel)
-                sessionRevisions.set(sessionID, shared.revision);
+            if (newerModel) {
+                sessionRevisions.set(sessionID, { serverId: shared.serverId, revision: shared.revision });
+            }
             setSessions((all) => ({
                 ...all,
                 [sessionID]: {
@@ -186,7 +193,9 @@ export function createQuotaClient(host, onSnapshot = () => { }, onFailure = () =
         // Settings are shared; reset notices, like rows, belong only to sources this TUI uses.
         const active = [...watched.keys()].some((id) => sessions()[id] && (sessions()[id].sourceScope ?? "") === scope);
         const requested = session?.notices && (!session.id || (sessions()[session.id]?.sourceScope ?? "") === scope);
-        onSnapshot(requested || active || (globalWatchers > 0 && scope === (defaultScope() ?? ""))
+        onSnapshot(requested ||
+            active ||
+            (globalWatchers > 0 && scope === (folders()[directory]?.defaultScope ?? ""))
             ? snapshot
             : { ...snapshot, resetNotices: [] });
     }
@@ -201,7 +210,7 @@ export function createQuotaClient(host, onSnapshot = () => { }, onFailure = () =
                     return;
                 if (host.acceptsEventFrom && !host.acceptsEventFrom(event.location))
                     return;
-                apply(event.data.snapshot);
+                apply(event.data.snapshot, event.location?.directory ?? hostLocation(host)?.directory ?? "");
             }, { signal });
         }
         catch (error) {
@@ -221,8 +230,11 @@ export function createQuotaClient(host, onSnapshot = () => { }, onFailure = () =
         loading.set(key, call);
         subscribe();
         let request;
+        let directory = "";
         try {
-            request = rpc().snapshot(sessionID ? { sessionID } : {}, quotaCallOptions(host));
+            const options = quotaCallOptions(host);
+            directory = options.location?.directory ?? "";
+            request = rpc().snapshot(sessionID ? { sessionID } : {}, options);
         }
         catch (error) {
             // A client without the RPC, or no folder to name: fail like a rejected call.
@@ -231,7 +243,7 @@ export function createQuotaClient(host, onSnapshot = () => { }, onFailure = () =
         request
             .then((output) => {
             if (at === mount)
-                apply(output.snapshot, { id: sessionID, call, read });
+                apply(output.snapshot, directory, { id: sessionID, call, read });
         })
             .catch((error) => {
             if (at === mount && host.client === client)
@@ -253,8 +265,9 @@ export function createQuotaClient(host, onSnapshot = () => { }, onFailure = () =
         })
             .catch(reportFailure);
     }
-    function snapshot(sessionID) {
-        const shared = latest();
+    function snapshot(sessionID, directory = hostLocation(host)?.directory ?? "") {
+        const folder = folders()[directory];
+        const shared = folder?.latest;
         if (!shared)
             return undefined;
         const part = sessionID ? sessions()[sessionID] : undefined;
@@ -266,8 +279,10 @@ export function createQuotaClient(host, onSnapshot = () => { }, onFailure = () =
         }
         if (sessionID && !part && shared.sourceScope)
             return undefined;
-        const scope = part ? (part.sourceScope ?? "") : (defaultScope() ?? shared.sourceScope ?? "");
-        const source = sources()[scope];
+        const scope = part
+            ? (part.sourceScope ?? "")
+            : (folder.defaultScope ?? shared.sourceScope ?? "");
+        const source = folder.sources[scope];
         if (!source)
             return undefined;
         const { sourceScope: _scope, ...common } = shared;
@@ -324,11 +339,17 @@ export function createQuotaClient(host, onSnapshot = () => { }, onFailure = () =
             try {
                 const input = sessionID ? { reason, sessionID } : { reason };
                 subscribe();
-                const output = await rpc().refresh(input, quotaCallOptions(host));
+                const options = quotaCallOptions(host);
+                const output = await rpc().refresh(input, options);
                 if (at !== mount)
                     return undefined;
-                apply(output.snapshot, { id: sessionID, call, notices: true, read });
-                return snapshot(sessionID);
+                apply(output.snapshot, options.location?.directory ?? "", {
+                    id: sessionID,
+                    call,
+                    notices: true,
+                    read,
+                });
+                return snapshot(sessionID, options.location?.directory ?? "");
             }
             catch (error) {
                 if (at === mount && host.client === client)

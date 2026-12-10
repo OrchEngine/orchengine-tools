@@ -4,7 +4,7 @@
  *
  * - `snapshot()` answers at once from what is known; when a provider is due it starts a
  *   background refresh.
- * - Refreshes are single-flight per cache identity and keep a minimum interval (30 s after a turn,
+ * - Refreshes are single-flight per cache identity and keep a minimum interval (by default 30 s after a turn,
  *   none for a manual or retry refresh); failures back off from 1 to 15 minutes, or until the
  *   provider's own retry time.
  * - Every snapshot, refresh, login-change and settings-change pass is one operation: it reads
@@ -15,9 +15,9 @@
  * - Rows and reset notices belong to an identity (account plus provider settings). Those of
  *   another identity are never shown; those whose identity can't be saved stay in memory and
  *   go on a login change. For those the file keeps only when their provider was last checked
- *   (with its failures and retry time), so a restarted store waits that check out before it
- *   asks the provider; a login change or settings recheck ends that wait, also one that comes
- *   before the file is read.
+ *   (with its failures and retry time). Without rows after a restart, the store may check again
+ *   30 s (or the configured interval if shorter) after a successful last check; a failed one
+ *   keeps the full interval, its backoff and retry time. A login change or settings recheck ends that wait, also one before the file is read.
  * - Rows also carry their login. A failed refresh keeps the last good rows and records the
  *   error; when one of several logins fails, that login keeps its last rows. Logins that share
  *   an account name are numbered here ("Pro", "Pro 2"), by login, so the numbers stay put;
@@ -33,6 +33,7 @@
  * - Reads from OpenCode and provider fetches have time limits, so `dispose` always ends.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { sanitizeSingleLineDisplaySnippet } from "../lib/display-sanitize.js";
 import { withOpenCodeConfigReadScope } from "../lib/opencode-config-files.js";
 import { classifyError, RETRY_WAIT_MAX_MS } from "./errors.js";
 import { joinNotices, readSavedState, rowSlot, writeSavedState, } from "./persist.js";
@@ -71,7 +72,6 @@ export function withTimeout(promise, ms, message) {
 function backoffMs(failures) {
     return Math.min(BACKOFF_MAX_MS, BACKOFF_FIRST_MS * 2 ** (failures - 1));
 }
-/** When an entry's provider was last checked; none before its first check. */
 function lastCheckOf(entry) {
     if (entry?.checkedAtMs === undefined)
         return undefined;
@@ -82,14 +82,20 @@ function lastCheckOf(entry) {
         ...(retryAtMs === undefined ? {} : { retryAtMs }),
     };
 }
-function isDue(last, reason, minIntervalMs, nowMs) {
-    if (reason === "manual" || reason === "retry")
+function isDue(last, reason, minIntervalMs, nowMs, providerMinIntervalMs) {
+    if (reason === "manual")
+        return true;
+    // The retry after a model's limit error checks at once, except past a provider's own floor.
+    const hasOwnFloor = providerMinIntervalMs !== undefined && providerMinIntervalMs > 0;
+    if (reason === "retry" && !hasOwnFloor)
         return true;
     if (last === undefined || last.checkedAtMs > nowMs)
         return true;
-    // The one exception to the configured minimum: a model turn just used quota, so it may
-    // refresh 30 s after the last check even when `minIntervalMs` is longer.
-    let waitMs = reason === "turn" ? Math.min(minIntervalMs, TURN_MIN_INTERVAL_MS) : minIntervalMs;
+    // A model turn just used quota, so it may refresh 30 s after the last check even when
+    // `minIntervalMs` is longer; a provider's own `minIntervalMs` is a hard floor.
+    let waitMs = reason === "turn" && providerMinIntervalMs === undefined
+        ? Math.min(minIntervalMs, TURN_MIN_INTERVAL_MS)
+        : minIntervalMs;
     if (last.failures > 0)
         waitMs = Math.max(waitMs, backoffMs(last.failures));
     if (nowMs - last.checkedAtMs < waitMs)
@@ -97,6 +103,51 @@ function isDue(last, reason, minIntervalMs, nowMs) {
     // A retry time waits at most a day (the most a reply can ask), so a far one never stalls checks.
     const { retryAtMs } = last;
     return (retryAtMs === undefined || nowMs >= Math.min(retryAtMs, last.checkedAtMs + RETRY_WAIT_MAX_MS));
+}
+/** Independently checked entries share one display/export group, in configured order. */
+function groupedExport(parts, provider) {
+    if (parts.length === 1)
+        return parts[0];
+    const entries = [];
+    const errors = [];
+    const sources = new Map();
+    let fetchedAt;
+    for (const part of parts) {
+        if ("fetchedAt" in part)
+            fetchedAt = Math.max(fetchedAt ?? 0, part.fetchedAt);
+        if ("entries" in part)
+            entries.push(...part.entries);
+        if (part.status === "partial")
+            errors.push(...part.errors);
+        if (part.status === "error")
+            errors.push({ label: provider.label, message: part.error });
+        for (const source of part.sources ?? []) {
+            if (!sources.has(source.id) || !("status" in source) || source.status !== "unavailable") {
+                sources.set(source.id, source);
+            }
+        }
+    }
+    // Rows with identical labels are numbered together, including in the export.
+    const numbered = entries.map((entry) => {
+        const row = provider.rows.find((row) => row.id === entry.id);
+        if (!row || row.account === entry.account)
+            return entry;
+        const { account: _account, ...fields } = entry;
+        const account = row.account ? ` (${row.account})` : "";
+        return {
+            ...fields,
+            name: sanitizeSingleLineDisplaySnippet(`${provider.label}${account} ${row.label}`, 300),
+            ...(row.account ? { account: row.account } : {}),
+        };
+    });
+    const sourceList = sources.size ? { sources: [...sources.values()] } : {};
+    if (fetchedAt === undefined)
+        return { status: "unavailable", ...sourceList };
+    if (errors.length === 0)
+        return { status: "ok", fetchedAt, entries: numbered, ...sourceList };
+    return numbered.length
+        ? { status: "partial", fetchedAt, entries: numbered, errors, ...sourceList }
+        : { status: "error", fetchedAt, error: errors[0].message, ...sourceList };
 }
 /** Each fetched row with its login, shortened to a hash of the keyed id it arrives as. */
 function loginRows(result) {
@@ -255,7 +306,6 @@ export function createQuotaStore(deps) {
     let unsaved = false;
     /** Names this store in its snapshots, so a TUI can tell a restarted server apart. */
     const serverId = randomUUID();
-    /** The last snapshot's revision; each next snapshot gets one more. */
     let revision = 0;
     /** The provider ids subscribers last heard of, per credential source. */
     const heardProviders = new Map();
@@ -326,7 +376,7 @@ export function createQuotaStore(deps) {
     }
     async function writeFile(file) {
         const saved = new Map();
-        for (const [key, { persist: keep, debug: _memoryOnly, exportPart: _alsoMemoryOnly, ...entry },] of entries) {
+        for (const [key, { persist: keep, checkId: _checkId, debug: _memoryOnly, exportPart: _alsoMemoryOnly, ...entry },] of entries) {
             if (keep)
                 saved.set(key, entry);
         }
@@ -334,9 +384,10 @@ export function createQuotaStore(deps) {
         const lastChecks = new Map();
         for (const entry of entries.values()) {
             const lastCheck = entry.persist ? undefined : lastCheckOf(entry);
-            const other = lastChecks.get(entry.providerId);
+            const checkId = entry.checkId ?? entry.providerId;
+            const other = lastChecks.get(checkId);
             if (lastCheck && (!other || other.checkedAtMs < lastCheck.checkedAtMs)) {
-                lastChecks.set(entry.providerId, lastCheck);
+                lastChecks.set(checkId, lastCheck);
             }
         }
         try {
@@ -392,7 +443,7 @@ export function createQuotaStore(deps) {
         const scope = source.scope === undefined ? "" : hashText(source.scope, 32);
         const keys = new Map();
         await Promise.all(source.providers.map(async (provider) => {
-            keys.set(provider.id, await resolveKey(provider, scope));
+            keys.set(provider.key ?? provider.id, await resolveKey(provider, scope));
         }));
         const operation = { generation: startedIn, source, keys, model, scope, sessionID };
         forgetInactiveSessions();
@@ -410,24 +461,55 @@ export function createQuotaStore(deps) {
         const nowMs = now();
         const current = isCurrent(operation);
         const resetNotices = [];
-        const providers = operation.source.providers.map((provider) => {
-            const key = current ? operation.keys.get(provider.id)?.key : undefined;
+        const groups = new Map();
+        for (const provider of operation.source.providers) {
+            const key = current ? operation.keys.get(provider.key ?? provider.id)?.key : undefined;
             const entry = key === undefined ? undefined : entries.get(key);
             for (const notice of entry?.notices ?? []) {
                 if (nowMs - notice.atMs <= RESET_NOTICE_KEEP_MS)
                     resetNotices.push(notice);
             }
-            return {
+            const snapshot = {
                 providerId: provider.id,
                 label: provider.label,
-                rows: shownRows(entry?.rows ?? []),
+                rows: [],
                 ...(entry?.okAtMs === undefined ? {} : { okAtMs: entry.okAtMs }),
                 ...(entry?.checkedAtMs === undefined ? {} : { checkedAtMs: entry.checkedAtMs }),
                 ...(entry?.error === undefined ? {} : { error: entry.error }),
                 refreshing: key !== undefined && fetching.has(key),
-                debug: entry?.debug ?? [],
-                ...(entry?.exportPart === undefined ? {} : { exportPart: entry.exportPart }),
+                debug: [...(entry?.debug ?? [])],
             };
+            const exportPart = entry?.exportPart ??
+                (entry?.checkedAtMs === undefined
+                    ? undefined
+                    : provider.restoreExportPart?.({ ...snapshot, rows: shownRows(entry.rows) }));
+            const group = groups.get(provider.id);
+            if (!group) {
+                groups.set(provider.id, {
+                    snapshot,
+                    rows: [...(entry?.rows ?? [])],
+                    parts: exportPart ? [exportPart] : [],
+                });
+                continue;
+            }
+            group.rows.push(...(entry?.rows ?? []));
+            if (exportPart)
+                group.parts.push(exportPart);
+            // A group is only as fresh as its oldest part: "checked … ago" and the retry wait read okAtMs.
+            if (snapshot.okAtMs !== undefined)
+                group.snapshot.okAtMs = Math.min(group.snapshot.okAtMs ?? snapshot.okAtMs, snapshot.okAtMs);
+            if (snapshot.checkedAtMs !== undefined)
+                group.snapshot.checkedAtMs = Math.max(group.snapshot.checkedAtMs ?? 0, snapshot.checkedAtMs);
+            if (snapshot.error && !group.snapshot.error)
+                group.snapshot.error = snapshot.error;
+            group.snapshot.refreshing ||= snapshot.refreshing;
+            group.snapshot.debug?.push(...(snapshot.debug ?? []));
+        }
+        const providers = [...groups.values()].map(({ snapshot, rows, parts }) => {
+            snapshot.rows = shownRows(rows);
+            if (parts.length)
+                snapshot.exportPart = groupedExport(parts, snapshot);
+            return snapshot;
         });
         revision += 1;
         const snapshot = {
@@ -458,7 +540,7 @@ export function createQuotaStore(deps) {
         return providerIdsForModel(model).filter((id) => shown.has(id));
     }
     function providerIdsOf(operation) {
-        return JSON.stringify(operation.source.providers.map((provider) => provider.id));
+        return JSON.stringify(operation.source.providers.map((provider) => provider.key ?? provider.id));
     }
     function emit(operation) {
         if (listeners.size === 0 || !isCurrent(operation))
@@ -502,6 +584,7 @@ export function createQuotaStore(deps) {
         entries.set(where.key, {
             providerId: provider.id,
             persist: where.persist,
+            ...(provider.key ? { checkId: provider.key } : {}),
             rows,
             ...(okAtMs === undefined ? {} : { okAtMs }),
             checkedAtMs: nowMs,
@@ -510,7 +593,9 @@ export function createQuotaStore(deps) {
             // login that can't be saved counts on from the file's last check.
             failures: error === undefined
                 ? 0
-                : (previous?.failures ?? fileLastCheck(provider.id, where)?.failures ?? 0) + 1,
+                : (previous?.failures ??
+                    fileLastCheck(provider.key ?? provider.id, where)?.failures ??
+                    0) + 1,
             debug: result.debug,
             ...(exportPart === undefined ? {} : { exportPart }),
             notices,
@@ -519,7 +604,7 @@ export function createQuotaStore(deps) {
                 : (previous?.resetSeenAtMs ?? {}),
         });
         if (!where.persist)
-            lastChecksFromFile.delete(provider.id);
+            lastChecksFromFile.delete(provider.key ?? provider.id);
         persist();
     }
     async function fetchProvider(provider, key) {
@@ -539,56 +624,73 @@ export function createQuotaStore(deps) {
                 fetching.delete(key);
         }
     }
+    /** True when a fetch ran; a manual caller joining a skipped pass must still fetch. */
     async function refreshProviderNow(operation, provider, reason) {
-        const where = operation.keys.get(provider.id);
+        const providerKey = provider.key ?? provider.id;
+        const where = operation.keys.get(providerKey);
         if (!where)
-            return;
+            return false;
         const minIntervalMs = provider.minIntervalMs ?? operation.source.minIntervalMs;
-        // A login that can't be saved has no entry after a restart: the file's last check of its
-        // provider waits instead, so a plugin reload asks no sooner than the last process would.
-        const last = lastCheckOf(entries.get(where.key)) ?? fileLastCheck(provider.id, where);
-        if (!isDue(last, reason, minIntervalMs, now()))
-            return;
+        const entry = entries.get(where.key);
+        const memoryLastCheck = lastCheckOf(entry);
+        const restoredLastCheck = memoryLastCheck === undefined ? fileLastCheck(providerKey, where) : undefined;
+        const last = memoryLastCheck ?? restoredLastCheck;
+        // Memory-only rows are lost on restart, but the file still has their provider's last check.
+        // With nothing to show after a successful check, use the 30 s floor for that restored check
+        // alone, unless the provider sets its own minimum. A failed one keeps the full interval and
+        // its backoff and retry time; checks made here keep the full interval.
+        const intervalMs = restoredLastCheck !== undefined &&
+            restoredLastCheck.failures === 0 &&
+            (entry?.rows.length ?? 0) === 0 &&
+            provider.minIntervalMs === undefined
+            ? Math.min(minIntervalMs, TURN_MIN_INTERVAL_MS)
+            : minIntervalMs;
+        if (!isDue(last, reason, intervalMs, now(), provider.minIntervalMs))
+            return false;
         const result = await fetchProvider(provider, where.key);
         // A fetch is stored only under the account it read. A login change (new generation) or
         // another account now (same generation) drops its answer.
         if (!isCurrent(operation))
-            return;
+            return true;
         const after = await withOpenCodeConfigReadScope(() => resolveKey(provider, operation.scope), {
             fresh: true,
         });
         if (!isCurrent(operation))
-            return;
+            return true;
         if (after.key !== where.key) {
-            operation.keys.set(provider.id, after);
-            return;
+            operation.keys.set(providerKey, after);
+            return true;
         }
         record(provider, where, result);
         // Providers with the same identity share new rows across scopes; each view still reads
         // its own keys for providers whose credential source differs.
         forgetInactiveSessions();
         for (const view of views.values()) {
-            if (view.keys.get(provider.id)?.key === where.key)
+            if (view.keys.get(providerKey)?.key === where.key)
                 emit(view);
         }
+        return true;
     }
     function refreshProvider(operation, provider, reason) {
         // A stale operation never joins or starts a refresh: one of the new generation would join
         // its run, which fetches nothing.
         if (disposed || !isCurrent(operation))
             return Promise.resolve();
-        const key = operation.keys.get(provider.id)?.key;
+        const key = operation.keys.get(provider.key ?? provider.id)?.key;
         if (key === undefined)
             return Promise.resolve();
         const running = inFlight.get(key);
         if (running)
-            return running;
+            return running.then((checked) => {
+                if (!checked && reason === "manual")
+                    return refreshProvider(operation, provider, reason);
+            });
         const run = refreshProviderNow(operation, provider, reason).finally(() => {
             if (inFlight.get(key) === run)
                 inFlight.delete(key);
         });
         inFlight.set(key, run);
-        return run;
+        return run.then(() => { });
     }
     /** The providers a refresh asks: all of them, `providerIds`, or those serving `model`. */
     function providersToRefresh(operation, options) {

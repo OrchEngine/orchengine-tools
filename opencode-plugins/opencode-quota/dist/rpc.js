@@ -23,6 +23,24 @@ function schema(check) {
         },
     };
 }
+/**
+ * A Standard Schema for a method input. OpenCode's RPC route takes the input as optional, so a
+ * caller that passes nothing sends no input and the plugin is asked with `undefined`: that is
+ * an empty object here, not a bad request. `null` stays refused.
+ */
+function inputSchema(check) {
+    return {
+        "~standard": {
+            version: 1,
+            vendor: "opencode-quota",
+            validate: (value) => {
+                const input = value === undefined ? {} : value;
+                const issue = check(input);
+                return issue ? { issues: [{ message: issue }] } : { value: input };
+            },
+        },
+    };
+}
 /** The same for event data, which OpenCode requires to be an object. */
 function eventSchema(check) {
     return {
@@ -36,11 +54,9 @@ function eventSchema(check) {
         },
     };
 }
-/** An input with no fields of its own. */
 function checkObjectInput(value) {
     return isRecord(value) ? null : "input must be an object";
 }
-/** An input whose only field is an optional session id. */
 function checkSessionInput(value) {
     return isRecord(value) ? checkOptionalString(value, "sessionID") : "input must be an object";
 }
@@ -60,7 +76,6 @@ function checkSnapshotOutput(value) {
     return isRecord(value) && isRecord(value.snapshot) ? null : "output must carry a snapshot";
 }
 const REFRESH_REASONS = ["poll", "turn", "manual"];
-/** What each usage range needs besides itself. */
 const USAGE_RANGE_NEEDS = {
     today: "nothing",
     "24h": "nothing",
@@ -104,11 +119,11 @@ export const QuotaRpc = {
     },
     methods: {
         snapshot: {
-            input: schema(checkSessionInput),
+            input: inputSchema(checkSessionInput),
             output: schema(checkSnapshotOutput),
         },
         refresh: {
-            input: schema((value) => {
+            input: inputSchema((value) => {
                 if (!isRecord(value))
                     return "input must be an object";
                 if (!REFRESH_REASONS.includes(value.reason)) {
@@ -119,31 +134,31 @@ export const QuotaRpc = {
             output: schema(checkSnapshotOutput),
         },
         notices: {
-            input: schema(checkObjectInput),
+            input: inputSchema(checkObjectInput),
             output: schema((value) => isRecord(value) && typeof value.homeLine === "string"
                 ? null
                 : "output must carry a homeLine string"),
         },
         noticeList: {
-            input: schema(checkObjectInput),
+            input: inputSchema(checkObjectInput),
             output: schema((value) => isRecord(value) && Array.isArray(value.notices) ? null : "output must carry notices"),
         },
         status: {
-            input: schema(checkSessionInput),
+            input: inputSchema(checkSessionInput),
             output: schema((value) => isRecord(value) && typeof value.text === "string" ? null : "output must carry a text"),
         },
         usage: {
-            input: schema(checkUsageInput),
+            input: inputSchema(checkUsageInput),
             output: schema((value) => isRecord(value) && isRecord(value.report) ? null : "output must carry a report"),
         },
         downloadPrices: {
-            input: schema(checkObjectInput),
+            input: inputSchema(checkObjectInput),
             output: schema((value) => isRecord(value) && typeof value.ok === "boolean" && typeof value.message === "string"
                 ? null
                 : "output must carry ok and a message"),
         },
         settings: {
-            input: schema(checkObjectInput),
+            input: inputSchema(checkObjectInput),
             output: schema((value) => isRecord(value) &&
                 isRecord(value.values) &&
                 Array.isArray(value.fromFile) &&
@@ -153,7 +168,7 @@ export const QuotaRpc = {
                 : "output must carry values, fromFile, providers and custom"),
         },
         saveSettings: {
-            input: schema((value) => {
+            input: inputSchema((value) => {
                 if (!isRecord(value) || !isRecord(value.patch))
                     return "input must carry a patch object";
                 const switches = value.customEnabled;
@@ -171,7 +186,7 @@ export const QuotaRpc = {
                 : "output must carry ok and issues"),
         },
         settingsSchema: {
-            input: schema(checkObjectInput),
+            input: inputSchema(checkObjectInput),
             output: schema((value) => isRecord(value) &&
                 isRecord(value.rules) &&
                 Object.values(value.rules).every((rule) => isRecord(rule) && typeof rule.kind === "string") &&

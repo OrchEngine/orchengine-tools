@@ -8,7 +8,6 @@ import { isCanonicalProviderAvailable } from "../lib/provider-availability.js";
 import { resolveQuotaProviderSessionModelIdentity } from "../lib/quota-providers.js";
 import { FIVE_HOUR, failedAccount, fetchEachLogin, fetchError, quotaRow, WEEKLY, } from "./contract.js";
 import { statusDetailsFromRecord } from "./result-helpers.js";
-/** The 5h, Weekly, Usage Credits and Fable weekly rows of one Claude account. */
 function quotaRows(quota, method) {
     const rows = [];
     // A plan without a 5-hour limit (Ultra) or a weekly one (Enterprise) has no such row.

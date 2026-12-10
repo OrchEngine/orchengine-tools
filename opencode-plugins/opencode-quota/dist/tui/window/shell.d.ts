@@ -99,7 +99,6 @@ export type QuotaWindow = {
      * shows the default range. On Home it only says to open a session.
      */
     open(tab: WindowTab | "settings"): void;
-    /** Opens the window on its Usage tab, on `choice`. */
     openUsage(choice: UsageChoice): void;
     /** The `session.composer.top` slot. */
     Slot(props: {
