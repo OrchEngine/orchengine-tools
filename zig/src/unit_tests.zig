@@ -6,6 +6,7 @@ test {
     _ = @import("graph.zig");
     _ = @import("report.zig");
     _ = @import("worker.zig");
+    _ = @import("worker_preview.zig");
     _ = @import("zulip.zig");
     _ = @import("opencode.zig");
     _ = @import("patch_worker.zig");
