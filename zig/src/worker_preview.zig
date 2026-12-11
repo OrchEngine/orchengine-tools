@@ -175,7 +175,6 @@ fn isDeploymentUrl(value: []const u8) bool {
 }
 
 const sha = "0123456789abcdef0123456789abcdef01234567";
-const other_sha = "89abcdef0123456789abcdef0123456789abcdef";
 
 test "runId picks the highest root-SHA pull_request run for the PR" {
     const body =
