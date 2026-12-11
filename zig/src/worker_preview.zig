@@ -140,7 +140,7 @@ fn clean(input: []const u8) []const u8 {
         if (i >= v.len) break;
         v = v[i + 1 ..];
     }
-    if (mem.lastIndexOfScalar(u8, v, 0x1b)) |at| {
+    if (mem.findScalarLast(u8, v, 0x1b)) |at| {
         const s = v[at..];
         if (s.len >= 3 and s[1] == '[' and s[s.len - 1] == 'm') v = v[0..at];
     }
@@ -150,7 +150,7 @@ fn clean(input: []const u8) []const u8 {
 /// Content after a `<token> ` prefix whose token is timestamp-shaped
 /// (digit year, `T` separator, `Z` suffix; no calendar validation).
 fn contentAfterTimestamp(line: []const u8) ?[]const u8 {
-    const space = mem.indexOfScalar(u8, line, ' ') orelse return null;
+    const space = mem.findScalar(u8, line, ' ') orelse return null;
     const token = line[0..space];
     if (token.len < 20) return null;
     const shaped = token[0] >= '0' and token[0] <= '9' and token[4] == '-' and
@@ -165,7 +165,7 @@ fn isDeploymentUrl(value: []const u8) bool {
     const scheme = "https://";
     if (!mem.startsWith(u8, value, scheme)) return false;
     const rest = value[scheme.len..];
-    const dot = mem.indexOfScalar(u8, rest, '.') orelse return false;
+    const dot = mem.findScalar(u8, rest, '.') orelse return false;
     const label = rest[0..dot];
     if (label.len != 8) return false;
     for (label) |b| {
@@ -248,7 +248,7 @@ test "deploymentUrl binds the group URL to the emitted marker" {
         "2026-12-11T14:00:51.0000000Z Post job cleanup.\n";
     const got = deploymentUrl(log) orelse return error.MissingUrl;
     try std.testing.expectEqualStrings(url, got);
-    const at = mem.indexOf(u8, log, deployed_line).?;
+    const at = mem.find(u8, log, deployed_line).?;
     try std.testing.expectEqual(@intFromPtr(log.ptr) + at + deployed_line.len - url.len, @intFromPtr(got.ptr));
 
     // Enclosing SGR around the group lines, fraction-free timestamp.
@@ -293,7 +293,7 @@ test "deploymentUrl rejects unbound, mismatched, and hostile markers" {
     const ts2 = "2026-12-11T14:00:50Z ";
     for (bad_urls) |bad_url| {
         var buf: [512]u8 = undefined;
-        const log = try std.fmt.bufPrint(&buf, "{s}##[group]Run url=\"{s}\"\n{s}##[endgroup]\n{s}Dependency preview deployed: {s}\n", .{ ts1, bad_url, ts1, ts2, bad_url });
+        const log = try mem.print(&buf, "{s}##[group]Run url=\"{s}\"\n{s}##[endgroup]\n{s}Dependency preview deployed: {s}\n", .{ ts1, bad_url, ts1, ts2, bad_url });
         try std.testing.expectEqual(@as(?[]const u8, null), deploymentUrl(log));
     }
 }
