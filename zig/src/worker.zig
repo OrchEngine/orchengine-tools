@@ -176,6 +176,14 @@ fn parseConfig(init: std.process.Init) !Config {
         std.log.err("GITHUB_PREVIEW_TOKEN and GITHUB_PREVIEW_LOGIN must be set together to enable preview comment writes; set both (repo-scoped token whose login is GITHUB_PREVIEW_LOGIN) or unset both", .{});
         return err;
     };
+    if (config.preview_pr < 0) {
+        std.log.err("--pr must be a positive PR number", .{});
+        return error.InvalidPreviewPr;
+    }
+    if (config.preview_pr != 0 and !config.preview_dry_run) {
+        std.log.err("--pr is only valid together with --preview-dry-run", .{});
+        return error.PreviewPrRequiresDryRun;
+    }
     if (config.preview_dry_run) {
         if (config.preview_pr == 0) {
             std.log.err("--preview-dry-run requires --pr NUMBER", .{});
@@ -256,11 +264,13 @@ fn request(
     url: []const u8,
     headers: []const std.http.Header,
     payload: ?[]const u8,
+    redirect_behavior: ?std.http.Client.Request.RedirectBehavior,
 ) !Reply {
     var out: std.Io.Writer.Allocating = .init(ctx.allocator);
     const result = try ctx.http.fetch(.{
         .location = .{ .url = url },
         .method = method,
+        .redirect_behavior = redirect_behavior,
         .extra_headers = headers,
         .payload = payload,
         .response_writer = &out.writer,
@@ -271,12 +281,17 @@ fn request(
 fn githubGet(ctx: Ctx, token: []const u8, url: []const u8) !Reply {
     if (token.len == 0) return error.MissingToken;
     const authorization = try mem.concat(ctx.allocator, u8, &.{ "Bearer ", token });
+    // Authenticated JSON reads never follow redirects (the pattern in
+    // benchmark_worker): Zig 0.17.1 replays extra_headers across hosts,
+    // so a redirect could send the token to an unrelated host. The one
+    // endpoint that legitimately redirects (job logs) is handled
+    // manually in fetchJobLogText, without auth on the second hop.
     const reply = try request(ctx, .GET, url, &.{
         .{ .name = "Authorization", .value = authorization },
         .{ .name = "Accept", .value = "application/vnd.github+json" },
         .{ .name = "X-GitHub-Api-Version", .value = "2026-03-10" },
         .{ .name = "User-Agent", .value = "orchengine-tools" },
-    }, null);
+    }, null, .not_allowed);
     if (reply.status < 200 or reply.status >= 300) return error.GithubHttpStatus;
     return reply;
 }
@@ -416,7 +431,7 @@ fn zulipCall(
     const reply = try request(ctx, method, url, &.{
         .{ .name = "Authorization", .value = authorization },
         .{ .name = "Content-Type", .value = "application/x-www-form-urlencoded" },
-    }, body);
+    }, body, null);
     if (reply.status != 200) return error.ZulipHttpStatus;
     const parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, reply.body, .{}) catch
         return error.ZulipInvalidJson;
@@ -639,14 +654,19 @@ fn fetchDeploymentUrlForJob(ctx: *Ctx, config: Config, job_id: i64) !?[]const u8
     return if (url.len == 0) null else url;
 }
 
-fn resolvePreviewInner(ctx: *Ctx, config: Config, entry: *PrState, number: i64, head_sha: []const u8, selected_job: *?i64) ![]const u8 {
-    const job_id = (try selectPreviewJob(ctx, config, number, head_sha)) orelse return "";
-    selected_job.* = job_id;
+fn resolvePreviewInner(ctx: *Ctx, config: Config, entry: *PrState, number: i64, head_sha: []const u8) ![]const u8 {
+    // A prior successful deployment at this exact head stays current
+    // until a newer same-head deployment is proven: no selected job
+    // (latest missing/failed/running) or no URL in its log keeps it.
+    // Exact-SHA gating in cachedPreviewUrl still suppresses it across
+    // a head change.
+    const job_id = (try selectPreviewJob(ctx, config, number, head_sha)) orelse return cachedPreviewUrl(entry.*, head_sha);
     if (previewCacheMatches(entry.*, head_sha, job_id)) return entry.preview_url;
-    const url = (try fetchDeploymentUrlForJob(ctx, config, job_id)) orelse return "";
+    const url = (try fetchDeploymentUrlForJob(ctx, config, job_id)) orelse return cachedPreviewUrl(entry.*, head_sha);
     // Assign the cache only after every allocation succeeds, so a
     // failure cannot leave SHA/job/URL describing different attempts.
     const new_sha = try ctx.allocator.dupe(u8, head_sha);
+    errdefer ctx.allocator.free(new_sha);
     const new_url = try ctx.allocator.dupe(u8, url);
     entry.preview_sha = new_sha;
     entry.preview_url = new_url;
@@ -655,19 +675,14 @@ fn resolvePreviewInner(ctx: *Ctx, config: Config, entry: *PrState, number: i64, 
 }
 
 /// Resolve the preview URL for this head. Never fails the caller:
-/// preview problems must not block review cards, they only hide
-/// the link. Job selection runs every cycle; the log is fetched only when
-/// the selected (SHA, job ID) is not the cached one. A transient failure
-/// before a newer job was selected keeps the same-head link; a failure
-/// after selecting a different job hides it (the old link belongs to a
-/// superseded attempt).
+/// preview problems must not block review cards. Job selection runs
+/// every cycle; the log is fetched only when the selected (SHA, job ID)
+/// is not the cached one, and the cache is replaced only by a proven
+/// newer deployment. Any failure keeps the same-head link (and hides
+/// the link entirely when there is no same-head cache).
 fn resolvePreview(ctx: *Ctx, config: Config, entry: *PrState, number: i64, head_sha: []const u8) []const u8 {
-    var selected_job: ?i64 = null;
-    return resolvePreviewInner(ctx, config, entry, number, head_sha, &selected_job) catch |err| {
+    return resolvePreviewInner(ctx, config, entry, number, head_sha) catch |err| {
         std.log.warn("preview lookup for PR #{d} failed ({t})", .{ number, err });
-        if (selected_job) |job_id| {
-            if (job_id != entry.preview_job_id) return "";
-        }
         return cachedPreviewUrl(entry.*, head_sha);
     };
 }
@@ -685,7 +700,7 @@ fn ownedPreviewComment(comments: []const std.json.Value, preview_login: []const 
     var best: ?OwnedComment = null;
     for (comments) |comment| {
         const body = stringField(comment, "body") orelse continue;
-        if (mem.find(u8, body, preview_marker) == null) continue;
+        if (!mem.startsWith(u8, body, preview_marker)) continue;
         const login = stringField(jsonField(comment, "user"), "login") orelse continue;
         if (!std.ascii.eqlIgnoreCase(login, preview_login)) continue;
         const id = integerField(comment, "id") orelse continue;
@@ -758,6 +773,7 @@ fn commentIsReadyForSha(body: []const u8, allocator: Allocator, head_sha: []cons
 fn planPreviewComment(allocator: Allocator, head_sha: []const u8, url: []const u8, owned: ?OwnedComment) !PreviewPlan {
     if (url.len == 0 and owned == null) return .{};
     const desired = try previewCommentBody(allocator, head_sha, url);
+    errdefer allocator.free(desired);
     if (owned) |existing| {
         if (mem.eql(u8, existing.body, desired)) {
             allocator.free(desired);
@@ -1099,8 +1115,6 @@ fn syncPr(ctx: *Ctx, config: Config, entries: *std.ArrayList(PrState), pr: std.j
         "" // Official-repo fork head: no legacy CI comment, it would be stale.
     else
         try latestReportUrl(ctx, config, number);
-    if (official) publishPreviewComment(ctx, config, number, sha, report);
-
     const card = try buildCard(ctx.allocator, .{
         .number = number,
         .title = title,
@@ -1115,6 +1129,11 @@ fn syncPr(ctx: *Ctx, config: Config, entries: *std.ArrayList(PrState), pr: std.j
 
     try ensureCard(ctx, config, entry, card, rename);
     topic_applied = true;
+
+    // The Zulip card is updated first; the routine GitHub comment
+    // publish follows it and is fail-soft inside, so it cannot delay
+    // or break the card.
+    if (official) publishPreviewComment(ctx, config, number, sha, report);
 
     if (was_ready and summary.state == .changes_requested and
         !mem.eql(u8, previous_review, "changes_requested"))
@@ -1567,6 +1586,7 @@ test "owned preview comment selection ignores old CI and other authors" {
         \\ {"id":4,"body":"<!-- orchengine-worker-preview --> newest","user":{"login":"Preview-Bot"}},
         \\ {"id":5,"body":"no marker","user":{"login":"preview-bot"}},
         \\ {"id":6,"body":"<!-- orchengine-worker-preview --> no user","user":null},
+        \\ {"id":7,"body":"see <!-- orchengine-worker-preview --> quoted, not owned","user":{"login":"preview-bot"}},
         \\ null]
     ;
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, input, .{});
