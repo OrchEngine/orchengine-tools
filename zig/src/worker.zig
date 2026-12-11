@@ -387,8 +387,9 @@ fn fetchJobLogText(ctx: Ctx, token: []const u8, url: []const u8, allow_http_redi
         .compress => return error.UnsupportedCompressionMethod,
         .identity => 0,
     });
+    // SAFETY: readerDecompressing fully initializes this storage before any read.
     var decompress: std.http.Decompress = undefined;
-    var transfer_buffer: [4096]u8 = undefined;
+    var transfer_buffer: [4096]u8 = @splat(0);
     var out: std.Io.Writer.Allocating = .init(ctx.allocator);
     const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
     _ = try reader.streamRemaining(&out.writer);
@@ -979,11 +980,11 @@ fn runPreviewDryRun(client: *std.http.Client, config: Config, init: std.process.
     const allocator = arena.allocator();
     var ctx = Ctx{ .allocator = allocator, .http = client };
     const number = config.preview_pr;
-    const print = struct {
-        fn f(io: std.Io, text: []const u8) !void {
+    const writeOutput = struct {
+        fn write(io: std.Io, text: []const u8) !void {
             try std.Io.File.writeStreamingAll(.stdout(), io, text);
         }
-    }.f;
+    }.write;
 
     const pr_url = try allocator.print("https://api.github.com/repos/{s}/{s}/pulls/{d}", .{ config.owner, config.repo, number });
     const pr_reply = try githubGet(ctx, config.github_token, pr_url);
@@ -991,10 +992,10 @@ fn runPreviewDryRun(client: *std.http.Client, config: Config, init: std.process.
         return error.GithubInvalidJson;
     const head_sha = stringField(jsonField(parsed.value, "head"), "sha") orelse
         return error.InvalidPullRequestHead;
-    try print(init.io, try allocator.print("PR #{d} head {s}\n", .{ number, head_sha }));
+    try writeOutput(init.io, try allocator.print("PR #{d} head {s}\n", .{ number, head_sha }));
 
     if (!officialSameRepo(config, parsed.value)) {
-        try print(init.io, "not a same-repo OrchEngine/orchengine PR head; official preview does not apply\n");
+        try writeOutput(init.io, "not a same-repo OrchEngine/orchengine PR head; official preview does not apply\n");
         return;
     }
 
@@ -1002,32 +1003,32 @@ fn runPreviewDryRun(client: *std.http.Client, config: Config, init: std.process.
     const preview_url = if (selected_job) |job_id| (try fetchDeploymentUrlForJob(&ctx, config, job_id)) orelse "" else "";
     if (selected_job) |job_id| {
         if (preview_url.len > 0) {
-            try print(init.io, try allocator.print("preview job {d}: {s}\n", .{ job_id, preview_url }));
+            try writeOutput(init.io, try allocator.print("preview job {d}: {s}\n", .{ job_id, preview_url }));
         } else {
-            try print(init.io, try allocator.print("preview job {d} finished without a deployment url in its log\n", .{job_id}));
+            try writeOutput(init.io, try allocator.print("preview job {d} finished without a deployment url in its log\n", .{job_id}));
         }
     } else {
-        try print(init.io, "no finished preview deployment for this head yet\n");
+        try writeOutput(init.io, "no finished preview deployment for this head yet\n");
     }
 
     if (!config.preview_writes) {
-        try print(init.io, "preview writes not configured (GITHUB_PREVIEW_TOKEN + GITHUB_PREVIEW_LOGIN); no GitHub comment would be written\n");
+        try writeOutput(init.io, "preview writes not configured (GITHUB_PREVIEW_TOKEN + GITHUB_PREVIEW_LOGIN); no GitHub comment would be written\n");
         if (preview_url.len > 0) {
-            try print(init.io, try allocator.print("Zulip card would link: Dependency report: [open]({s})\n", .{preview_url}));
+            try writeOutput(init.io, try allocator.print("Zulip card would link: Dependency report: [open]({s})\n", .{preview_url}));
         }
     } else if (validatePreviewIdentity(&ctx, config)) |_| {
         const comments = try listAllIssueComments(&ctx, config, number);
         const owned = ownedPreviewComment(comments, config.preview_login);
         const plan = try planPreviewComment(allocator, head_sha, preview_url, owned);
         switch (plan.action) {
-            .none => try print(init.io, "GitHub comment is already up to date; no write would be made\n"),
-            .create => try print(init.io, try allocator.print("would create the worker-owned comment:\n{s}\n", .{plan.body})),
-            .update => try print(init.io, try allocator.print("would update owned comment {d}:\n{s}\n", .{ plan.comment_id, plan.body })),
+            .none => try writeOutput(init.io, "GitHub comment is already up to date; no write would be made\n"),
+            .create => try writeOutput(init.io, try allocator.print("would create the worker-owned comment:\n{s}\n", .{plan.body})),
+            .update => try writeOutput(init.io, try allocator.print("would update owned comment {d}:\n{s}\n", .{ plan.comment_id, plan.body })),
         }
     } else |err| {
-        try print(init.io, try allocator.print("write token identity check failed ({t}); no GitHub comment would be written\n", .{err}));
+        try writeOutput(init.io, try allocator.print("write token identity check failed ({t}); no GitHub comment would be written\n", .{err}));
     }
-    try print(init.io, "dry run: no GitHub writes and no Zulip calls made\n");
+    try writeOutput(init.io, "dry run: no GitHub writes and no Zulip calls made\n");
 }
 
 fn syncPr(ctx: *Ctx, config: Config, entries: *std.ArrayList(PrState), pr: std.json.Value) !void {
@@ -1636,9 +1637,9 @@ const MockLogServer = struct {
     server: std.Io.net.Server,
     redirect_response: []const u8,
     log_response: []const u8,
-    first_buf: [8192]u8 = undefined,
+    first_buf: [8192]u8 = @splat(0),
     first_len: usize = 0,
-    second_buf: [8192]u8 = undefined,
+    second_buf: [8192]u8 = @splat(0),
     second_len: usize = 0,
     count: usize = 0,
 };
@@ -1666,7 +1667,13 @@ fn mockLogServe(mock: *MockLogServer) void {
     var writer = stream.writer(io, &.{});
     writer.interface.writeAll(mock.redirect_response) catch return;
     writer.interface.flush() catch return;
-    stream.shutdown(io, .send) catch {};
+    // The redirect response was already flushed above, so a failed
+    // shutdown only means the peer left early. Log it and fall through
+    // to the bounded poll for the second request instead of abandoning
+    // the mock (which would leave the client waiting on a dead server).
+    stream.shutdown(io, .send) catch |err| {
+        std.log.warn("mock redirect shutdown failed: {t}", .{err});
+    };
     var fds = [_]std.posix.pollfd{.{ .fd = mock.server.socket.handle, .events = 1, .revents = 0 }};
     const ready = std.posix.poll(&fds, 2000) catch 0;
     if (ready == 0 or fds[0].revents & 1 == 0) return;
