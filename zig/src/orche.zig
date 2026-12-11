@@ -185,18 +185,23 @@ fn cmdVerify(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8, 
     try run(io, &.{ "zig", "build" }, target);
     try run(io, &.{ "zig", "build", "test" }, target);
     try run(io, &.{ "zig", "build", "test", "-Dtsan=true" }, target);
-    try runTask(io, arena, zig_dir, "generation-check.sh", target);
-    try runTask(io, arena, zig_dir, "workflow-e2e.sh", target);
+    // Generation freshness and the e2e harnesses live in the target
+    // repository's own build steps (build/system_tests.zig); the retired
+    // bash task bodies duplicated them in the tooling tarball.
+    try run(io, &.{ "zig", "build", "generation-check" }, target);
+    try run(io, &.{ "zig", "build", "e2e" }, target);
 }
 
 fn cmdE2e(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8) !void {
-    try run(io, &.{ "zig", "build" }, target);
-    try runTask(io, arena, zig_dir, "workflow-e2e.sh", target);
+    _ = arena;
+    _ = zig_dir;
+    try run(io, &.{ "zig", "build", "e2e" }, target);
 }
 
 fn cmdGenerationCheck(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8) !void {
-    try run(io, &.{ "zig", "build" }, target);
-    try runTask(io, arena, zig_dir, "generation-check.sh", target);
+    _ = arena;
+    _ = zig_dir;
+    try run(io, &.{ "zig", "build", "generation-check" }, target);
 }
 
 fn cmdCoverage(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8) !void {
