@@ -80,7 +80,7 @@ pub fn deploymentUrl(log: []const u8) ?[]const u8 {
             if (mem.startsWith(u8, content, group_end)) in_group = false;
             continue;
         }
-        if (mem.startsWith(u8, content, group_run) and mem.endsWith(u8, content, "\"")) {
+        if (mem.startsWith(u8, content, group_run) and content.len > group_run.len and mem.endsWith(u8, content, "\"")) {
             const candidate = content[group_run.len .. content.len - 1];
             expected = if (isDeploymentUrl(candidate)) candidate else null;
             in_group = true;
@@ -263,6 +263,22 @@ test "deploymentUrl binds the group URL to the emitted marker" {
         "2026-12-11T14:00:11Z Dependency preview deployed: " ++ other_url ++ "\n" ++
         header ++ endgroup ++ deployed_line ++ "\n" ++ fake_header;
     try std.testing.expectEqualStrings(url, deploymentUrl(spoof) orelse return error.MissingUrl);
+}
+
+test "deploymentUrl never panics on any truncated prefix" {
+    const log = header ++
+        "2026-12-11T14:00:49Z echo \"Dependency preview deployed: " ++ url ++ "\"\n" ++
+        endgroup ++ deployed_line ++ "\n" ++
+        "2026-12-11T14:00:51Z Post job cleanup.\n";
+    const complete_at = mem.find(u8, log, deployed_line).? + deployed_line.len;
+    for (0..log.len + 1) |i| {
+        const got = deploymentUrl(log[0..i]);
+        if (i < complete_at) {
+            try std.testing.expectEqual(@as(?[]const u8, null), got);
+        } else {
+            try std.testing.expectEqualStrings(url, got orelse return error.MissingUrl);
+        }
+    }
 }
 
 test "deploymentUrl rejects unbound, mismatched, and hostile markers" {
