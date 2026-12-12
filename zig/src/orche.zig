@@ -86,7 +86,7 @@ pub fn main(init: std.process.Init) !void {
     const tools_dir = try resolveToolsDir(arena, cwd, target_abs, tools_arg, init.environ_map);
     const zig_dir = try std.Io.Dir.path.join(arena, &.{ tools_dir, "zig" });
 
-    dispatch(io, arena, zig_dir, target_abs, command, release) catch |err| {
+    dispatch(io, arena, zig_dir, target_abs, command, release, init.environ_map) catch |err| {
         std.debug.print("orche: {s} failed: {s}\n", .{ command, @errorName(err) });
         std.process.exit(1);
     };
@@ -111,15 +111,16 @@ fn dispatch(
     target: []const u8,
     command: []const u8,
     release: bool,
+    environ_map: *const std.process.Environ.Map,
 ) !void {
     if (mem.eql(u8, command, "lint")) return cmdLint(io, arena, zig_dir, target, release);
     if (mem.eql(u8, command, "check")) return cmdCheck(io, arena, zig_dir, target, release);
     if (mem.eql(u8, command, "verify")) return cmdVerify(io, arena, zig_dir, target, release);
     if (mem.eql(u8, command, "e2e")) return cmdE2e(io, arena, zig_dir, target);
     if (mem.eql(u8, command, "generation-check")) return cmdGenerationCheck(io, arena, zig_dir, target);
-    if (mem.eql(u8, command, "coverage")) return cmdCoverage(io, arena, zig_dir, target);
-    if (mem.eql(u8, command, "coverage-view")) return runTask(io, arena, zig_dir, "coverage-view.sh", target);
-    if (mem.eql(u8, command, "test-audit")) return cmdTestAudit(io, arena, zig_dir, target);
+    if (mem.eql(u8, command, "coverage")) return cmdCoverage(io, arena, zig_dir, target, environ_map);
+    if (mem.eql(u8, command, "coverage-view")) return cmdCoverageView(io, arena, target, environ_map);
+    if (mem.eql(u8, command, "test-audit")) return cmdTestAudit(io, arena, zig_dir, target, environ_map);
     if (mem.eql(u8, command, "typecheck-js")) return runNpm(io, arena, target, &.{ "run", "typecheck:js" });
     if (mem.eql(u8, command, "test-js")) return runNpm(io, arena, target, &.{ "run", "test:js" });
     if (mem.eql(u8, command, "build-ui")) return runNpm(io, arena, target, &.{ "run", "build:ui" });
@@ -143,7 +144,7 @@ fn selectZlint(io: Io, arena: Allocator, zig_dir: []const u8, release: bool) ![]
 fn cmdLint(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8, release: bool) !void {
     const bin = try selectZlint(io, arena, zig_dir, release);
     try run(io, &.{bin}, target);
-    try runTask(io, arena, zig_dir, "fmt-check.sh", target);
+    try runFmtCheck(io, arena, target);
 }
 
 fn cmdCheck(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8, release: bool) !void {
@@ -177,7 +178,7 @@ fn cmdCheck(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8, r
 
     const zdepends = try std.Io.Dir.path.join(arena, &.{ zig_dir, "zig-out", "bin", "zigdepends" });
     try run(io, &.{ zdepends, "--check", "--zlint-report", report, target }, null);
-    try runTask(io, arena, zig_dir, "fmt-check.sh", target);
+    try runFmtCheck(io, arena, target);
 }
 
 fn cmdVerify(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8, release: bool) !void {
@@ -204,14 +205,83 @@ fn cmdGenerationCheck(io: Io, arena: Allocator, zig_dir: []const u8, target: []c
     try run(io, &.{ "zig", "build", "generation-check" }, target);
 }
 
-fn cmdCoverage(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8) !void {
+fn cmdCoverage(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8, environ_map: *const std.process.Environ.Map) !void {
+    _ = zig_dir;
     try run(io, &.{ "zig", "build", "test-bin" }, target);
-    try runTask(io, arena, zig_dir, "coverage.sh", target);
+    run(io, &.{ "kcov", "--version" }, target) catch |err| switch (err) {
+        error.FileNotFound => {
+            std.debug.print("orche: coverage: kcov is not installed\n", .{});
+            return error.CommandFailed;
+        },
+        else => return err,
+    };
+    for ([_][]const u8{ ".tmp/coverage", ".tmp/coverage-root", ".tmp/coverage-nodes", ".tmp/coverage-generated" }) |path| {
+        const full = try std.Io.Dir.path.join(arena, &.{ target, path });
+        defer arena.free(full);
+        std.Io.Dir.cwd().deleteTree(io, full) catch {};
+    }
+    const bin_dir = if (environ_map.get("ZIG_OUT")) |zig_out| zig_out else try std.Io.Dir.path.join(arena, &.{ target, "zig-out" });
+    const test_bin = try std.Io.Dir.path.join(arena, &.{ bin_dir, "bin/orchengine-test" });
+    const nodes_bin = try std.Io.Dir.path.join(arena, &.{ bin_dir, "bin/orchengine-test-nodes" });
+    const generated_bin = try std.Io.Dir.path.join(arena, &.{ bin_dir, "bin/orchengine-test-generated" });
+    try run(io, &.{ "kcov", "--include-pattern=src/", ".tmp/coverage-root", test_bin }, target);
+    try run(io, &.{ "kcov", "--include-pattern=src/", ".tmp/coverage-nodes", nodes_bin }, target);
+    try run(io, &.{ "kcov", "--include-pattern=customworkflows/", ".tmp/coverage-generated", generated_bin }, target);
+    try run(io, &.{ "kcov", "--merge", ".tmp/coverage", ".tmp/coverage-root", ".tmp/coverage-nodes", ".tmp/coverage-generated" }, target);
 }
 
-fn cmdTestAudit(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8) !void {
-    try cmdCoverage(io, arena, zig_dir, target);
-    try runTask(io, arena, zig_dir, "test-audit.sh", target);
+fn cmdCoverageView(io: Io, arena: Allocator, target: []const u8, environ_map: *const std.process.Environ.Map) !void {
+    const index = try std.Io.Dir.path.join(arena, &.{ target, ".tmp/coverage/index.html" });
+    std.Io.Dir.cwd().access(io, index, .{}) catch {
+        std.debug.print("orche: run 'orche coverage' first\n", .{});
+        return error.FileNotFound;
+    };
+    const has_display = blk: {
+        if (environ_map.get("DISPLAY")) |value| if (value.len > 0) break :blk true;
+        if (environ_map.get("WAYLAND_DISPLAY")) |value| if (value.len > 0) break :blk true;
+        break :blk false;
+    };
+    if (has_display) {
+        run(io, &.{ "xdg-open", index }, null) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+        std.debug.print("Opened {s}\n", .{index});
+        return;
+    }
+    std.debug.print("Open file://{s}\n", .{index});
+}
+
+fn cmdTestAudit(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8, environ_map: *const std.process.Environ.Map) !void {
+    try cmdCoverage(io, arena, zig_dir, target, environ_map);
+    var test_count: usize = 0;
+    var test_files: usize = 0;
+    for ([_][]const u8{ "src", "customworkflows" }) |dir_name| {
+        const dir_path = try std.Io.Dir.path.join(arena, &.{ target, dir_name });
+        defer arena.free(dir_path);
+        var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        defer dir.close(io);
+        var walker = try dir.walk(arena);
+        defer walker.deinit();
+        while (try walker.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (!mem.endsWith(u8, entry.basename, ".zig")) continue;
+            const data = try entry.dir.readFileAlloc(io, entry.basename, arena, .limited(16 << 20));
+            defer arena.free(data);
+            var file_tests: usize = 0;
+            var lines = mem.splitScalar(u8, data, '\n');
+            while (lines.next()) |line| {
+                if (mem.startsWith(u8, line, "test ")) file_tests += 1;
+            }
+            if (file_tests > 0) test_files += 1;
+            test_count += file_tests;
+        }
+    }
+    std.debug.print("test audit: {d} test declarations across {d} files\n", .{ test_count, test_files });
+    std.debug.print("coverage report: .tmp/coverage/index.html\n", .{});
 }
 
 fn cmdTestUi(io: Io, arena: Allocator, target: []const u8, update: bool) !void {
@@ -232,9 +302,36 @@ fn runTool(io: Io, arena: Allocator, zig_dir: []const u8, name: []const u8) !voi
     try run(io, &.{ "bash", script }, null);
 }
 
-fn runTask(io: Io, arena: Allocator, zig_dir: []const u8, name: []const u8, target: []const u8) !void {
-    const script = try std.Io.Dir.path.join(arena, &.{ zig_dir, "tasks", name });
-    try run(io, &.{ "bash", script, target }, null);
+/// `zig fmt --check` over build.zig and the top-level .zig files in src/
+/// and customworkflows/ (the retired fmt-check.sh glob scope).
+fn runFmtCheck(io: Io, arena: Allocator, target: []const u8) !void {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(arena);
+    try argv.appendSlice(arena, &.{ "zig", "fmt", "--check", "build.zig" });
+    for ([_][]const u8{ "src", "customworkflows" }) |dir_name| {
+        const dir_path = try std.Io.Dir.path.join(arena, &.{ target, dir_name });
+        defer arena.free(dir_path);
+        var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        defer dir.close(io);
+        var names: std.ArrayList([]const u8) = .empty;
+        defer names.deinit(arena);
+        var iterator = dir.iterate();
+        while (try iterator.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (!mem.endsWith(u8, entry.name, ".zig")) continue;
+            try names.append(arena, try arena.print("{s}/{s}", .{ dir_name, entry.name }));
+        }
+        mem.sort([]const u8, names.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return mem.order(u8, a, b) == .lt;
+            }
+        }.lt);
+        try argv.appendSlice(arena, names.items);
+    }
+    try run(io, argv.items, target);
 }
 
 fn runNpm(io: Io, arena: Allocator, target: []const u8, args: []const []const u8) !void {
