@@ -1,63 +1,34 @@
 //! Benchmark worker (Pickle · Benchmark Intern): posts nightly benchmark
 //! summaries to the `#benchmarks` Zulip stream.
 //!
-//! Replaces the "Post the summary to Zulip" step in
-//! `OrchEngine/orchengine`'s benchmark workflow: this process runs on the
-//! PC (systemd user timer), polls the private `orchengine-benchmarks`
-//! repo's `data/history.json` via the GitHub contents API, and posts
-//! a one-line update with dashboard and run links as the first message
-//! of a new topic named for that run (`formatTopic`), so a reply
-//! explaining one run lands under that run's topic instead of in a
-//! single shared feed of unrelated runs.
+//! Runs on the PC (systemd user timer), polls `orchengine-benchmarks`
+//! `data/history.json` via the GitHub contents API, and posts each new
+//! entry as the first message of its own per-run topic (`formatTopic`).
 //!
-//! Cursor semantics (state file shape
-//! `{"last_timestamp": "...", "last_missing_report_for": ...}`; the
-//! second field is null until a missing-benchmark report has been
-//! checkpointed, and state files written before it existed parse with a
-//! null marker):
-//!   * No state file (or an empty cursor): bootstrap at the latest retained
-//!     history entry and post no summaries, so a fresh installation does
-//!     not repost the retained history. The stale check below still
-//!     applies, so bootstrapping onto an already-broken nightly does post
-//!     one missing-benchmark report for that latest entry.
-//!   * Rollback note: pre-change binaries reject the extra state field
-//!     and fail closed with `InvalidState` on every tick until the field
-//!     is stripped by hand. Forward migration (old state, new binary) is
-//!     unaffected.
-//!   * Otherwise replay, in history order, every retained entry after the
-//!     cursor (e.g. all runs published while the PC was down), stopping at
-//!     the first failure and checkpointing the cursor after each
-//!     successful post before moving on to the next entry.
-//!   * Corrupt or unreadable state is an error, never a silent reset to
-//!     "new": a torn legacy state file must be fixed or removed by hand
-//!     rather than causing a repost of the latest entry.
-//!   * When nothing is pending but the latest entry is older than
-//!     `missing_report_after_sec` (48h: at least one full daily cycle
-//!     published nothing, so the workflow is failing, disabled, or its
-//!     publish step is broken), post one missing-benchmark report to
-//!     `#benchmarks` instead of staying silent, checkpointing
-//!     `last_missing_report_for` so a continuing outage reports once per
-//!     stale episode rather than on every daily tick. Without this, a
-//!     broken nightly is indistinguishable from a quiet day, because
-//!     only runs that did publish ever produce a post.
+//! State (`{"last_timestamp", "last_missing_report_for"}`; the marker is
+//! null until a missing-benchmark report is checkpointed, and legacy
+//! files without it parse as null):
+//!   * No cursor: bootstrap at the latest entry, post no summaries. The
+//!     stale check below still applies.
+//!   * Otherwise replay entries after the cursor in order, checkpointing
+//!     after each successful post; stop at the first failure.
+//!   * Corrupt state is an error, never a silent reset to "new".
+//!   * Nothing pending + latest entry older than
+//!     `missing_report_after_sec` (48h): post one missing-benchmark
+//!     report and checkpoint the marker, so a broken or disabled nightly
+//!     reports once per stale episode instead of staying silent.
+//!   * Rollback: pre-change binaries reject the extra field
+//!     (`InvalidState` every tick) until it is stripped by hand.
 //!
-//! State writes are atomic (write a sibling `.tmp` file, sync, rename over
-//! the cursor), and invocations serialise on an exclusive lock on
-//! `<state>.lock`: a second instance that cannot take the lock skips this
-//! tick instead of racing the first instance's posts and checkpoints.
+//! State writes are atomic (tmp file + rename) under an exclusive
+//! `<state>.lock`; a tick that cannot take the lock skips. Posting is
+//! at-least-once: death between Zulip accepting a message and the
+//! checkpoint rename reposts that one entry next run — the webhook
+//! offers no server-side idempotency key, so checkpointing immediately
+//! after each post bounds the window to one entry.
 //!
-//! Residual duplicate window: posting is at-least-once. If the process dies
-//! after Zulip accepts a message but before the checkpoint rename lands,
-//! the next run reposts that one entry. The Slack-incoming webhook returns
-//! no message id, and neither it nor the regular messages API offers an
-//! idempotency key this worker could rely on (`queue_id`/`local_id` are
-//! local-echo fields, not server-side deduplication), so this window
-//! cannot be closed with a reliable API; checkpointing immediately after
-//! each post keeps it to at most one entry.
-//!
-//! Configuration comes from the environment:
-//!   GITHUB_TOKEN, ZULIP_SERVER, ZULIP_EMAIL, ZULIP_API_KEY
-//! Flags: --state FILE --check-only
+//! Config (env): GITHUB_TOKEN, ZULIP_SERVER, ZULIP_EMAIL, ZULIP_API_KEY
+//! Flags: --state FILE, --check-only
 
 const std = @import("std");
 const mem = std.mem;
@@ -72,13 +43,9 @@ const dashboard_url = "https://orchengine-benchmarks.pages.dev/";
 /// Honest fallback link for historical entries that carry no source-run
 /// provenance: the workflow's run listing, not some specific run.
 const workflow_runs_url = "https://github.com/OrchEngine/orchengine/actions/workflows/benchmark.yml";
-/// A latest published entry older than this, with nothing newer, means
-/// at least one full daily cycle produced no benchmark entry — the
-/// workflow is failing, disabled, or its publish step never landed — so
-/// the worker posts a missing-benchmark report instead of staying
-/// silent. 48h tolerates GitHub schedule delays and a worker run that
-/// lands before that day's publish completes; the backlog replay in
-/// `run` still posts any entries that did publish in the meantime.
+/// Latest entry older than this means a full daily cycle published
+/// nothing (workflow failing/disabled/publish broken): report it. 48h
+/// tolerates schedule delays and publish lag.
 const missing_report_after_sec: i64 = 48 * 60 * 60;
 
 const Config = struct {
@@ -99,23 +66,19 @@ const HistoryEntry = struct {
     commit: []const u8,
     runner: []const u8,
     zig_version: []const u8 = "",
-    /// Source workflow-run URL recorded by the benchmark workflow when it
-    /// publishes the entry. Historical entries omit it; `formatSummary`
-    /// then falls back to the workflow listing instead of guessing a run.
+    /// Recorded by the publisher; null on historical entries, which fall
+    /// back to the workflow listing in `formatSummary`.
     workflow_run_url: ?[]const u8 = null,
-    /// Run ID stamped onto entries by the workflow's publish job.
-    /// `formatSummary` builds the run link from it when no explicit
-    /// `workflow_run_url` was recorded.
+    /// Stamped by the publish job; `formatSummary` links the run from it
+    /// when no explicit URL was recorded.
     run_id: ?[]const u8 = null,
     benchmarks: []const Bench,
 };
 
 const State = struct {
     last_timestamp: []const u8,
-    /// Timestamp of the latest history entry a missing-benchmark report
-    /// was already posted for, so a continuing outage reports once per
-    /// stale episode instead of on every daily tick. State files written
-    /// before this field existed parse as null.
+    /// Latest entry a missing-benchmark report was already posted for
+    /// (null in legacy state files).
     last_missing_report_for: ?[]const u8 = null,
 };
 
@@ -131,11 +94,8 @@ fn run(allocator: Allocator, init: std.process.Init) !void {
     const io = init.io;
     const config = try parseConfig(allocator, init);
 
-    // Serialise real runs: holding the lock across the whole
-    // fetch -> post -> checkpoint cycle prevents a timer tick that overlaps
-    // a still-running worker from double-posting the same entries. The
-    // lock is non-blocking; a skipped tick is picked up by the next one.
-    // `--check-only` posts and writes nothing, so it needs no lock.
+    // Hold the lock across fetch -> post -> checkpoint so overlapping
+    // ticks cannot double-post. Non-blocking; --check-only needs no lock.
     var lock_file: ?std.Io.File = null;
     if (!config.check_only) {
         lock_file = try tryAcquireStateLock(allocator, io, config.state_path);
@@ -194,10 +154,8 @@ fn run(allocator: Allocator, init: std.process.Init) !void {
         return;
     }
 
-    // Replay in history order. Each entry is checkpointed immediately
-    // after its post succeeds, and any failure stops the loop (the error
-    // propagates via `try`), so the next run resumes after the last
-    // checkpointed entry. See the residual duplicate window above.
+    // Checkpoint after each post; a failure stops the loop and the next
+    // run resumes after the last checkpoint. See header.
     for (pending) |entry| {
         const topic = try formatTopic(allocator, entry);
         const text = try formatSummary(allocator, entry);
@@ -206,9 +164,7 @@ fn run(allocator: Allocator, init: std.process.Init) !void {
         try saveState(allocator, io, config.state_path, .{ .last_timestamp = entry.timestamp, .last_missing_report_for = reported_missing_for });
     }
 
-    // Replaying a backlog can itself end at a stale latest entry (the
-    // PC was down, then the benchmark broke): report that in the same
-    // run instead of waiting for the next daily tick to notice.
+    // A replay ending at a stale latest entry reports it in this run.
     try reportMissingBenchmark(allocator, io, zclient, config, latest, latest.timestamp, reported_missing_for);
 }
 
@@ -235,10 +191,8 @@ fn parseConfig(allocator: Allocator, init: std.process.Init) !Config {
     return config;
 }
 
-/// Takes the exclusive lock on `<state_path>.lock` without blocking.
-/// Returns null when another instance already holds it. The caller keeps
-/// the returned file open (and locked) for the whole run; closing it
-/// releases the lock.
+/// Non-blocking exclusive lock on `<state_path>.lock`; null if another
+/// instance holds it. Keep the file open for the whole run.
 fn tryAcquireStateLock(allocator: Allocator, io: std.Io, state_path: []const u8) !?std.Io.File {
     if (std.Io.Dir.path.dirname(state_path)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
     const lock_path = try mem.concat(allocator, u8, &.{ state_path, ".lock" });
@@ -295,15 +249,10 @@ fn githubGet(allocator: Allocator, client: *std.http.Client, token: []const u8, 
     const result = try client.fetch(.{
         .location = .{ .url = url },
         .method = .GET,
-        // Authenticated request: never follow a redirect, so the client
-        // cannot replay Authorization to a redirect target. The raw
-        // contents endpoint answers 200 inline, so a redirect is an
-        // error here, not a path to follow. Authorization must go in
-        // extra_headers: the pinned Zig 0.17.1 HTTP client serializes
-        // only extra_headers when sending, while privileged_headers are
-        // merely tracked for redirect stripping and never emitted --
-        // placing the header there would silently send the request
-        // unauthenticated.
+        // Never follow redirects (no Authorization replay); the raw
+        // endpoint answers 200 inline. Authorization goes in
+        // extra_headers: privileged_headers are never serialized by the
+        // pinned client and would send the request unauthenticated.
         .redirect_behavior = .not_allowed,
         .extra_headers = &.{
             .{ .name = "Authorization", .value = authorization },
@@ -336,11 +285,8 @@ fn parseHistory(allocator: Allocator, body: []const u8) ![]HistoryEntry {
     return entries.value;
 }
 
-/// Entries still to post for `cursor`, in history order. History is
-/// appended chronologically (the publish step appends one entry per run),
-/// so the pending set is the suffix after the last entry at or before the
-/// cursor. A cursor that no longer appears in the retained history (e.g.
-/// its entry aged out) still selects every retained entry after it by
+/// Entries after `cursor`, in history order (history is chronological).
+/// A cursor that aged out of retained history still selects by
 /// timestamp; a cursor newer than every entry selects nothing.
 fn pendingEntries(entries: []const HistoryEntry, cursor: []const u8) []const HistoryEntry {
     var start: usize = 0;
@@ -356,19 +302,10 @@ fn provenanceUrl(entry: HistoryEntry) ?[]const u8 {
     return url;
 }
 
-/// Topic for one history entry's post: one topic per nightly run, named
-/// `Nightly benchmark · <date> · <commit> · <runner>`, so each run's
-/// summary is the first message of its own topic and follow-up replies
-/// (e.g. an explanation of a regression in that run) land under that
-/// topic. The runner keeps same-day runs on different runners in
-/// distinct topics; a same-day, same-commit, same-runner re-run (even a
-/// distinct `workflow_dispatch` with its own run id) shares the topic,
-/// grouping the summaries under the date/commit they have in common.
-/// Topics are plain text (no markdown backticks). The runner segment
-/// is omitted for entries that carry none. The result is capped at
-/// Zulip's 60-codepoint topic maximum, truncating the runner tail
-/// first (date and commit always fit), so an over-long future runner
-/// label cannot wedge posting on a rejected topic.
+/// One topic per run: `Nightly benchmark · <date> · <commit> · <runner>`.
+/// Same-day/same-commit/same-runner re-runs share it; runner is omitted
+/// when empty. Capped at Zulip's 60-codepoint maximum by truncating the
+/// runner tail (date and commit always fit).
 fn formatTopic(allocator: Allocator, entry: HistoryEntry) ![]const u8 {
     const date = if (entry.timestamp.len >= 10) entry.timestamp[0..10] else entry.timestamp;
     const full: []u8 = if (entry.runner.len == 0)
@@ -411,14 +348,9 @@ fn formatSummary(allocator: Allocator, entry: HistoryEntry) ![]const u8 {
     });
 }
 
-/// Posts the missing-benchmark report when the latest published entry
-/// is stale (see `missingReportDue`) and no report has been posted for
-/// that latest entry yet, then checkpoints `last_missing_report_for`.
-/// This is the only signal a broken nightly produces in Zulip: without
-/// it, a failing or disabled benchmark workflow is indistinguishable
-/// from a quiet day, because the pending-entry path only ever posts runs
-/// that did publish. `--check-only` prints the would-be post and
-/// writes nothing, matching the pending-entry path.
+/// Post the missing-benchmark report if due (see `missingReportDue`)
+/// and checkpoint the marker. `--check-only` prints instead of posting
+/// or writing.
 fn reportMissingBenchmark(allocator: Allocator, io: std.Io, zclient: zulip.Client, config: Config, latest: HistoryEntry, cursor: []const u8, reported_for: ?[]const u8) !void {
     const now_sec: i64 = @divTrunc(std.Io.Clock.real.now(io).toMicroseconds(), 1_000_000);
     if (!missingReportDue(latest.timestamp, reported_for, now_sec)) return;
@@ -433,11 +365,8 @@ fn reportMissingBenchmark(allocator: Allocator, io: std.Io, zclient: zulip.Clien
     try saveState(allocator, io, config.state_path, .{ .last_timestamp = cursor, .last_missing_report_for = latest.timestamp });
 }
 
-/// Whether a missing-benchmark report is due: the latest entry is older
-/// than `missing_report_after_sec` and no report was posted for that
-/// exact latest entry yet. An unparseable timestamp, or one in the
-/// future, is never due; the string-ordered cursor logic still governs
-/// posting summaries for such entries.
+/// Due when the latest entry is older than `missing_report_after_sec`
+/// and unreported. Malformed or future timestamps are never due.
 fn missingReportDue(latest_timestamp: []const u8, reported_for: ?[]const u8, now_sec: i64) bool {
     if (reported_for) |reported| {
         if (mem.eql(u8, reported, latest_timestamp)) return false;
@@ -446,19 +375,14 @@ fn missingReportDue(latest_timestamp: []const u8, reported_for: ?[]const u8, now
     return now_sec - latest_sec > missing_report_after_sec;
 }
 
-/// Topic for the missing-benchmark report, named for the last entry that
-/// did publish (`Nightly benchmark missing · <date>`), so the report
-/// sits apart from that run's own per-run topic and the next successful
-/// run starts a fresh topic again.
+/// `Nightly benchmark missing · <date of last published entry>`.
 fn formatMissingTopic(allocator: Allocator, entry: HistoryEntry) ![]const u8 {
     const date = if (entry.timestamp.len >= 10) entry.timestamp[0..10] else entry.timestamp;
     return allocator.print("Nightly benchmark missing · {s}", .{date});
 }
 
-/// One-line missing-benchmark report, mirroring `formatSummary`'s
-/// shape: when publishing stopped, the last good commit, and links to
-/// the dashboard day page and the workflow run listing where the
-/// failure itself can be inspected.
+/// One-line report: when publishing stopped, last good commit, and
+/// links to the dashboard day page and the workflow run listing.
 fn formatMissingSummary(allocator: Allocator, entry: HistoryEntry, now_sec: i64) ![]const u8 {
     const date = if (entry.timestamp.len >= 10) entry.timestamp[0..10] else entry.timestamp;
     const age_days: i64 = blk: {
@@ -468,10 +392,8 @@ fn formatMissingSummary(allocator: Allocator, entry: HistoryEntry, now_sec: i64)
     return allocator.print("**Nightly benchmark missing** · no new run published since {s} · latest entry `{s}` ({d} days ago) · [dashboard]({s}{s}) · [workflow runs]({s})", .{ date, entry.commit, age_days, dashboard_url, date, workflow_runs_url });
 }
 
-/// Seconds since the Unix epoch for an ISO-8601 UTC timestamp
-/// (`2026-12-09T01:10:08.070Z`): only the `YYYY-MM-DDTHH:MM:SS` prefix
-/// is parsed; fractional seconds and anything after them are ignored.
-/// Returns null for a malformed prefix or an out-of-range field.
+/// Epoch seconds for ISO-8601 UTC timestamps: parses the
+/// `YYYY-MM-DDTHH:MM:SS` prefix only; null if malformed/out of range.
 fn parseTimestampSec(timestamp: []const u8) ?i64 {
     if (timestamp.len < 19) return null;
     if (timestamp[4] != '-' or timestamp[7] != '-' or timestamp[10] != 'T' or timestamp[13] != ':' or timestamp[16] != ':') return null;
@@ -610,10 +532,8 @@ test "formatTopic names one topic per run from date, commit and runner" {
     defer std.testing.allocator.free(bare_topic);
     try std.testing.expectEqualStrings("Nightly benchmark · 2026-12-09 · 96b1035e", bare_topic);
 
-    // A same-day, same-commit, same-runner re-run at a different time
-    // (a distinct dispatch with its own run id) shares the topic: the
-    // topic is per (date, commit, runner), not per entry. Pinned so
-    // making it strictly per-run later is a conscious change.
+    // Same-day/same-commit/same-runner re-runs share the topic: it is
+    // per (date, commit, runner), not per entry.
     var rerun = entry;
     rerun.timestamp = "2026-12-09T15:04:05.000Z";
     rerun.run_id = "48299999999";
@@ -766,13 +686,9 @@ test "state lock refuses a second concurrent holder" {
     again.close(io);
 }
 
-// ---------------------------------------------------------------------------
-// Loopback mock for githubGet: proves the Authorization header is actually
-// serialized onto the wire (in extra_headers, not the never-emitted
-// privileged_headers), that redirects are not followed, and that non-2xx
-// statuses surface as GithubHttpStatus. The server thread owns its own Io
-// instance and records the raw request bytes in fixed buffers; the test
-// thread joins it before inspecting them, so no allocation crosses threads.
+// Loopback mock for githubGet: proves Authorization reaches the wire,
+// redirects are not followed, and non-2xx maps to GithubHttpStatus. The
+// server thread records raw request bytes; the test thread joins it first.
 
 const MockGithubServer = struct {
     server: std.Io.net.Server,
@@ -902,11 +818,7 @@ test "githubGet does not follow redirects" {
     try std.testing.expectEqual(@as(usize, 0), outcome.second_request_len);
 }
 
-// ---------------------------------------------------------------------------
-// Loopback mock for the Zulip Slack-incoming endpoint: exercises the
-// `reportMissingBenchmark` wiring (post, checkpoint, check-only no-write,
-// failure leaves the marker untouched) against the same one-request
-// server pattern as the GitHub mock above, extended to read the POST
+// Loopback mock for the Zulip Slack-incoming endpoint; reads the POST
 // body via Content-Length so the posted text can be asserted.
 
 const MockSlackServer = struct {
