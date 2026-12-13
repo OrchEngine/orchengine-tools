@@ -1,7 +1,7 @@
 //! Linux-only task runner for OrchEngine projects.
 //!
-//! The command surface stays stable; the bash task bodies are temporary and
-//! tracked by the multiplatform follow-up ticket.
+//! The command surface stays stable; multiplatform support is tracked by the
+//! follow-up ticket.
 
 const std = @import("std");
 const mem = std.mem;
@@ -116,11 +116,11 @@ fn dispatch(
     if (mem.eql(u8, command, "lint")) return cmdLint(io, arena, zig_dir, target, release);
     if (mem.eql(u8, command, "check")) return cmdCheck(io, arena, zig_dir, target, release);
     if (mem.eql(u8, command, "verify")) return cmdVerify(io, arena, zig_dir, target, release);
-    if (mem.eql(u8, command, "e2e")) return cmdE2e(io, arena, zig_dir, target);
-    if (mem.eql(u8, command, "generation-check")) return cmdGenerationCheck(io, arena, zig_dir, target);
-    if (mem.eql(u8, command, "coverage")) return cmdCoverage(io, arena, zig_dir, target, environ_map);
+    if (mem.eql(u8, command, "e2e")) return cmdE2e(io, target);
+    if (mem.eql(u8, command, "generation-check")) return cmdGenerationCheck(io, target);
+    if (mem.eql(u8, command, "coverage")) return cmdCoverage(io, arena, target, environ_map);
     if (mem.eql(u8, command, "coverage-view")) return cmdCoverageView(io, arena, target, environ_map);
-    if (mem.eql(u8, command, "test-audit")) return cmdTestAudit(io, arena, zig_dir, target, environ_map);
+    if (mem.eql(u8, command, "test-audit")) return cmdTestAudit(io, arena, target, environ_map);
     if (mem.eql(u8, command, "typecheck-js")) return runNpm(io, arena, target, &.{ "run", "typecheck:js" });
     if (mem.eql(u8, command, "test-js")) return runNpm(io, arena, target, &.{ "run", "test:js" });
     if (mem.eql(u8, command, "build-ui")) return runNpm(io, arena, target, &.{ "run", "build:ui" });
@@ -193,20 +193,15 @@ fn cmdVerify(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8, 
     try run(io, &.{ "zig", "build", "e2e" }, target);
 }
 
-fn cmdE2e(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8) !void {
-    _ = arena;
-    _ = zig_dir;
+fn cmdE2e(io: Io, target: []const u8) !void {
     try run(io, &.{ "zig", "build", "e2e" }, target);
 }
 
-fn cmdGenerationCheck(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8) !void {
-    _ = arena;
-    _ = zig_dir;
+fn cmdGenerationCheck(io: Io, target: []const u8) !void {
     try run(io, &.{ "zig", "build", "generation-check" }, target);
 }
 
-fn cmdCoverage(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8, environ_map: *const std.process.Environ.Map) !void {
-    _ = zig_dir;
+fn cmdCoverage(io: Io, arena: Allocator, target: []const u8, environ_map: *const std.process.Environ.Map) !void {
     try run(io, &.{ "zig", "build", "test-bin" }, target);
     run(io, &.{ "kcov", "--version" }, target) catch |err| switch (err) {
         error.FileNotFound => {
@@ -220,7 +215,12 @@ fn cmdCoverage(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8
         defer arena.free(full);
         std.Io.Dir.cwd().deleteTree(io, full) catch {};
     }
-    const bin_dir = if (environ_map.get("ZIG_OUT")) |zig_out| zig_out else try std.Io.Dir.path.join(arena, &.{ target, "zig-out" });
+    const bin_dir = blk: {
+        if (environ_map.get("ZIG_OUT")) |zig_out| {
+            if (zig_out.len > 0) break :blk zig_out;
+        }
+        break :blk try std.Io.Dir.path.join(arena, &.{ target, "zig-out" });
+    };
     const test_bin = try std.Io.Dir.path.join(arena, &.{ bin_dir, "bin/orchengine-test" });
     const nodes_bin = try std.Io.Dir.path.join(arena, &.{ bin_dir, "bin/orchengine-test-nodes" });
     const generated_bin = try std.Io.Dir.path.join(arena, &.{ bin_dir, "bin/orchengine-test-generated" });
@@ -242,18 +242,19 @@ fn cmdCoverageView(io: Io, arena: Allocator, target: []const u8, environ_map: *c
         break :blk false;
     };
     if (has_display) {
-        run(io, &.{ "xdg-open", index }, null) catch |err| switch (err) {
+        if (run(io, &.{ "xdg-open", index }, null)) |_| {
+            std.debug.print("Opened {s}\n", .{index});
+            return;
+        } else |err| switch (err) {
             error.FileNotFound => {},
             else => return err,
-        };
-        std.debug.print("Opened {s}\n", .{index});
-        return;
+        }
     }
     std.debug.print("Open file://{s}\n", .{index});
 }
 
-fn cmdTestAudit(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8, environ_map: *const std.process.Environ.Map) !void {
-    try cmdCoverage(io, arena, zig_dir, target, environ_map);
+fn cmdTestAudit(io: Io, arena: Allocator, target: []const u8, environ_map: *const std.process.Environ.Map) !void {
+    try cmdCoverage(io, arena, target, environ_map);
     var test_count: usize = 0;
     var test_files: usize = 0;
     for ([_][]const u8{ "src", "customworkflows" }) |dir_name| {
