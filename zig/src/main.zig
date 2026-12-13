@@ -40,6 +40,7 @@ const usage =
     \\      --diff <ref|dir>  compare call stacks & imports against a git ref or directory
     \\      --diff-depth <n>  import-graph focus depth for --diff (default: 2)
     \\      --diff-full       include full general report sections in --diff mode
+    \\      --single-file     embed lazy source and graph chunks directly in report.html
     \\  -h, --help            print this help
     \\
     \\Output: report.html, imports.dot/svg, calls.dot/svg, fields.dot/svg.
@@ -70,6 +71,7 @@ pub fn main(init: std.process.Init) !void {
     var diff_arg: ?[]const u8 = null;
     var diff_depth: u32 = 2;
     var diff_full = false;
+    var single_file = false;
     var exclude_args: std.ArrayList([]const u8) = .empty;
     var graph_exclude_args: std.ArrayList([]const u8) = .empty;
 
@@ -190,6 +192,8 @@ pub fn main(init: std.process.Init) !void {
             };
         } else if (mem.eql(u8, arg, "--diff-full")) {
             diff_full = true;
+        } else if (mem.eql(u8, arg, "--single-file")) {
+            single_file = true;
         } else if (mem.startsWith(u8, arg, "-")) {
             std.debug.print("zigdepends: unknown option '{s}'\n\n{s}", .{ arg, usage });
             std.process.exit(2);
@@ -316,18 +320,20 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const diff_ptr: ?*const diff.DiffReport = if (diff_report) |*d| d else null;
-    const paths = try report.write(&m, io, out_dir, with_graphs, diff_ptr);
+    const paths = try report.write(&m, io, out_dir, with_graphs, diff_ptr, .{ .single_file = single_file });
 
     if (diff_ptr != null and !diff_full) {
         const d = diff_ptr.?;
         std.debug.print(
-            "diff vs {s}: +{d}/-{d} fns, +{d}/-{d} calls, +{d}/-{d} stacks, +{d}/-{d} files, +{d}/-{d} imports, +{d}/-{d} mod-imports, {d} struct changes, {d} capability changes\n" ++
+            "diff vs {s}: +{d}/~{d}/-{d} fns, +{d}/-{d} calls, +{d}/-{d} stacks, +{d}/-{d} files, +{d}/-{d} imports, +{d}/-{d} mod-imports, {d} struct changes, {d} capability changes\n" ++
                 "focus:  {d} files (depth {d})\n" ++
+                "assets: {d} KB html · {d} source chunks ({d} KB raw) · graph: {d} KB\n" ++
                 "report: {s}\n" ++
                 "dot:    {s}\n",
             .{
                 d.base_label,
                 d.added_fns.items.len,
+                d.modified_fns.items.len,
                 d.removed_fns.items.len,
                 d.added_calls.items.len,
                 d.removed_calls.items.len,
@@ -343,6 +349,10 @@ pub fn main(init: std.process.Init) !void {
                 d.capability_changes.len,
                 d.focus.count(),
                 d.focus_depth,
+                (paths.html_bytes + 512) / 1024,
+                paths.chunk_count,
+                (paths.chunk_bytes + 512) / 1024,
+                (paths.graph_bytes + 512) / 1024,
                 paths.html,
                 paths.imports_dot,
             },

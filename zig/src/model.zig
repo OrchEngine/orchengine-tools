@@ -185,6 +185,14 @@ pub const Import = struct {
     }
 };
 
+pub const ParamInfo = struct {
+    name: []const u8,
+    type_text: []const u8,
+    is_comptime: bool = false,
+    is_mutable_ptr: bool = false,
+    is_const_ptr: bool = false,
+};
+
 pub const Call = struct {
     name: []const u8,
     receiver: ?[]const u8,
@@ -192,6 +200,11 @@ pub const Call = struct {
     caller: ?u32,
     resolved: ?u32 = null,
     confidence: Confidence = .unresolved,
+    start: u32 = 0,
+    end: u32 = 0,
+    args: []const []const u8 = &.{},
+    call_line_text: []const u8 = "",
+    result_usage: []const u8 = "",
 };
 
 pub const FnInfo = struct {
@@ -211,6 +224,12 @@ pub const FnInfo = struct {
     is_pub: bool,
     /// Reconstructed prototype text: `name(param types) return type`.
     sig_text: ?[]const u8 = null,
+    /// Display signature including parameter names and visibility.
+    display_sig: ?[]const u8 = null,
+    /// Return type expression text.
+    return_text: ?[]const u8 = null,
+    /// Structured parameters in declaration order.
+    param_list: []const ParamInfo = &.{},
     has_doc: bool,
     debt_min: u32 = 0,
     in_call_cycle: bool = false,
@@ -227,10 +246,22 @@ pub const FnInfo = struct {
     logging: bool = false,
     alloc_source: CapSource = .none,
     io_source: CapSource = .none,
+    /// Declared inside a test block (for example a local helper or method on a
+    /// local struct inside a test body).
+    in_test: bool = false,
+    /// Non-public function (or member of a non-public container) reachable from
+    /// tests and not reachable from production (`pub`) declarations.
+    test_only: bool = false,
     /// Call-site indices owned by this function.
     call_sites: std.ArrayList(u32) = .empty,
     /// Caller function ids that resolve to this function.
     callers: std.ArrayList(u32) = .empty,
+
+    /// Function declared inside a test block or non-public function/method only
+    /// reachable from tests.
+    pub fn isTestOnly(self: FnInfo) bool {
+        return self.in_test or self.test_only;
+    }
 };
 
 pub const FileInfo = struct {

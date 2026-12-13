@@ -6,15 +6,83 @@ const graph = @import("graph.zig");
 const Model = model.Model;
 const Gpa = model.Gpa;
 
-pub const FnRef = struct {
+pub const SourceSpan = struct {
+    file: []const u8,
+    source: []const u8,
+    start_line: u32,
+    end_line: u32,
+};
+
+pub const FnDiffStatus = enum {
+    added,
+    modified,
+    removed,
+    unchanged,
+};
+
+pub const FnCatalogEntry = struct {
+    id: []const u8,
     file: []const u8,
     name: []const u8,
+    parent: ?[]const u8 = null,
+    line: u32 = 0,
+    base_line: u32 = 0,
+    status: FnDiffStatus = .unchanged,
+    is_pub: bool = false,
+    sig_changed: bool = false,
+    body_changed: bool = false,
+    cap_changed: bool = false,
+    display_sig: []const u8 = "",
+    base_display_sig: []const u8 = "",
+    params: []const model.ParamInfo = &.{},
+    base_params: []const model.ParamInfo = &.{},
+    return_text: []const u8 = "",
+    base_return_text: []const u8 = "",
+    alloc: []const u8 = "",
+    base_alloc: []const u8 = "",
+    io: []const u8 = "",
+    base_io: []const u8 = "",
+    caller_count: u32 = 0,
+    change_hash: u64 = 0,
+    head_span: ?SourceSpan = null,
+    base_span: ?SourceSpan = null,
+};
+
+pub const CallSiteInfo = struct {
+    caller_id: []const u8,
+    callee_id: []const u8,
+    line: u32 = 0,
+    edge: EdgeMark = .unchanged,
+    receiver: ?[]const u8 = null,
+    args: []const []const u8 = &.{},
+    call_line_text: []const u8 = "",
+    result_usage: []const u8 = "",
+};
+
+pub const StructCatalogEntry = struct {
+    name: []const u8,
+    file: []const u8,
+    line: u32 = 0,
+    kind: ?StructChangeKind = null,
+    members: []const ContractMember = &.{},
+};
+
+pub const FnRef = struct {
+    id: []const u8 = "",
+    file: []const u8,
+    name: []const u8,
+    parent: ?[]const u8 = null,
     line: u32,
     alloc: []const u8 = "",
     io: []const u8 = "",
+    sig_changed: bool = false,
+    body_changed: bool = false,
+    cap_changed: bool = false,
 };
 
 pub const CallEdgeDiff = struct {
+    caller_id: []const u8 = "",
+    callee_id: []const u8 = "",
     caller_file: []const u8,
     caller_name: []const u8,
     callee_file: []const u8,
@@ -29,6 +97,7 @@ pub const CallEdgeDiff = struct {
 pub const EdgeMark = enum { unchanged, added, removed };
 
 pub const Neighbor = struct {
+    id: []const u8 = "",
     file: []const u8,
     name: []const u8,
     line: u32,
@@ -47,6 +116,7 @@ pub const FnNeighborhood = struct {
 };
 
 pub const StackNode = struct {
+    id: []const u8 = "",
     file: []const u8,
     name: []const u8,
     parent: ?[]const u8 = null,
@@ -145,8 +215,10 @@ pub const StructChange = struct {
 pub const CapDelta = enum { unchanged, added, removed, changed };
 
 pub const CapabilityChange = struct {
+    id: []const u8 = "",
     file: []const u8,
     name: []const u8,
+    parent: ?[]const u8 = null,
     line: u32,
     alloc: CapDelta = .unchanged,
     io: CapDelta = .unchanged,
@@ -165,7 +237,12 @@ pub const FileDiffStatus = enum {
 pub const DiffReport = struct {
     base_label: []const u8,
     added_fns: std.ArrayList(FnRef) = .empty,
+    modified_fns: std.ArrayList(FnRef) = .empty,
     removed_fns: std.ArrayList(FnRef) = .empty,
+    changed_fn_ids: std.ArrayList([]const u8) = .empty,
+    fn_catalog: std.StringHashMapUnmanaged(FnCatalogEntry) = .empty,
+    call_sites: std.ArrayList(CallSiteInfo) = .empty,
+    struct_catalog: std.StringHashMapUnmanaged(StructCatalogEntry) = .empty,
     added_calls: std.ArrayList(CallEdgeDiff) = .empty,
     removed_calls: std.ArrayList(CallEdgeDiff) = .empty,
     added_stacks: std.ArrayList(CallStackDiff) = .empty,
@@ -211,22 +288,74 @@ pub const DiffReport = struct {
     }
 };
 
+fn isTestOnlyFn(m: *const Model, f: model.FnInfo) bool {
+    if (f.isTestOnly()) return true;
+    return m.isTestRoot(m.fileLabel(f.file));
+}
+
+fn isTestOnlyType(m: *const Model, t: model.TypeInfo) bool {
+    if (t.isTestOnly()) return true;
+    return m.isTestRoot(m.fileLabel(t.file));
+}
+
 fn fnKey(gpa: Gpa, file_label: []const u8, fn_name: []const u8) ![]const u8 {
     return gpa.print("{s}::{s}", .{ file_label, fn_name });
 }
 
 /// Function identity that keeps same-named methods of different containers apart.
-fn fnCapKey(gpa: Gpa, file_label: []const u8, parent: ?[]const u8, fn_name: []const u8) ![]const u8 {
+pub fn fnCapKey(gpa: Gpa, file_label: []const u8, parent: ?[]const u8, fn_name: []const u8) ![]const u8 {
     if (parent) |p| return gpa.print("{s}::{s}.{s}", .{ file_label, p, fn_name });
     return fnKey(gpa, file_label, fn_name);
+}
+
+fn buildFnIds(gpa: Gpa, m: *const Model) ![]const []const u8 {
+    const ids = try gpa.alloc([]const u8, m.fns.items.len);
+    var counts: std.StringHashMapUnmanaged(u32) = .empty;
+    defer counts.deinit(gpa);
+    for (m.fns.items, 0..) |f, idx| {
+        const base = try fnCapKey(gpa, m.fileLabel(f.file), f.parent, f.name);
+        const gop = try counts.getOrPut(gpa, base);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = 1;
+            ids[idx] = base;
+        } else {
+            gop.value_ptr.* += 1;
+            ids[idx] = try gpa.print("{s}#{d}", .{ base, gop.value_ptr.* });
+        }
+    }
+    return ids;
+}
+
+fn fnSourceSpan(m: *const Model, f: model.FnInfo) ?SourceSpan {
+    if (f.file >= m.files.items.len) return null;
+    const src = m.files.items[f.file].source;
+    if (f.start >= f.end or f.end > src.len) return null;
+    return .{
+        .file = m.fileLabel(f.file),
+        .source = src[f.start..f.end],
+        .start_line = f.line,
+        .end_line = if (f.end_line >= f.line) f.end_line else f.line,
+    };
+}
+
+fn computeChangeHash(base_src: []const u8, head_src: []const u8, base_sig: []const u8, head_sig: []const u8) u64 {
+    var h = std.hash.Wyhash.init(0x5a6967446570);
+    h.update(base_sig);
+    h.update("\x00");
+    h.update(head_sig);
+    h.update("\x00");
+    h.update(base_src);
+    h.update("\x00");
+    h.update(head_src);
+    return h.final();
 }
 
 fn edgeKey(gpa: Gpa, from: []const u8, to: []const u8) ![]const u8 {
     return gpa.print("{s}->{s}", .{ from, to });
 }
 
-fn callKey(gpa: Gpa, caller_file: []const u8, caller_name: []const u8, callee_file: []const u8, callee_name: []const u8) ![]const u8 {
-    return gpa.print("{s}::{s}->{s}::{s}", .{ caller_file, caller_name, callee_file, callee_name });
+fn callIdKey(gpa: Gpa, caller_id: []const u8, callee_id: []const u8) ![]const u8 {
+    return gpa.print("{s}->{s}", .{ caller_id, callee_id });
 }
 
 fn topModuleName(h: *const graph.Hierarchy, file_idx: u32) ?[]const u8 {
@@ -285,26 +414,32 @@ pub fn compute(
         }
     }
 
-    // 2. Functions diff.
+    // 2. Functions diff (using container-qualified, disambiguated IDs).
+    const base_ids = try buildFnIds(gpa, base_model);
+    const head_ids = try buildFnIds(gpa, head_model);
+
     var base_fn_set: std.StringHashMapUnmanaged(u32) = .empty;
     var head_fn_set: std.StringHashMapUnmanaged(u32) = .empty;
     for (base_model.fns.items, 0..) |f, idx| {
-        const k = try fnKey(gpa, base_model.fileLabel(f.file), f.name);
-        try base_fn_set.put(gpa, k, @intCast(idx));
+        if (isTestOnlyFn(base_model, f)) continue;
+        try base_fn_set.put(gpa, base_ids[idx], @intCast(idx));
     }
     const head_fn_is_added = try gpa.alloc(bool, head_model.fns.items.len);
     @memset(head_fn_is_added, false);
 
     var changed_files: std.StringHashMapUnmanaged(void) = .empty;
     for (head_model.fns.items, 0..) |f, idx| {
+        if (isTestOnlyFn(head_model, f)) continue;
         const fl = head_model.fileLabel(f.file);
-        const k = try fnKey(gpa, fl, f.name);
+        const k = head_ids[idx];
         try head_fn_set.put(gpa, k, @intCast(idx));
         if (!base_fn_set.contains(k)) {
             head_fn_is_added[idx] = true;
             try out.added_fns.append(gpa, .{
+                .id = k,
                 .file = fl,
                 .name = f.name,
+                .parent = f.parent,
                 .line = f.line,
                 .alloc = try capLabel(gpa, f, true),
                 .io = try capLabel(gpa, f, false),
@@ -312,13 +447,16 @@ pub fn compute(
             try changed_files.put(gpa, fl, {});
         }
     }
-    for (base_model.fns.items) |f| {
+    for (base_model.fns.items, 0..) |f, idx| {
+        if (isTestOnlyFn(base_model, f)) continue;
         const fl = base_model.fileLabel(f.file);
-        const k = try fnKey(gpa, fl, f.name);
+        const k = base_ids[idx];
         if (!head_fn_set.contains(k)) {
             try out.removed_fns.append(gpa, .{
+                .id = k,
                 .file = fl,
                 .name = f.name,
+                .parent = f.parent,
                 .line = f.line,
                 .alloc = try capLabel(gpa, f, true),
                 .io = try capLabel(gpa, f, false),
@@ -333,15 +471,9 @@ pub fn compute(
     for (base_model.calls.items) |call| {
         const caller_idx = call.caller orelse continue;
         const callee_idx = call.resolved orelse continue;
-        const caller_fn = base_model.fns.items[caller_idx];
-        const callee_fn = base_model.fns.items[callee_idx];
-        const k = try callKey(
-            gpa,
-            base_model.fileLabel(caller_fn.file),
-            caller_fn.name,
-            base_model.fileLabel(callee_fn.file),
-            callee_fn.name,
-        );
+        if (isTestOnlyFn(base_model, base_model.fns.items[caller_idx]) or
+            isTestOnlyFn(base_model, base_model.fns.items[callee_idx])) continue;
+        const k = try callIdKey(gpa, base_ids[caller_idx], base_ids[callee_idx]);
         try base_call_set.put(gpa, k, {});
     }
 
@@ -351,14 +483,17 @@ pub fn compute(
         const callee_idx = call.resolved orelse continue;
         const caller_fn = head_model.fns.items[caller_idx];
         const callee_fn = head_model.fns.items[callee_idx];
+        if (isTestOnlyFn(head_model, caller_fn) or isTestOnlyFn(head_model, callee_fn)) continue;
         const caller_file = head_model.fileLabel(caller_fn.file);
         const callee_file = head_model.fileLabel(callee_fn.file);
-        const k = try callKey(gpa, caller_file, caller_fn.name, callee_file, callee_fn.name);
+        const k = try callIdKey(gpa, head_ids[caller_idx], head_ids[callee_idx]);
         const gop = try head_call_set.getOrPut(gpa, k);
         if (gop.found_existing) continue;
         if (!base_call_set.contains(k)) {
             try added_call_set.put(gpa, k, {});
             try out.added_calls.append(gpa, .{
+                .caller_id = head_ids[caller_idx],
+                .callee_id = head_ids[callee_idx],
                 .caller_file = caller_file,
                 .caller_name = caller_fn.name,
                 .callee_file = callee_file,
@@ -379,13 +514,16 @@ pub fn compute(
         const callee_idx = call.resolved orelse continue;
         const caller_fn = base_model.fns.items[caller_idx];
         const callee_fn = base_model.fns.items[callee_idx];
+        if (isTestOnlyFn(base_model, caller_fn) or isTestOnlyFn(base_model, callee_fn)) continue;
         const caller_file = base_model.fileLabel(caller_fn.file);
         const callee_file = base_model.fileLabel(callee_fn.file);
-        const k = try callKey(gpa, caller_file, caller_fn.name, callee_file, callee_fn.name);
+        const k = try callIdKey(gpa, base_ids[caller_idx], base_ids[callee_idx]);
         if (seen_removed_calls.contains(k)) continue;
         try seen_removed_calls.put(gpa, k, {});
         if (!head_call_set.contains(k)) {
             try out.removed_calls.append(gpa, .{
+                .caller_id = base_ids[caller_idx],
+                .callee_id = base_ids[callee_idx],
                 .caller_file = caller_file,
                 .caller_name = caller_fn.name,
                 .callee_file = callee_file,
@@ -483,19 +621,73 @@ pub fn compute(
     }
 
     // 5. Capability and struct-contract changes.
-    try computeCapabilityChanges(gpa, base_model, head_model, &out);
+    try computeCapabilityChanges(gpa, base_model, base_ids, head_model, head_ids, &out);
     try computeStructChanges(gpa, base_model, head_model, &out);
 
-    // 6. Added call stacks & removed call stacks.
-    try computeAddedCallStacks(gpa, head_model, &base_fn_set, head_fn_is_added, &added_call_set, &out.added_stacks);
-    try computeRemovedCallStacks(gpa, base_model, head_model, &head_fn_set, &head_call_set, &out.removed_stacks);
+    // 5b. Modified functions (signature, body, or capability changes).
+    for (head_model.fns.items, 0..) |hf, idx| {
+        if (isTestOnlyFn(head_model, hf)) continue;
+        const k = head_ids[idx];
+        const base_idx = base_fn_set.get(k) orelse continue;
+        const bf = base_model.fns.items[base_idx];
+        const h_sig = hf.display_sig orelse hf.sig_text orelse hf.name;
+        const b_sig = bf.display_sig orelse bf.sig_text orelse bf.name;
+        const sig_changed = !mem.eql(u8, b_sig, h_sig) or bf.is_pub != hf.is_pub;
+        const h_span = fnSourceSpan(head_model, hf);
+        const b_span = fnSourceSpan(base_model, bf);
+        const body_changed = if (h_span != null and b_span != null)
+            !mem.eql(u8, b_span.?.source, h_span.?.source)
+        else
+            false;
+        const cap_changed = out.cap_changed_keys.contains(k);
+        if (sig_changed or body_changed or cap_changed) {
+            const fl = head_model.fileLabel(hf.file);
+            try out.modified_fns.append(gpa, .{
+                .id = k,
+                .file = fl,
+                .name = hf.name,
+                .parent = hf.parent,
+                .line = hf.line,
+                .alloc = try capLabel(gpa, hf, true),
+                .io = try capLabel(gpa, hf, false),
+                .sig_changed = sig_changed,
+                .body_changed = body_changed,
+                .cap_changed = cap_changed,
+            });
+            try changed_files.put(gpa, fl, {});
+            if (head_files.contains(fl) and !out.file_status.contains(fl)) {
+                try out.file_status.put(gpa, fl, .modified);
+                try out.modified_files.append(gpa, fl);
+            }
+        }
+    }
 
-    try fillStackCaps(gpa, head_model, &out.cap_changed_keys, out.added_stacks.items);
-    try fillStackCaps(gpa, base_model, &out.cap_changed_keys, out.removed_stacks.items);
-    try computeNeighborhoods(gpa, head_model, .head, &head_fn_set, &base_fn_set, &added_call_set, &head_call_set, &out.cap_changed_keys, out.added_stacks.items, out.added_calls.items, &out.head_neighborhoods);
-    try computeNeighborhoods(gpa, base_model, .base, &base_fn_set, &head_fn_set, &added_call_set, &head_call_set, &out.cap_changed_keys, out.removed_stacks.items, out.removed_calls.items, &out.base_neighborhoods);
+    // 6. Added call stacks & removed call stacks.
+    try computeAddedCallStacks(gpa, head_model, head_ids, &base_fn_set, head_fn_is_added, &added_call_set, &out.added_stacks);
+    try computeRemovedCallStacks(gpa, base_model, base_ids, &head_fn_set, &head_call_set, &out.removed_stacks);
+
+    try fillStackCaps(gpa, head_model, head_ids, &out.cap_changed_keys, out.added_stacks.items);
+    try fillStackCaps(gpa, base_model, base_ids, &out.cap_changed_keys, out.removed_stacks.items);
+    try computeNeighborhoods(gpa, head_model, head_ids, .head, &head_fn_set, &base_fn_set, &added_call_set, &head_call_set, &out.cap_changed_keys, out.added_stacks.items, out.added_calls.items, &out.head_neighborhoods);
+    try computeNeighborhoods(gpa, base_model, base_ids, .base, &base_fn_set, &head_fn_set, &added_call_set, &head_call_set, &out.cap_changed_keys, out.removed_stacks.items, out.removed_calls.items, &out.base_neighborhoods);
+
+    // 7. Function catalog, call sites, and struct catalog for the inspector.
+    try populateCatalogAndCallSites(
+        gpa,
+        base_model,
+        base_ids,
+        &base_fn_set,
+        head_model,
+        head_ids,
+        &head_fn_set,
+        &added_call_set,
+        &head_call_set,
+        &out,
+    );
+    try populateStructCatalog(gpa, head_model, &out);
 
     sortFnRefs(out.added_fns.items);
+    sortFnRefs(out.modified_fns.items);
     sortFnRefs(out.removed_fns.items);
     sortFileEdges(out.added_file_edges.items);
     sortFileEdges(out.removed_file_edges.items);
@@ -548,6 +740,7 @@ fn collectImportEdges(
 fn computeAddedCallStacks(
     gpa: Gpa,
     head_model: *const Model,
+    head_ids: []const []const u8,
     base_fn_set: *const std.StringHashMapUnmanaged(u32),
     head_fn_is_added: []const bool,
     added_call_set: *const std.StringHashMapUnmanaged(void),
@@ -572,15 +765,9 @@ fn computeAddedCallStacks(
     for (head_model.calls.items) |call| {
         const caller_idx = call.caller orelse continue;
         const callee_idx = call.resolved orelse continue;
-        const caller_fn = head_model.fns.items[caller_idx];
-        const callee_fn = head_model.fns.items[callee_idx];
-        const k = try callKey(
-            gpa,
-            head_model.fileLabel(caller_fn.file),
-            caller_fn.name,
-            head_model.fileLabel(callee_fn.file),
-            callee_fn.name,
-        );
+        if (isTestOnlyFn(head_model, head_model.fns.items[caller_idx]) or
+            isTestOnlyFn(head_model, head_model.fns.items[callee_idx])) continue;
+        const k = try callIdKey(gpa, head_ids[caller_idx], head_ids[callee_idx]);
         if (added_call_set.contains(k) and !reaches_added[caller_idx]) {
             reaches_added[caller_idx] = true;
             try queue.append(gpa, caller_idx);
@@ -591,6 +778,7 @@ fn computeAddedCallStacks(
     while (q_head < queue.items.len) : (q_head += 1) {
         const cur = queue.items[q_head];
         for (head_model.fns.items[cur].callers.items) |caller_idx| {
+            if (isTestOnlyFn(head_model, head_model.fns.items[caller_idx])) continue;
             if (!reaches_added[caller_idx]) {
                 reaches_added[caller_idx] = true;
                 try queue.append(gpa, caller_idx);
@@ -605,16 +793,16 @@ fn computeAddedCallStacks(
     @memset(is_root, false);
 
     for (head_model.fns.items, 0..) |f, idx| {
-        if (!reaches_added[idx]) continue;
+        if (!reaches_added[idx] or isTestOnlyFn(head_model, f)) continue;
         if (mem.eql(u8, f.name, "main") or (f.is_pub and f.callers.items.len == 0)) {
             is_root[idx] = true;
             try roots.append(gpa, @intCast(idx));
         }
     }
     // Fallback: if some added functions/calls are not reachable from main/0-caller pub fns,
-    // include roots with 0 callers (e.g. tests or private entry points) that reach added code.
+    // include roots with 0 callers (e.g. private entry points) that reach added code.
     for (head_model.fns.items, 0..) |f, idx| {
-        if (!reaches_added[idx] or is_root[idx]) continue;
+        if (!reaches_added[idx] or is_root[idx] or isTestOnlyFn(head_model, f)) continue;
         if (f.callers.items.len == 0) {
             is_root[idx] = true;
             try roots.append(gpa, @intCast(idx));
@@ -637,13 +825,12 @@ fn computeAddedCallStacks(
     for (roots.items) |root_idx| {
         if (out_stacks.items.len >= max_stacks) break;
         var root_count: usize = 0;
-        const root_fn = head_model.fns.items[root_idx];
-        const root_k = try fnKey(gpa, head_model.fileLabel(root_fn.file), root_fn.name);
-        const is_new_root = !base_fn_set.contains(root_k);
+        const is_new_root = !base_fn_set.contains(head_ids[root_idx]);
 
         try dfsAddedStacks(
             gpa,
             head_model,
+            head_ids,
             root_idx,
             root_idx,
             is_new_root,
@@ -675,6 +862,7 @@ fn computeAddedCallStacks(
 fn dfsAddedStacks(
     gpa: Gpa,
     m: *const Model,
+    head_ids: []const []const u8,
     root_idx: u32,
     fn_idx: u32,
     is_new_root: bool,
@@ -703,17 +891,14 @@ fn dfsAddedStacks(
 
     var extended = false;
     const caller_fn = m.fns.items[fn_idx];
-    const caller_file = m.fileLabel(caller_fn.file);
 
     for (caller_fn.call_sites.items) |call_idx| {
         if (out_stacks.items.len >= max_stacks or root_count.* >= max_per_root) break;
         const callee_idx = m.calls.items[call_idx].resolved orelse continue;
         if (on_path[callee_idx]) continue;
-        if (!reaches_added[callee_idx]) continue;
+        if (!reaches_added[callee_idx] or isTestOnlyFn(m, m.fns.items[callee_idx])) continue;
 
-        const callee_fn = m.fns.items[callee_idx];
-        const callee_file = m.fileLabel(callee_fn.file);
-        const ck = try callKey(gpa, caller_file, caller_fn.name, callee_file, callee_fn.name);
+        const ck = try callIdKey(gpa, head_ids[fn_idx], head_ids[callee_idx]);
         const is_added_edge = added_call_set.contains(ck);
 
         extended = true;
@@ -721,6 +906,7 @@ fn dfsAddedStacks(
         try dfsAddedStacks(
             gpa,
             m,
+            head_ids,
             root_idx,
             callee_idx,
             is_new_root,
@@ -752,10 +938,7 @@ fn dfsAddedStacks(
         var sig_buf: std.ArrayList(u8) = .empty;
         for (path_fns.items, 0..) |idx, i| {
             if (i != 0) try sig_buf.appendSlice(gpa, "->");
-            const f = m.fns.items[idx];
-            try sig_buf.appendSlice(gpa, m.fileLabel(f.file));
-            try sig_buf.appendSlice(gpa, "::");
-            try sig_buf.appendSlice(gpa, f.name);
+            try sig_buf.appendSlice(gpa, head_ids[idx]);
         }
         const sig = try sig_buf.toOwnedSlice(gpa);
         if (seen_sigs.contains(sig)) return;
@@ -765,6 +948,7 @@ fn dfsAddedStacks(
         for (path_fns.items, 0..) |idx, i| {
             const f = m.fns.items[idx];
             nodes[i] = .{
+                .id = head_ids[idx],
                 .file = m.fileLabel(f.file),
                 .name = f.name,
                 .parent = f.parent,
@@ -790,29 +974,36 @@ fn dfsAddedStacks(
 fn computeRemovedCallStacks(
     gpa: Gpa,
     base_model: *const Model,
-    head_model: *const Model,
+    base_ids: []const []const u8,
     head_fn_set: *const std.StringHashMapUnmanaged(u32),
     head_call_set: *const std.StringHashMapUnmanaged(void),
     out_stacks: *std.ArrayList(CallStackDiff),
 ) !void {
-    _ = head_model;
     for (base_model.chains.items) |chain| {
         if (chain.nodes.len < 2) continue;
+        var has_test_only = false;
+        for (chain.nodes) |fn_idx| {
+            if (isTestOnlyFn(base_model, base_model.fns.items[fn_idx])) {
+                has_test_only = true;
+                break;
+            }
+        }
+        if (has_test_only) continue;
         var has_missing = false;
         const nodes = try gpa.alloc(StackNode, chain.nodes.len);
         for (chain.nodes, 0..) |fn_idx, i| {
             const f = base_model.fns.items[fn_idx];
             const fl = base_model.fileLabel(f.file);
-            const fk = try fnKey(gpa, fl, f.name);
+            const fk = base_ids[fn_idx];
             const missing_fn = !head_fn_set.contains(fk);
             var missing_edge = false;
             if (i > 0) {
-                const prev = base_model.fns.items[chain.nodes[i - 1]];
-                const ck = try callKey(gpa, base_model.fileLabel(prev.file), prev.name, fl, f.name);
+                const ck = try callIdKey(gpa, base_ids[chain.nodes[i - 1]], fk);
                 missing_edge = !head_call_set.contains(ck);
             }
             if (missing_fn or missing_edge) has_missing = true;
             nodes[i] = .{
+                .id = fk,
                 .file = fl,
                 .name = f.name,
                 .parent = f.parent,
@@ -875,32 +1066,22 @@ fn capDelta(before_needs: bool, after_needs: bool, before_label: []const u8, aft
 fn computeCapabilityChanges(
     gpa: Gpa,
     base_model: *const Model,
+    base_ids: []const []const u8,
     head_model: *const Model,
+    head_ids: []const []const u8,
     out: *DiffReport,
 ) !void {
     var base_caps: std.StringHashMapUnmanaged(u32) = .empty;
-    var base_dups: std.StringHashMapUnmanaged(void) = .empty;
-    for (base_model.fns.items, 0..) |f, idx| {
-        const k = try fnCapKey(gpa, base_model.fileLabel(f.file), f.parent, f.name);
-        const gop = try base_caps.getOrPut(gpa, k);
-        if (gop.found_existing) {
-            try base_dups.put(gpa, k, {});
-        } else {
-            gop.value_ptr.* = @intCast(idx);
-        }
-    }
-    var head_dups: std.StringHashMapUnmanaged(void) = .empty;
-    var seen_head: std.StringHashMapUnmanaged(void) = .empty;
-    for (head_model.fns.items) |f| {
-        const k = try fnCapKey(gpa, head_model.fileLabel(f.file), f.parent, f.name);
-        if ((try seen_head.getOrPut(gpa, k)).found_existing) try head_dups.put(gpa, k, {});
+    for (base_model.fns.items, 0..) |bf, idx| {
+        if (isTestOnlyFn(base_model, bf)) continue;
+        try base_caps.put(gpa, base_ids[idx], @intCast(idx));
     }
 
     var changes: std.ArrayList(CapabilityChange) = .empty;
-    for (head_model.fns.items) |hf| {
+    for (head_model.fns.items, 0..) |hf, idx| {
+        if (isTestOnlyFn(head_model, hf)) continue;
         const fl = head_model.fileLabel(hf.file);
-        const k = try fnCapKey(gpa, fl, hf.parent, hf.name);
-        if (base_dups.contains(k) or head_dups.contains(k)) continue;
+        const k = head_ids[idx];
         const base_idx = base_caps.get(k) orelse continue;
         const bf = base_model.fns.items[base_idx];
 
@@ -913,8 +1094,10 @@ fn computeCapabilityChanges(
         if (alloc_delta == .unchanged and io_delta == .unchanged) continue;
 
         try changes.append(gpa, .{
+            .id = k,
             .file = fl,
             .name = hf.name,
+            .parent = hf.parent,
             .line = hf.line,
             .alloc = alloc_delta,
             .io = io_delta,
@@ -979,6 +1162,7 @@ fn collectTypeMethods(
     out_sigs: *std.StringHashMapUnmanaged([]const u8),
 ) !void {
     for (m.fns.items) |f| {
+        if (isTestOnlyFn(m, f)) continue;
         if (!methodBelongs(f, t)) continue;
         try out_names.put(gpa, f.name, {});
         try out_sigs.put(gpa, f.name, methodSig(f));
@@ -1020,14 +1204,14 @@ fn matchTypes(gpa: Gpa, base_model: *const Model, head_model: *const Model) !Typ
     var head_groups: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty;
     var base_groups: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty;
     for (head_model.types.items, 0..) |t, idx| {
-        if (t.isTestOnly()) continue;
+        if (isTestOnlyType(head_model, t)) continue;
         const k = try typeKey(gpa, head_model.fileLabel(t.file), t.name);
         const gop = try head_groups.getOrPut(gpa, k);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         try gop.value_ptr.append(gpa, @intCast(idx));
     }
     for (base_model.types.items, 0..) |t, idx| {
-        if (t.isTestOnly()) continue;
+        if (isTestOnlyType(base_model, t)) continue;
         const k = try typeKey(gpa, base_model.fileLabel(t.file), t.name);
         const gop = try base_groups.getOrPut(gpa, k);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
@@ -1088,7 +1272,7 @@ fn computeStructChanges(
     var changes: std.ArrayList(StructChange) = .empty;
 
     for (head_model.types.items, 0..) |ht, head_idx| {
-        if (ht.isTestOnly()) continue;
+        if (isTestOnlyType(head_model, ht)) continue;
         const fl = head_model.fileLabel(ht.file);
         const base_idx = head_matches[head_idx];
 
@@ -1240,7 +1424,7 @@ fn computeStructChanges(
     }
 
     for (base_model.types.items, 0..) |bt, base_idx| {
-        if (bt.isTestOnly()) continue;
+        if (isTestOnlyType(base_model, bt)) continue;
         if (base_matched[base_idx]) continue;
         const fl = base_model.fileLabel(bt.file);
 
@@ -1293,19 +1477,17 @@ fn computeStructChanges(
     }
 }
 
-fn neighborKey(gpa: Gpa, f: model.FnInfo, m: *const Model) ![]const u8 {
-    return fnCapKey(gpa, m.fileLabel(f.file), f.parent, f.name);
-}
-
 fn buildNeighbor(
     gpa: Gpa,
     m: *const Model,
+    fn_id: []const u8,
     f: model.FnInfo,
     edge: EdgeMark,
     is_added_fn: bool,
     cap_changed_keys: *const std.StringHashMapUnmanaged(void),
 ) !Neighbor {
     return .{
+        .id = fn_id,
         .file = m.fileLabel(f.file),
         .name = f.name,
         .line = f.line,
@@ -1313,29 +1495,30 @@ fn buildNeighbor(
         .edge = edge,
         .alloc = try capLabel(gpa, f, true),
         .io = try capLabel(gpa, f, false),
-        .cap_changed = cap_changed_keys.contains(try neighborKey(gpa, f, m)),
+        .cap_changed = cap_changed_keys.contains(fn_id),
     };
 }
 
 fn fillStackCaps(
     gpa: Gpa,
     m: *const Model,
+    fn_ids: []const []const u8,
     cap_changed_keys: *const std.StringHashMapUnmanaged(void),
     stacks: []CallStackDiff,
 ) !void {
     var cap_map: std.StringHashMapUnmanaged(u32) = .empty;
-    for (m.fns.items, 0..) |f, idx| {
-        const k = try fnCapKey(gpa, m.fileLabel(f.file), f.parent, f.name);
-        try cap_map.put(gpa, k, @intCast(idx));
+    for (m.fns.items, 0..) |_, idx| {
+        try cap_map.put(gpa, fn_ids[idx], @intCast(idx));
     }
     for (stacks) |*stack| {
         for (stack.nodes) |*n| {
-            const k = try fnCapKey(gpa, n.file, n.parent, n.name);
+            const k = if (n.id.len > 0) n.id else try fnCapKey(gpa, n.file, n.parent, n.name);
             const idx = cap_map.get(k) orelse continue;
             const f = m.fns.items[idx];
+            n.id = fn_ids[idx];
             n.alloc = try capLabel(gpa, f, true);
             n.io = try capLabel(gpa, f, false);
-            n.cap_changed = cap_changed_keys.contains(k);
+            n.cap_changed = cap_changed_keys.contains(n.id);
         }
     }
 }
@@ -1345,6 +1528,7 @@ const NeighborMode = enum { head, base };
 fn computeNeighborhoodFor(
     gpa: Gpa,
     m: *const Model,
+    fn_ids: []const []const u8,
     fn_idx: u32,
     mode: NeighborMode,
     other_fn_set: *const std.StringHashMapUnmanaged(u32),
@@ -1354,25 +1538,26 @@ fn computeNeighborhoodFor(
 ) !FnNeighborhood {
     const max_neighbors: usize = 10;
     const f = m.fns.items[fn_idx];
+    const self_id = fn_ids[fn_idx];
     var callers: std.ArrayList(Neighbor) = .empty;
     var seen_callers: std.StringHashMapUnmanaged(void) = .empty;
     var caller_total: u32 = 0;
     for (f.callers.items) |caller_idx| {
         const cf = m.fns.items[caller_idx];
-        const nk = try neighborKey(gpa, cf, m);
+        if (isTestOnlyFn(m, cf)) continue;
+        const nk = fn_ids[caller_idx];
         if ((try seen_callers.getOrPut(gpa, nk)).found_existing) continue;
-        const ck = try callKey(gpa, m.fileLabel(cf.file), cf.name, m.fileLabel(f.file), f.name);
+        const ck = try callIdKey(gpa, nk, self_id);
         const edge: EdgeMark = switch (mode) {
             .head => if (added_call_set.contains(ck)) .added else .unchanged,
             .base => if (head_call_set.contains(ck)) .unchanged else .removed,
         };
-        const simple = try fnKey(gpa, m.fileLabel(cf.file), cf.name);
-        const is_added = !other_fn_set.contains(simple);
+        const is_added = !other_fn_set.contains(nk);
         const cap_changed = cap_changed_keys.contains(nk);
         if (edge == .unchanged and !is_added and !cap_changed) continue;
         caller_total += 1;
         if (callers.items.len >= max_neighbors) continue;
-        try callers.append(gpa, try buildNeighbor(gpa, m, cf, edge, is_added, cap_changed_keys));
+        try callers.append(gpa, try buildNeighbor(gpa, m, nk, cf, edge, is_added, cap_changed_keys));
     }
 
     var callees: std.ArrayList(Neighbor) = .empty;
@@ -1381,20 +1566,20 @@ fn computeNeighborhoodFor(
     for (f.call_sites.items) |call_idx| {
         const callee_idx = m.calls.items[call_idx].resolved orelse continue;
         const tf = m.fns.items[callee_idx];
-        const nk = try neighborKey(gpa, tf, m);
+        if (isTestOnlyFn(m, tf)) continue;
+        const nk = fn_ids[callee_idx];
         if ((try seen_callees.getOrPut(gpa, nk)).found_existing) continue;
-        const ck = try callKey(gpa, m.fileLabel(f.file), f.name, m.fileLabel(tf.file), tf.name);
+        const ck = try callIdKey(gpa, self_id, nk);
         const edge: EdgeMark = switch (mode) {
             .head => if (added_call_set.contains(ck)) .added else .unchanged,
             .base => if (head_call_set.contains(ck)) .unchanged else .removed,
         };
-        const simple = try fnKey(gpa, m.fileLabel(tf.file), tf.name);
-        const is_added = !other_fn_set.contains(simple);
+        const is_added = !other_fn_set.contains(nk);
         const cap_changed = cap_changed_keys.contains(nk);
         if (edge == .unchanged and !is_added and !cap_changed) continue;
         callee_total += 1;
         if (callees.items.len >= max_neighbors) continue;
-        try callees.append(gpa, try buildNeighbor(gpa, m, tf, edge, is_added, cap_changed_keys));
+        try callees.append(gpa, try buildNeighbor(gpa, m, nk, tf, edge, is_added, cap_changed_keys));
     }
 
     return .{
@@ -1408,6 +1593,7 @@ fn computeNeighborhoodFor(
 fn computeNeighborhoods(
     gpa: Gpa,
     m: *const Model,
+    fn_ids: []const []const u8,
     mode: NeighborMode,
     fn_set: *const std.StringHashMapUnmanaged(u32),
     other_fn_set: *const std.StringHashMapUnmanaged(u32),
@@ -1418,39 +1604,294 @@ fn computeNeighborhoods(
     call_edges: []const CallEdgeDiff,
     out: *std.StringHashMapUnmanaged(FnNeighborhood),
 ) !void {
-    var full_map: std.StringHashMapUnmanaged(u32) = .empty;
-    var full_dups: std.StringHashMapUnmanaged(void) = .empty;
-    for (m.fns.items, 0..) |f, idx| {
-        const k = try fnCapKey(gpa, m.fileLabel(f.file), f.parent, f.name);
-        const gop = try full_map.getOrPut(gpa, k);
-        if (gop.found_existing) {
-            try full_dups.put(gpa, k, {});
-        } else {
-            gop.value_ptr.* = @intCast(idx);
-        }
-    }
-
     for (stacks) |stack| {
         for (stack.nodes) |n| {
-            const k = try fnCapKey(gpa, n.file, n.parent, n.name);
-            if (out.contains(k) or full_dups.contains(k)) continue;
-            const fn_idx = full_map.get(k) orelse continue;
-            const nb = try computeNeighborhoodFor(gpa, m, fn_idx, mode, other_fn_set, added_call_set, head_call_set, cap_changed_keys);
+            const k = if (n.id.len > 0) n.id else try fnCapKey(gpa, n.file, n.parent, n.name);
+            if (out.contains(k)) continue;
+            const fn_idx = fn_set.get(k) orelse continue;
+            const nb = try computeNeighborhoodFor(gpa, m, fn_ids, fn_idx, mode, other_fn_set, added_call_set, head_call_set, cap_changed_keys);
             try out.put(gpa, k, nb);
         }
     }
     for (call_edges) |c| {
-        const endpoints = [_][2][]const u8{
-            .{ c.caller_file, c.caller_name },
-            .{ c.callee_file, c.callee_name },
-        };
-        for (endpoints) |pair| {
-            const k = try fnKey(gpa, pair[0], pair[1]);
-            if (out.contains(k)) continue;
+        const endpoints = [_][]const u8{ c.caller_id, c.callee_id };
+        for (endpoints) |k| {
+            if (k.len == 0 or out.contains(k)) continue;
             const fn_idx = fn_set.get(k) orelse continue;
-            const nb = try computeNeighborhoodFor(gpa, m, fn_idx, mode, other_fn_set, added_call_set, head_call_set, cap_changed_keys);
+            const nb = try computeNeighborhoodFor(gpa, m, fn_ids, fn_idx, mode, other_fn_set, added_call_set, head_call_set, cap_changed_keys);
             try out.put(gpa, k, nb);
         }
+    }
+}
+
+fn addCatalogEntry(
+    gpa: Gpa,
+    base_model: *const Model,
+    base_fn_set: *const std.StringHashMapUnmanaged(u32),
+    head_model: *const Model,
+    head_fn_set: *const std.StringHashMapUnmanaged(u32),
+    cap_changed_keys: *const std.StringHashMapUnmanaged(void),
+    catalog: *std.StringHashMapUnmanaged(FnCatalogEntry),
+    id: []const u8,
+    status: FnDiffStatus,
+    sig_changed: bool,
+    body_changed: bool,
+    cap_changed: bool,
+) !void {
+    if (catalog.contains(id)) return;
+    const head_idx = head_fn_set.get(id);
+    const base_idx = base_fn_set.get(id);
+    if (head_idx == null and base_idx == null) return;
+
+    var entry = FnCatalogEntry{
+        .id = id,
+        .file = "",
+        .name = "",
+        .status = status,
+        .sig_changed = sig_changed,
+        .body_changed = body_changed,
+        .cap_changed = cap_changed or cap_changed_keys.contains(id),
+    };
+    if (head_idx) |hi| {
+        const hf = head_model.fns.items[hi];
+        entry.file = head_model.fileLabel(hf.file);
+        entry.name = hf.name;
+        entry.parent = hf.parent;
+        entry.line = hf.line;
+        entry.is_pub = hf.is_pub;
+        entry.display_sig = hf.display_sig orelse hf.sig_text orelse hf.name;
+        entry.params = hf.param_list;
+        entry.return_text = hf.return_text orelse "";
+        entry.alloc = try capLabel(gpa, hf, true);
+        entry.io = try capLabel(gpa, hf, false);
+        var caller_count: u32 = 0;
+        for (hf.callers.items) |ci| {
+            if (!isTestOnlyFn(head_model, head_model.fns.items[ci])) caller_count += 1;
+        }
+        entry.caller_count = caller_count;
+        entry.head_span = fnSourceSpan(head_model, hf);
+    }
+    if (base_idx) |bi| {
+        const bf = base_model.fns.items[bi];
+        if (entry.file.len == 0) entry.file = base_model.fileLabel(bf.file);
+        if (entry.name.len == 0) entry.name = bf.name;
+        if (entry.parent == null) entry.parent = bf.parent;
+        if (head_idx == null) entry.is_pub = bf.is_pub;
+        entry.base_line = bf.line;
+        entry.base_display_sig = bf.display_sig orelse bf.sig_text orelse bf.name;
+        entry.base_params = bf.param_list;
+        entry.base_return_text = bf.return_text orelse "";
+        entry.base_alloc = try capLabel(gpa, bf, true);
+        entry.base_io = try capLabel(gpa, bf, false);
+        entry.base_span = fnSourceSpan(base_model, bf);
+    }
+    const base_src = if (entry.base_span) |s| s.source else "";
+    const head_src = if (entry.head_span) |s| s.source else "";
+    entry.change_hash = computeChangeHash(base_src, head_src, entry.base_display_sig, entry.display_sig);
+    try catalog.put(gpa, id, entry);
+}
+
+fn populateCatalogAndCallSites(
+    gpa: Gpa,
+    base_model: *const Model,
+    base_ids: []const []const u8,
+    base_fn_set: *const std.StringHashMapUnmanaged(u32),
+    head_model: *const Model,
+    head_ids: []const []const u8,
+    head_fn_set: *const std.StringHashMapUnmanaged(u32),
+    added_call_set: *const std.StringHashMapUnmanaged(void),
+    head_call_set: *const std.StringHashMapUnmanaged(void),
+    out: *DiffReport,
+) !void {
+    for (out.added_fns.items) |f| {
+        try addCatalogEntry(gpa, base_model, base_fn_set, head_model, head_fn_set, &out.cap_changed_keys, &out.fn_catalog, f.id, .added, false, false, false);
+        try out.changed_fn_ids.append(gpa, f.id);
+    }
+    for (out.modified_fns.items) |f| {
+        try addCatalogEntry(gpa, base_model, base_fn_set, head_model, head_fn_set, &out.cap_changed_keys, &out.fn_catalog, f.id, .modified, f.sig_changed, f.body_changed, f.cap_changed);
+        try out.changed_fn_ids.append(gpa, f.id);
+    }
+    for (out.removed_fns.items) |f| {
+        try addCatalogEntry(gpa, base_model, base_fn_set, head_model, head_fn_set, &out.cap_changed_keys, &out.fn_catalog, f.id, .removed, false, false, false);
+        try out.changed_fn_ids.append(gpa, f.id);
+    }
+
+    // Sort changed_fn_ids by file, then name for deterministic grouping.
+    mem.sort([]const u8, out.changed_fn_ids.items, &out.fn_catalog, struct {
+        fn less(cat: *const std.StringHashMapUnmanaged(FnCatalogEntry), a_id: []const u8, b_id: []const u8) bool {
+            const a = cat.get(a_id) orelse return mem.order(u8, a_id, b_id) == .lt;
+            const b = cat.get(b_id) orelse return mem.order(u8, a_id, b_id) == .lt;
+            const fc = mem.order(u8, a.file, b.file);
+            if (fc != .eq) return fc == .lt;
+            return mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.less);
+
+    // Add context functions referenced by call stacks and call edges.
+    for (out.added_stacks.items) |stack| {
+        for (stack.nodes) |n| {
+            if (n.id.len > 0) try addCatalogEntry(gpa, base_model, base_fn_set, head_model, head_fn_set, &out.cap_changed_keys, &out.fn_catalog, n.id, .unchanged, false, false, n.cap_changed);
+        }
+    }
+    for (out.removed_stacks.items) |stack| {
+        for (stack.nodes) |n| {
+            if (n.id.len > 0) try addCatalogEntry(gpa, base_model, base_fn_set, head_model, head_fn_set, &out.cap_changed_keys, &out.fn_catalog, n.id, .unchanged, false, false, n.cap_changed);
+        }
+    }
+    for (out.added_calls.items) |c| {
+        if (c.caller_id.len > 0) try addCatalogEntry(gpa, base_model, base_fn_set, head_model, head_fn_set, &out.cap_changed_keys, &out.fn_catalog, c.caller_id, .unchanged, false, false, false);
+        if (c.callee_id.len > 0) try addCatalogEntry(gpa, base_model, base_fn_set, head_model, head_fn_set, &out.cap_changed_keys, &out.fn_catalog, c.callee_id, .unchanged, false, false, false);
+    }
+    for (out.removed_calls.items) |c| {
+        if (c.caller_id.len > 0) try addCatalogEntry(gpa, base_model, base_fn_set, head_model, head_fn_set, &out.cap_changed_keys, &out.fn_catalog, c.caller_id, .unchanged, false, false, false);
+        if (c.callee_id.len > 0) try addCatalogEntry(gpa, base_model, base_fn_set, head_model, head_fn_set, &out.cap_changed_keys, &out.fn_catalog, c.callee_id, .unchanged, false, false, false);
+    }
+
+    // Collect call sites touching changed functions or diff stack edges.
+    var stack_edge_set: std.StringHashMapUnmanaged(void) = .empty;
+    for (out.added_stacks.items) |stack| {
+        if (stack.nodes.len < 2) continue;
+        for (0..stack.nodes.len - 1) |i| {
+            try stack_edge_set.put(gpa, try callIdKey(gpa, stack.nodes[i].id, stack.nodes[i + 1].id), {});
+        }
+    }
+    for (out.removed_stacks.items) |stack| {
+        if (stack.nodes.len < 2) continue;
+        for (0..stack.nodes.len - 1) |i| {
+            try stack_edge_set.put(gpa, try callIdKey(gpa, stack.nodes[i].id, stack.nodes[i + 1].id), {});
+        }
+    }
+    var changed_set: std.StringHashMapUnmanaged(void) = .empty;
+    for (out.changed_fn_ids.items) |cid| try changed_set.put(gpa, cid, {});
+
+    var seen_sites: std.StringHashMapUnmanaged(void) = .empty;
+    for (head_model.calls.items) |call| {
+        const caller_idx = call.caller orelse continue;
+        const callee_idx = call.resolved orelse continue;
+        if (isTestOnlyFn(head_model, head_model.fns.items[caller_idx]) or
+            isTestOnlyFn(head_model, head_model.fns.items[callee_idx])) continue;
+        const caller_id = head_ids[caller_idx];
+        const callee_id = head_ids[callee_idx];
+        const ck = try callIdKey(gpa, caller_id, callee_id);
+        const is_added_edge = added_call_set.contains(ck);
+        if (!is_added_edge and !stack_edge_set.contains(ck) and !changed_set.contains(caller_id) and !changed_set.contains(callee_id)) continue;
+        const sk = try gpa.print("h:{s}->{s}:{d}", .{ caller_id, callee_id, call.line });
+        if ((try seen_sites.getOrPut(gpa, sk)).found_existing) continue;
+        try out.call_sites.append(gpa, .{
+            .caller_id = caller_id,
+            .callee_id = callee_id,
+            .line = call.line,
+            .edge = if (is_added_edge) .added else .unchanged,
+            .receiver = call.receiver,
+            .args = call.args,
+            .call_line_text = call.call_line_text,
+            .result_usage = call.result_usage,
+        });
+    }
+    for (base_model.calls.items) |call| {
+        const caller_idx = call.caller orelse continue;
+        const callee_idx = call.resolved orelse continue;
+        if (isTestOnlyFn(base_model, base_model.fns.items[caller_idx]) or
+            isTestOnlyFn(base_model, base_model.fns.items[callee_idx])) continue;
+        const caller_id = base_ids[caller_idx];
+        const callee_id = base_ids[callee_idx];
+        const ck = try callIdKey(gpa, caller_id, callee_id);
+        if (head_call_set.contains(ck)) continue;
+        if (!stack_edge_set.contains(ck) and !changed_set.contains(caller_id) and !changed_set.contains(callee_id)) continue;
+        const sk = try gpa.print("b:{s}->{s}:{d}", .{ caller_id, callee_id, call.line });
+        if ((try seen_sites.getOrPut(gpa, sk)).found_existing) continue;
+        try out.call_sites.append(gpa, .{
+            .caller_id = caller_id,
+            .callee_id = callee_id,
+            .line = call.line,
+            .edge = .removed,
+            .receiver = call.receiver,
+            .args = call.args,
+            .call_line_text = call.call_line_text,
+            .result_usage = call.result_usage,
+        });
+    }
+}
+
+fn typeTextMentionsWord(text: []const u8, word: []const u8) bool {
+    if (word.len == 0 or text.len < word.len) return false;
+    var i: usize = 0;
+    while (mem.findPos(u8, text, i, word)) |pos| {
+        const before_ok = pos == 0 or (!std.ascii.isAlphanumeric(text[pos - 1]) and text[pos - 1] != '_');
+        const end = pos + word.len;
+        const after_ok = end == text.len or (!std.ascii.isAlphanumeric(text[end]) and text[end] != '_');
+        if (before_ok and after_ok) return true;
+        i = pos + 1;
+    }
+    return false;
+}
+
+fn populateStructCatalog(gpa: Gpa, head_model: *const Model, out: *DiffReport) !void {
+    // Only include structs that are referenced in a catalog function's signature
+    // (inputs/output) or that changed in struct_changes — keeps the inline
+    // inspector payload small.
+    var referenced_types: std.StringHashMapUnmanaged(void) = .empty;
+    for (head_model.types.items) |ht| {
+        if (isTestOnlyType(head_model, ht)) continue;
+        var fit = out.fn_catalog.valueIterator();
+        var used = false;
+        while (fit.next()) |fn_entry| {
+            if (typeTextMentionsWord(fn_entry.return_text, ht.name) or
+                typeTextMentionsWord(fn_entry.base_return_text, ht.name))
+            {
+                used = true;
+                break;
+            }
+            for (fn_entry.params) |p| {
+                if (typeTextMentionsWord(p.type_text, ht.name)) {
+                    used = true;
+                    break;
+                }
+            }
+            if (used) break;
+            for (fn_entry.base_params) |p| {
+                if (typeTextMentionsWord(p.type_text, ht.name)) {
+                    used = true;
+                    break;
+                }
+            }
+            if (used) break;
+        }
+        if (used) try referenced_types.put(gpa, ht.name, {});
+    }
+
+    for (out.struct_changes) |sc| {
+        if (!referenced_types.contains(sc.name)) continue;
+        if (!out.struct_catalog.contains(sc.name)) {
+            try out.struct_catalog.put(gpa, sc.name, .{
+                .name = sc.name,
+                .file = sc.file,
+                .line = sc.line,
+                .kind = sc.kind,
+                .members = sc.members,
+            });
+        }
+    }
+    for (head_model.types.items) |ht| {
+        if (isTestOnlyType(head_model, ht)) continue;
+        if (!referenced_types.contains(ht.name)) continue;
+        if (out.struct_catalog.contains(ht.name)) continue;
+        var members: std.ArrayList(ContractMember) = .empty;
+        for (ht.fields.items) |fid| {
+            const hf = head_model.fields.items[fid];
+            try members.append(gpa, .{
+                .member = hf.name,
+                .after = try fieldLabel(gpa, hf),
+                .change = .unchanged,
+            });
+        }
+        try out.struct_catalog.put(gpa, ht.name, .{
+            .name = ht.name,
+            .file = head_model.fileLabel(ht.file),
+            .line = ht.line,
+            .kind = null,
+            .members = try members.toOwnedSlice(gpa),
+        });
     }
 }
 
@@ -1752,4 +2193,225 @@ test "diff focus BFS keeps 2-hop forward imports and hides deeper or unrelated f
     try std.testing.expect(d.inFocus("src/c.zig"));
     try std.testing.expect(!d.inFocus("src/d.zig"));
     try std.testing.expect(!d.inFocus("src/e.zig"));
+}
+
+test "diff distinguishes same-named methods on different structs and detects body/signature changes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const base_src = "pub fn init() Reader { return .{}; }\npub fn init() Writer { return .{}; }\n";
+    const head_src = "pub fn init() Reader { return .{}; }\npub fn init(buf: []u8) !Writer { _ = buf; return .{}; }\n";
+
+    var base = Model{ .gpa = alloc, .root = ".", .title = "base", .settings = .{} };
+    var head = Model{ .gpa = alloc, .root = ".", .title = "head", .settings = .{} };
+    try base.files.append(alloc, .{ .path = "src/io.zig", .dir = "src", .source = base_src });
+    try head.files.append(alloc, .{ .path = "src/io.zig", .dir = "src", .source = head_src });
+
+    try base.fns.append(alloc, .{
+        .name = "init",
+        .parent = "Reader",
+        .file = 0,
+        .line = 1,
+        .end_line = 1,
+        .start = 0,
+        .end = 36,
+        .params = 0,
+        .display_sig = "pub fn init() Reader",
+        .return_text = "Reader",
+        .complexity = 1,
+        .nesting = 0,
+        .loc = 1,
+        .is_pub = true,
+        .has_doc = false,
+    });
+    try base.fns.append(alloc, .{
+        .name = "init",
+        .parent = "Writer",
+        .file = 0,
+        .line = 2,
+        .end_line = 2,
+        .start = 37,
+        .end = 73,
+        .params = 0,
+        .display_sig = "pub fn init() Writer",
+        .return_text = "Writer",
+        .complexity = 1,
+        .nesting = 0,
+        .loc = 1,
+        .is_pub = true,
+        .has_doc = false,
+    });
+
+    try head.fns.append(alloc, .{
+        .name = "init",
+        .parent = "Reader",
+        .file = 0,
+        .line = 1,
+        .end_line = 1,
+        .start = 0,
+        .end = 36,
+        .params = 0,
+        .display_sig = "pub fn init() Reader",
+        .return_text = "Reader",
+        .complexity = 1,
+        .nesting = 0,
+        .loc = 1,
+        .is_pub = true,
+        .has_doc = false,
+    });
+    try head.fns.append(alloc, .{
+        .name = "init",
+        .parent = "Writer",
+        .file = 0,
+        .line = 2,
+        .end_line = 2,
+        .start = 37,
+        .end = 92,
+        .params = 1,
+        .display_sig = "pub fn init(buf: []u8) !Writer",
+        .return_text = "!Writer",
+        .complexity = 1,
+        .nesting = 0,
+        .loc = 1,
+        .is_pub = true,
+        .has_doc = false,
+    });
+
+    const base_h = try graph.build(&base);
+    const head_h = try graph.build(&head);
+    const d = try compute(alloc, &base, &base_h, &head, &head_h, "main", .{});
+
+    try std.testing.expectEqual(@as(usize, 0), d.added_fns.items.len);
+    try std.testing.expectEqual(@as(usize, 0), d.removed_fns.items.len);
+    try std.testing.expectEqual(@as(usize, 1), d.modified_fns.items.len);
+    try std.testing.expectEqualStrings("src/io.zig::Writer.init", d.modified_fns.items[0].id);
+    try std.testing.expect(d.modified_fns.items[0].sig_changed);
+    try std.testing.expect(d.modified_fns.items[0].body_changed);
+    const cat = d.fn_catalog.get("src/io.zig::Writer.init").?;
+    try std.testing.expect(cat.head_span != null);
+    try std.testing.expect(cat.base_span != null);
+    try std.testing.expect(cat.change_hash != 0);
+}
+
+test "diff ignores test-only functions, test-root functions, and their calls" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var base = Model{ .gpa = alloc, .root = ".", .title = "base", .settings = .{} };
+    var head = Model{ .gpa = alloc, .root = ".", .title = "head", .settings = .{} };
+    _ = try base.addFile("src/a.zig", "pub fn prod() void {}\n");
+    _ = try base.addFile("src/unit_tests.zig", "");
+    _ = try head.addFile("src/a.zig", "pub fn prod() void {}\nfn testHelper() void {}\n");
+    _ = try head.addFile("src/unit_tests.zig", "pub fn suiteHelper() void {}\n");
+
+    try base.fns.append(alloc, .{
+        .name = "prod",
+        .file = 0,
+        .line = 1,
+        .end_line = 1,
+        .start = 0,
+        .end = 21,
+        .params = 0,
+        .complexity = 1,
+        .nesting = 0,
+        .loc = 1,
+        .is_pub = true,
+        .has_doc = false,
+    });
+    try base.fns.append(alloc, .{
+        .name = "oldTestHelper",
+        .file = 0,
+        .line = 2,
+        .end_line = 2,
+        .start = 0,
+        .end = 0,
+        .params = 0,
+        .complexity = 1,
+        .nesting = 0,
+        .loc = 1,
+        .is_pub = false,
+        .has_doc = false,
+        .test_only = true,
+    });
+
+    try head.fns.append(alloc, .{
+        .name = "prod",
+        .file = 0,
+        .line = 1,
+        .end_line = 1,
+        .start = 0,
+        .end = 21,
+        .params = 0,
+        .complexity = 1,
+        .nesting = 0,
+        .loc = 1,
+        .is_pub = true,
+        .has_doc = false,
+    });
+    try head.fns.append(alloc, .{
+        .name = "testHelper",
+        .file = 0,
+        .line = 2,
+        .end_line = 2,
+        .start = 22,
+        .end = 45,
+        .params = 0,
+        .complexity = 1,
+        .nesting = 0,
+        .loc = 1,
+        .is_pub = false,
+        .has_doc = false,
+        .test_only = true,
+    });
+    try head.fns.append(alloc, .{
+        .name = "inlineTestFn",
+        .file = 0,
+        .line = 3,
+        .end_line = 3,
+        .start = 0,
+        .end = 0,
+        .params = 0,
+        .complexity = 1,
+        .nesting = 0,
+        .loc = 1,
+        .is_pub = true,
+        .has_doc = false,
+        .in_test = true,
+    });
+    try head.fns.append(alloc, .{
+        .name = "suiteHelper",
+        .file = 1,
+        .line = 1,
+        .end_line = 1,
+        .start = 0,
+        .end = 28,
+        .params = 0,
+        .complexity = 1,
+        .nesting = 0,
+        .loc = 1,
+        .is_pub = true,
+        .has_doc = false,
+    });
+    try head.calls.append(alloc, .{
+        .name = "prod",
+        .receiver = null,
+        .line = 2,
+        .caller = 1,
+        .resolved = 0,
+    });
+    try head.fns.items[1].call_sites.append(alloc, 0);
+    try head.fns.items[0].callers.append(alloc, 1);
+
+    const base_h = try graph.build(&base);
+    const head_h = try graph.build(&head);
+    const d = try compute(alloc, &base, &base_h, &head, &head_h, "main", .{});
+
+    try std.testing.expectEqual(@as(usize, 0), d.added_fns.items.len);
+    try std.testing.expectEqual(@as(usize, 0), d.removed_fns.items.len);
+    try std.testing.expectEqual(@as(usize, 0), d.modified_fns.items.len);
+    try std.testing.expectEqual(@as(usize, 0), d.added_calls.items.len);
+    try std.testing.expectEqual(@as(usize, 0), d.changed_fn_ids.items.len);
+    try std.testing.expectEqual(@as(usize, 0), d.call_sites.items.len);
 }

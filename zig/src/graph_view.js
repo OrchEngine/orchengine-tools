@@ -1,9 +1,14 @@
 (function () {
     "use strict";
 
-    const data = window.dependencyGraphData;
-    const host = document.querySelector("[data-dependency-graph]");
-    if (!data || !host) return;
+    let initialized = false;
+
+    function initDependencyGraph() {
+        if (initialized) return;
+        const data = window.dependencyGraphData;
+        const host = document.querySelector("[data-dependency-graph]");
+        if (!data || !host) return;
+        initialized = true;
 
     const NS = "http://www.w3.org/2000/svg";
     const ROOT = 0;
@@ -27,8 +32,12 @@
     let structMode = "auto";
     let lastStructZoom = false;
     let selectedTarget = null;
-    let diffFilter = "all";
-    let showRemoved = false;
+    const hasDiff = Boolean(data.diff && data.diff.enabled);
+    let showRemoved = hasDiff;
+    let scopeDepth = Infinity;
+    let maxHop = 0;
+    const filesByPath = new Map();
+    const hopDist = new Map();
 
     data.groups.forEach(function (group) {
         const entry = Object.assign({}, group, { children: [], directFiles: [] });
@@ -42,6 +51,7 @@
     data.nodes.forEach(function (node) {
         const entry = Object.assign({}, node);
         files.set(node.id, entry);
+        filesByPath.set(node.path, entry);
         const group = groups.get(node.group);
         if (group) group.directFiles.push(entry);
         initialFiles.set(node.id, { x: node.x, y: node.y });
@@ -51,6 +61,143 @@
         externals.set(node.id, entry);
         initialExternals.set(node.id, { x: node.x, y: node.y });
     });
+
+    // Add ghost nodes for removed files referenced by diff so removed imports stay visible.
+    if (hasDiff) {
+        const removedPaths = new Set();
+        (data.diff.removedFiles || []).forEach(function (p) { removedPaths.add(p); });
+        (data.diff.removedFileEdges || []).forEach(function (re) {
+            if (!filesByPath.has(re.from)) removedPaths.add(re.from);
+            if (!filesByPath.has(re.to)) removedPaths.add(re.to);
+        });
+        let nextGhostId = -1;
+        function findGroupForPath(path) {
+            let bestId = ROOT;
+            let bestLen = -1;
+            groups.forEach(function (g) {
+                if (g.id === ROOT || !g.path) return;
+                const prefix = g.path.endsWith("/") ? g.path : g.path + "/";
+                if (path.indexOf(prefix) === 0 && g.path.length > bestLen) {
+                    bestId = g.id;
+                    bestLen = g.path.length;
+                }
+            });
+            return bestId;
+        }
+        removedPaths.forEach(function (path) {
+            if (filesByPath.has(path)) return;
+            const slash = path.lastIndexOf("/");
+            const label = slash >= 0 ? path.slice(slash + 1) : path;
+            const groupId = findGroupForPath(path);
+            const ghost = {
+                id: nextGhostId--,
+                path: path,
+                label: label,
+                group: groupId,
+                w: Math.max(120, Math.round(label.length * 6.5) + 34),
+                h: 30,
+                x: 0,
+                y: 0,
+                diff: "removed",
+                isGhost: true,
+                functions: 0,
+                debt: 0,
+                structs: []
+            };
+            files.set(ghost.id, ghost);
+            filesByPath.set(path, ghost);
+            initialFiles.set(ghost.id, { x: 0, y: 0 });
+            const grp = groups.get(groupId);
+            if (grp) grp.directFiles.push(ghost);
+        });
+
+        // Compute undirected hop distance from changed files and changed import endpoints.
+        const adj = new Map();
+        files.forEach(function (f) { adj.set(f.id, []); });
+        data.edges.forEach(function (edge) {
+            if (adj.has(edge.from) && adj.has(edge.to)) {
+                adj.get(edge.from).push(edge.to);
+                adj.get(edge.to).push(edge.from);
+            }
+        });
+        (data.diff.removedFileEdges || []).forEach(function (re) {
+            const from = filesByPath.get(re.from);
+            const to = filesByPath.get(re.to);
+            if (from && to && adj.has(from.id) && adj.has(to.id)) {
+                adj.get(from.id).push(to.id);
+                adj.get(to.id).push(from.id);
+            }
+        });
+
+        const seeds = new Set();
+        files.forEach(function (f) {
+            if (f.diff === "added" || f.diff === "modified" || f.diff === "removed") {
+                seeds.add(f.id);
+            }
+        });
+        data.edges.forEach(function (edge) {
+            if (edge.diff === "added") {
+                if (files.has(edge.from)) seeds.add(edge.from);
+                if (files.has(edge.to)) seeds.add(edge.to);
+            }
+        });
+        (data.diff.removedFileEdges || []).forEach(function (re) {
+            const from = filesByPath.get(re.from);
+            const to = filesByPath.get(re.to);
+            if (from) seeds.add(from.id);
+            if (to) seeds.add(to.id);
+        });
+
+        const queue = [];
+        seeds.forEach(function (id) {
+            hopDist.set(id, 0);
+            queue.push(id);
+        });
+        let qi = 0;
+        while (qi < queue.length) {
+            const cur = queue[qi++];
+            const d = hopDist.get(cur);
+            if (d > maxHop) maxHop = d;
+            const neighbors = adj.get(cur) || [];
+            neighbors.forEach(function (next) {
+                if (!hopDist.has(next)) {
+                    hopDist.set(next, d + 1);
+                    queue.push(next);
+                }
+            });
+        }
+        if (seeds.size > 0) {
+            scopeDepth = 0;
+        }
+    }
+
+    function fileInScope(file) {
+        if (!file) return false;
+        if (file.isGhost && !showRemoved) return false;
+        if (!hasDiff || scopeDepth === Infinity) return true;
+        const d = hopDist.get(file.id);
+        return d !== undefined && d <= scopeDepth;
+    }
+
+    function externalInScope(extId) {
+        if (!hasDiff || scopeDepth === Infinity) return true;
+        for (let i = 0; i < data.externalEdges.length; i += 1) {
+            const edge = data.externalEdges[i];
+            if (edge.to === extId && fileInScope(files.get(edge.from))) return true;
+        }
+        return false;
+    }
+
+    function groupVisibleFileCount(group) {
+        let count = 0;
+        group.directFiles.forEach(function (f) {
+            if (fileInScope(f)) count += 1;
+        });
+        group.children.forEach(function (child) {
+            count += groupVisibleFileCount(child);
+        });
+        return count;
+    }
 
     function element(name, attrs) {
         const node = document.createElementNS(NS, name);
@@ -105,12 +252,13 @@
     }
 
     function visibleFile(file) {
+        if (!fileInScope(file)) return false;
         const group = groupOf(file);
         return !group || collapsedAncestor(group) === null;
     }
 
     function groupVisible(group) {
-        return group.id !== ROOT && group.fileCount > 0 && !hiddenByAncestor(group);
+        return group.id !== ROOT && groupVisibleFileCount(group) > 0 && !hiddenByAncestor(group);
     }
 
     function expandedGroups() {
@@ -158,9 +306,11 @@
                 maxX = Math.max(maxX, box.x + box.w);
                 maxY = Math.max(maxY, box.y + box.h);
             }
-            group.directFiles.forEach(add);
+            group.directFiles.forEach(function (file) {
+                if (fileInScope(file)) add(file);
+            });
             group.children.forEach(function (child) {
-                if (child.bounds) add(child.bounds);
+                if (groupVisibleFileCount(child) > 0 && child.bounds) add(child.bounds);
             });
             if (minX === Infinity) {
                 group.bounds = null;
@@ -241,12 +391,12 @@
         data.edges.forEach(function (edge) {
             const from = files.get(edge.from);
             const to = files.get(edge.to);
-            if (!from || !to) return;
+            if (!from || !to || !fileInScope(from) || !fileInScope(to)) return;
             addEdge(map, endpoint(from), endpoint(to), edge.cycle, edge.generated, false, edge.diff === "added");
         });
         data.externalEdges.forEach(function (edge) {
             const from = files.get(edge.from);
-            if (!from) return;
+            if (!from || !fileInScope(from) || !externalInScope(edge.to)) return;
             addEdge(map, endpoint(from), "x:" + edge.to, false, false, true, false);
         });
         return Array.from(map.values());
@@ -267,7 +417,7 @@
         files.forEach(function (file) { if (visibleFile(file)) add(fileBox(file)); });
         collapsedGroups().forEach(function (group) { add(summaryBox(group)); });
         expandedGroups().forEach(function (group) { add(group.bounds); });
-        externals.forEach(function (node) { add(externalBox(node)); });
+        externals.forEach(function (node) { if (externalInScope(node.id)) add(externalBox(node)); });
         if (minX === Infinity) return { x: 0, y: 0, w: 1000, h: 700 };
         return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
     }
@@ -488,13 +638,13 @@
             else if (kind === "added") stroke = "#1a7f37";
             else if (kind === "generated") stroke = "#8c959f";
             else if (kind === "external") stroke = "#e37400";
-            const dimmed = diffFilter !== "all" && !edge.added;
+            const dimmed = hasDiff && !edge.added && kind !== "cycle";
             const path = element("path", {
                 d: edgePath(fromBox, toBox),
                 fill: "none",
                 stroke: stroke,
-                "stroke-width": kind === "cycle" || kind === "added" ? "1.8" : "1.2",
-                "stroke-opacity": dimmed ? "0.14" : "0.82",
+                "stroke-width": kind === "cycle" || kind === "added" ? "1.9" : "1.1",
+                "stroke-opacity": dimmed ? (scopeDepth === 0 ? "0.26" : "0.42") : "0.88",
                 "marker-end": marker(kind),
                 class: "graph-edge"
             });
@@ -518,12 +668,10 @@
             }
         });
         if (showRemoved && data.diff && data.diff.removedFileEdges) {
-            const byPath = new Map();
-            files.forEach(function (f) { byPath.set(f.path, f); });
             data.diff.removedFileEdges.forEach(function (re) {
-                const from = byPath.get(re.from);
-                const to = byPath.get(re.to);
-                if (!from || !to) return;
+                const from = filesByPath.get(re.from);
+                const to = filesByPath.get(re.to);
+                if (!from || !to || !fileInScope(from) || !fileInScope(to)) return;
                 const fromBox = endpointBox(endpoint(from));
                 const toBox = endpointBox(endpoint(to));
                 if (!fromBox || !toBox) return;
@@ -531,9 +679,9 @@
                     d: edgePath(fromBox, toBox),
                     fill: "none",
                     stroke: "#d93025",
-                    "stroke-width": "1.5",
+                    "stroke-width": "1.8",
                     "stroke-dasharray": "4 3",
-                    "stroke-opacity": "0.75",
+                    "stroke-opacity": "0.85",
                     "marker-end": marker("removed"),
                     class: "graph-edge"
                 });
@@ -543,21 +691,17 @@
         }
     }
 
-    function fileMatchesDiff(file) {
-        if (diffFilter === "all") return true;
-        if (diffFilter === "added") return file.diff === "added";
-        return file.diff === "added" || file.diff === "modified";
-    }
-
     function renderFile(file) {
         if (!visibleFile(file)) return;
         const isSelected = selectedTarget && selectedTarget.kind === "file" && selectedTarget.id === file.id;
-        const dimmed = !fileMatchesDiff(file);
+        const isChanged = file.diff === "added" || file.diff === "modified" || file.diff === "removed";
+        const hop = hopDist.get(file.id);
+        const contextFade = hasDiff && !isChanged && hop !== undefined && hop > 0;
         const node = element("g", {
             class: "graph-node graph-file",
             "data-drag-kind": "file",
             "data-drag-id": String(file.id),
-            opacity: dimmed ? "0.22" : "1"
+            opacity: contextFade ? "0.72" : "1"
         });
         let fill = file.generated ? "#f6f8fa" : file.cycle ? "#fbe9e7" : "#f3e8fd";
         let stroke = file.generated ? "#8c959f" : file.cycle ? "#d93025" : "#8250df";
@@ -570,6 +714,10 @@
             fill = "#fff8c5";
             stroke = "#9a6700";
             sw = "1.5";
+        } else if (file.diff === "removed") {
+            fill = "#ffebe9";
+            stroke = "#d93025";
+            sw = "1.6";
         }
         if (isSelected) {
             stroke = "#8250df";
@@ -585,9 +733,9 @@
             stroke: stroke,
             "stroke-width": sw
         });
-        if (file.generated) rect.setAttribute("stroke-dasharray", "4 3");
+        if (file.generated || file.diff === "removed") rect.setAttribute("stroke-dasharray", "4 3");
         node.appendChild(rect);
-        const prefix = file.diff === "added" ? "+ " : file.diff === "modified" ? "~ " : "";
+        const prefix = file.diff === "added" ? "+ " : file.diff === "modified" ? "~ " : file.diff === "removed" ? "− " : "";
         node.appendChild(text(prefix + file.label, {
             x: file.x + file.w / 2,
             y: file.y + file.h / 2 + 1,
@@ -669,7 +817,11 @@
             fill: style.text
         }));
         const gStructs = groupStructs(group);
-        header.appendChild(text(group.kind + " · " + group.fileCount + (group.fileCount === 1 ? " file" : " files") + (gStructs.length ? " · " + gStructs.length + " structs" : ""), {
+        const visCount = groupVisibleFileCount(group);
+        const countText = hasDiff && scopeDepth !== Infinity && visCount !== group.fileCount
+            ? visCount + "/" + group.fileCount + " files"
+            : visCount + (visCount === 1 ? " file" : " files");
+        header.appendChild(text(group.kind + " · " + countText + (gStructs.length ? " · " + gStructs.length + " structs" : ""), {
             x: group.bounds.x + 14,
             y: group.bounds.y + 31,
             "font-size": "9",
@@ -744,7 +896,11 @@
             "font-weight": "700",
             fill: style.text
         }));
-        node.appendChild(text(group.fileCount + (group.fileCount === 1 ? " file" : " files") + " · " + group.kind, {
+        const visCount = groupVisibleFileCount(group);
+        const countText = hasDiff && scopeDepth !== Infinity && visCount !== group.fileCount
+            ? visCount + "/" + group.fileCount + " files"
+            : visCount + (visCount === 1 ? " file" : " files");
+        node.appendChild(text(countText + " · " + group.kind, {
             x: box.x + box.w / 2,
             y: box.y + 35,
             "text-anchor": "middle",
@@ -756,6 +912,7 @@
     }
 
     function renderExternal(node) {
+        if (!externalInScope(node.id)) return;
         const group = element("g", {
             class: "graph-node graph-external",
             "data-drag-kind": "external",
@@ -811,7 +968,7 @@
         data.edges.forEach(function (edge) {
             const fromFile = files.get(edge.from);
             const toFile = files.get(edge.to);
-            if (!fromFile || !toFile) return;
+            if (!fromFile || !toFile || !fileInScope(fromFile) || !fileInScope(toFile)) return;
             add(
                 itemForFile(group, fromFile, fileItems, groupItems),
                 itemForFile(group, toFile, fileItems, groupItems),
@@ -820,10 +977,24 @@
                 false
             );
         });
+        if (showRemoved && data.diff && data.diff.removedFileEdges) {
+            data.diff.removedFileEdges.forEach(function (re) {
+                const fromFile = filesByPath.get(re.from);
+                const toFile = filesByPath.get(re.to);
+                if (!fromFile || !toFile || !fileInScope(fromFile) || !fileInScope(toFile)) return;
+                add(
+                    itemForFile(group, fromFile, fileItems, groupItems),
+                    itemForFile(group, toFile, fileItems, groupItems),
+                    false,
+                    false,
+                    false
+                );
+            });
+        }
         if (group.id === ROOT) {
             data.externalEdges.forEach(function (edge) {
                 const fromFile = files.get(edge.from);
-                if (!fromFile) return;
+                if (!fromFile || !fileInScope(fromFile) || !externalInScope(edge.to)) return;
                 add(
                     itemForFile(group, fromFile, fileItems, groupItems),
                     externalItems.get(edge.to),
@@ -970,12 +1141,13 @@
         const groupItems = new Map();
         const externalItems = new Map();
         group.directFiles.forEach(function (file) {
+            if (!fileInScope(file)) return;
             const index = items.length;
             items.push({ kind: "file", file: file, w: file.w, h: file.h });
             fileItems.set(file.id, index);
         });
         group.children.forEach(function (child) {
-            if (child.fileCount === 0) return;
+            if (groupVisibleFileCount(child) === 0) return;
             measureGroup(child);
             const index = items.length;
             items.push({ kind: "group", group: child, w: child.measuredW, h: child.measuredH });
@@ -983,6 +1155,7 @@
         });
         if (group.id === ROOT) {
             externals.forEach(function (node) {
+                if (!externalInScope(node.id)) return;
                 const index = items.length;
                 items.push({ kind: "external", node: node, w: node.w, h: node.h });
                 externalItems.set(node.id, index);
@@ -1078,7 +1251,7 @@
     function allGroups() {
         const out = [];
         groups.forEach(function (group) {
-            if (group.id !== ROOT && group.fileCount > 0) out.push(group);
+            if (group.id !== ROOT && groupVisibleFileCount(group) > 0) out.push(group);
         });
         return out;
     }
@@ -1399,6 +1572,50 @@
         zoomAt(point.x, point.y, event.deltaY < 0 ? 0.82 : 1.22);
     }
 
+    function updateScopeUi() {
+        const shellEl = host.closest(".graph-shell") || host.parentElement;
+        if (!shellEl) return;
+        let visFiles = 0;
+        let totalFiles = 0;
+        files.forEach(function (f) {
+            if (f.isGhost && !showRemoved) return;
+            totalFiles += 1;
+            if (fileInScope(f)) visFiles += 1;
+        });
+        const labelEl = shellEl.querySelector("[data-graph-scope-label]");
+        if (labelEl) {
+            if (scopeDepth === Infinity) {
+                labelEl.textContent = "All (" + visFiles + "/" + totalFiles + ")";
+            } else if (scopeDepth === 0) {
+                labelEl.textContent = "Changes only (" + visFiles + "/" + totalFiles + ")";
+            } else {
+                labelEl.textContent = "+" + scopeDepth + (scopeDepth === 1 ? " hop" : " hops") + " (" + visFiles + "/" + totalFiles + ")";
+            }
+        }
+        const lessBtn = shellEl.querySelector('[data-graph-command="scope-less"]');
+        const moreBtn = shellEl.querySelector('[data-graph-command="scope-more"]');
+        const allBtn = shellEl.querySelector('[data-graph-command="scope-all"]');
+        const remBtn = shellEl.querySelector('[data-graph-command="toggle-removed"]');
+        if (lessBtn) lessBtn.disabled = scopeDepth === 0;
+        if (moreBtn) moreBtn.disabled = scopeDepth === Infinity;
+        if (allBtn) {
+            allBtn.classList.toggle("active", scopeDepth === Infinity);
+            allBtn.textContent = scopeDepth === Infinity ? "Changes only" : "All";
+        }
+        if (remBtn) remBtn.classList.toggle("active", showRemoved);
+    }
+
+    function countAtDepth(depth) {
+        let n = 0;
+        files.forEach(function (f) {
+            if (f.isGhost && !showRemoved) return;
+            if (depth === Infinity) { n += 1; return; }
+            const d = hopDist.get(f.id);
+            if (d !== undefined && d <= depth) n += 1;
+        });
+        return n;
+    }
+
     function command(action) {
         if (action === "zoom-in" || action === "zoom-out") {
             const cx = view.x + view.w / 2;
@@ -1427,10 +1644,35 @@
             scheduleRender();
         } else if (action === "toggle-removed") {
             showRemoved = !showRemoved;
-            const shellEl = host.closest(".graph-shell") || host.parentElement;
-            const btn = shellEl ? shellEl.querySelector('[data-graph-command="toggle-removed"]') : null;
-            if (btn) btn.classList.toggle("active", showRemoved);
-            scheduleRender();
+            updateScopeUi();
+            autoLayout(true);
+        } else if (action === "scope-less") {
+            if (scopeDepth === Infinity) {
+                const total = countAtDepth(Infinity);
+                let next = maxHop;
+                while (next > 0 && countAtDepth(next) >= total) next -= 1;
+                scopeDepth = next;
+            } else if (scopeDepth > 0) {
+                scopeDepth -= 1;
+            }
+            updateScopeUi();
+            autoLayout(true);
+        } else if (action === "scope-more") {
+            if (scopeDepth !== Infinity) {
+                const total = countAtDepth(Infinity);
+                const next = scopeDepth + 1;
+                if (next > maxHop || countAtDepth(next) >= total) {
+                    scopeDepth = Infinity;
+                } else {
+                    scopeDepth = next;
+                }
+            }
+            updateScopeUi();
+            autoLayout(true);
+        } else if (action === "scope-all") {
+            scopeDepth = scopeDepth === Infinity ? 0 : Infinity;
+            updateScopeUi();
+            autoLayout(true);
         }
     }
 
@@ -1441,14 +1683,14 @@
                 command(button.getAttribute("data-graph-command"));
             });
         });
-        const diffSel = shell.querySelector("[data-graph-diff-filter]");
-        if (diffSel) {
-            diffSel.addEventListener("change", function () {
-                diffFilter = diffSel.value || "all";
-                scheduleRender();
-            });
-        }
     }
 
-    autoLayout(false);
+    updateScopeUi();
+    autoLayout(hasDiff && scopeDepth !== Infinity);
+    }
+
+    window.__zdependsInitGraph = initDependencyGraph;
+    if (window.dependencyGraphData && !document.querySelector("[data-dep-views]")) {
+        initDependencyGraph();
+    }
 })();

@@ -883,27 +883,34 @@ fn markImportTestUsage(
     }
 }
 
-/// Classifies type-name references as test or production references.
+/// Classifies type and function declarations as test-only or production.
 ///
-/// A reference counts as production only when it sits inside a declaration
-/// reachable from a `pub` declaration (fixpoint over fn/type/const decls in
-/// this file): capture transports hang off file-scope test scaffolding
-/// (`capture_vtable`, `testContext`) that is itself only used by tests, so
-/// counting those spans as production would keep every test double visible.
-/// References inside a type's own span never count, and references from
-/// non-production declarations count as neither.
-fn markTypeTestUsage(
+/// A declaration counts as production only when it is `pub`/`export` (not
+/// nested inside a non-pub container) or reachable from one (fixpoint over
+/// fn/type/const decls in this file): capture transports and test helpers hang
+/// off file-scope test scaffolding (`capture_vtable`, `testContext`) that is
+/// itself only used by tests, so counting those spans as production would keep
+/// every test double and helper visible. References inside a type's own span
+/// never count, and references from non-production declarations count as
+/// neither.
+fn markDeclTestUsage(
     model_ptr: *Model,
     ast: *const Ast,
+    source: []const u8,
     file_idx: u32,
     spans: []const TestSpan,
 ) !void {
     const gpa = model_ptr.gpa;
-    var has_types = false;
-    for (model_ptr.types.items) |t| {
-        if (t.file == file_idx) has_types = true;
+    var has_decls = model_ptr.files.items[file_idx].fns.items.len > 0;
+    if (!has_decls) {
+        for (model_ptr.types.items) |t| {
+            if (t.file == file_idx) {
+                has_decls = true;
+                break;
+            }
+        }
     }
-    if (!has_types) return;
+    if (!has_decls) return;
 
     const Decl = struct {
         name: []const u8,
@@ -911,6 +918,7 @@ fn markTypeTestUsage(
         end: u32,
         is_pub: bool,
         type_idx: ?u32 = null,
+        fn_idx: ?u32 = null,
     };
     var decls: std.ArrayList(Decl) = .empty;
     defer decls.deinit(gpa);
@@ -947,24 +955,24 @@ fn markTypeTestUsage(
             .type_idx = @intCast(idx),
         });
     }
-    // Fn and const declarations from the AST (FnInfo is extracted later in
-    // parseFile, so this pass does not rely on it). Container consts are
-    // already type decls above and are skipped by span.
-    var fbuf: [1]Ast.Node.Index = undefined;
+    // File-scope and container-member functions from FnInfo.
+    for (model_ptr.files.items[file_idx].fns.items) |fn_idx| {
+        const f = model_ptr.fns.items[fn_idx];
+        if (isLocal(scope_spans.items, f.start)) continue;
+        const is_export = f.end <= source.len and mem.startsWith(u8, source[f.start..f.end], "export ");
+        try decls.append(gpa, .{
+            .name = f.name,
+            .start = f.start,
+            .end = f.end,
+            .is_pub = f.is_pub or is_export,
+            .fn_idx = fn_idx,
+        });
+    }
+    // Const/var declarations from the AST. Container consts are already type
+    // decls above and are skipped by span.
     for (ast.nodes.items(.tag), 0..) |tag, raw| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(raw));
         switch (tag) {
-            .fn_decl => {
-                if (isLocal(scope_spans.items, model.spanStart(ast, node))) continue;
-                const proto = ast.fullFnProto(&fbuf, node) orelse continue;
-                const name_tok = proto.name_token orelse continue;
-                try decls.append(gpa, .{
-                    .name = ast.tokenSlice(name_tok),
-                    .start = model.spanStart(ast, node),
-                    .end = model.spanEnd(ast, node),
-                    .is_pub = proto.visib_token != null,
-                });
-            },
             .simple_var_decl, .global_var_decl, .local_var_decl, .aligned_var_decl => {
                 const vd = ast.fullVarDecl(node) orelse continue;
                 const start = model.spanStart(ast, node);
@@ -1140,6 +1148,27 @@ fn markTypeTestUsage(
             }
         }
     }
+
+    for (decls.items, 0..) |d, idx| {
+        const fn_idx = d.fn_idx orelse continue;
+        if (!prod[idx] and test_reach[idx]) {
+            model_ptr.fns.items[fn_idx].test_only = true;
+        }
+    }
+
+    // Local functions nested inside a test-only declaration (for example,
+    // methods on a struct returned by a test-only helper function).
+    for (model_ptr.files.items[file_idx].fns.items) |fn_idx| {
+        const f = &model_ptr.fns.items[fn_idx];
+        if (f.in_test or f.test_only) continue;
+        if (!isLocal(scope_spans.items, f.start)) continue;
+        for (decls.items, 0..) |d, idx| {
+            if (!prod[idx] and test_reach[idx] and f.start > d.start and f.end <= d.end) {
+                f.test_only = true;
+                break;
+            }
+        }
+    }
 }
 
 fn parseFile(model_ptr: *Model, io: Io, path: []const u8, rel_path: []const u8) !void {
@@ -1192,7 +1221,6 @@ fn parseFile(model_ptr: *Model, io: Io, path: []const u8, rel_path: []const u8) 
 
     var fbuf: [1]Ast.Node.Index = undefined;
     const containers = try collectContainers(model_ptr, &ast, source, file_idx, test_spans);
-    try markTypeTestUsage(model_ptr, &ast, file_idx, test_spans);
 
     // Functions.
     for (ast.nodes.items(.tag), 0..) |tag, raw| {
@@ -1229,19 +1257,55 @@ fn parseFile(model_ptr: *Model, io: Io, path: []const u8, rel_path: []const u8) 
         var sig_allocator = false;
         var sig_io = false;
         var sig_buf: std.ArrayList(u8) = .empty;
+        var display_buf: std.ArrayList(u8) = .empty;
+        var param_infos: std.ArrayList(model.ParamInfo) = .empty;
+        const is_pub = proto.visib_token != null;
+        if (is_pub) try display_buf.appendSlice(gpa, "pub ");
+        try display_buf.appendSlice(gpa, "fn ");
+        try display_buf.appendSlice(gpa, name);
+        try display_buf.append(gpa, '(');
         try sig_buf.appendSlice(gpa, name);
         try sig_buf.append(gpa, '(');
         var first_param = true;
         var param_it = proto.iterate(&ast);
         while (param_it.next()) |param| {
-            if (!first_param) try sig_buf.appendSlice(gpa, ", ");
+            if (!first_param) {
+                try sig_buf.appendSlice(gpa, ", ");
+                try display_buf.appendSlice(gpa, ", ");
+            }
             first_param = false;
+            const pname = if (param.name_token) |nt| ast.tokenSlice(nt) else "_";
+            const is_comptime = if (param.comptime_noalias) |ct|
+                mem.eql(u8, ast.tokenSlice(ct), "comptime")
+            else
+                false;
+            if (is_comptime) try display_buf.appendSlice(gpa, "comptime ");
+            if (param.name_token != null) {
+                try display_buf.appendSlice(gpa, pname);
+                try display_buf.appendSlice(gpa, ": ");
+            }
             const type_expr = param.type_expr orelse {
-                try sig_buf.appendSlice(gpa, if (param.anytype_ellipsis3 != null) "anytype" else "…");
+                const fallback = if (param.anytype_ellipsis3 != null) "anytype" else "…";
+                try sig_buf.appendSlice(gpa, fallback);
+                try display_buf.appendSlice(gpa, fallback);
+                try param_infos.append(gpa, .{
+                    .name = pname,
+                    .type_text = fallback,
+                    .is_comptime = is_comptime,
+                });
                 continue;
             };
-            const text = model.tokenTextRange(&ast, type_expr, source);
+            const text = mem.trim(u8, model.tokenTextRange(&ast, type_expr, source), " \t\r\n");
             try sig_buf.appendSlice(gpa, text);
+            try display_buf.appendSlice(gpa, text);
+            const mut_info = classifyParamType(text);
+            try param_infos.append(gpa, .{
+                .name = pname,
+                .type_text = text,
+                .is_comptime = is_comptime,
+                .is_mutable_ptr = mut_info.is_mutable,
+                .is_const_ptr = mut_info.is_const,
+            });
             if (looksAllocator(text)) sig_allocator = true;
             if (looksIoType(text)) sig_io = true;
             if (containsIgnoreCase(text, "std.process.Init")) {
@@ -1250,9 +1314,14 @@ fn parseFile(model_ptr: *Model, io: Io, path: []const u8, rel_path: []const u8) 
             }
         }
         try sig_buf.append(gpa, ')');
+        try display_buf.append(gpa, ')');
+        var return_text: []const u8 = "";
         if (proto.ast.return_type.unwrap()) |ret| {
+            return_text = mem.trim(u8, model.tokenTextRange(&ast, ret, source), " \t\r\n");
             try sig_buf.append(gpa, ' ');
-            try sig_buf.appendSlice(gpa, model.tokenTextRange(&ast, ret, source));
+            try sig_buf.appendSlice(gpa, return_text);
+            try display_buf.append(gpa, ' ');
+            try display_buf.appendSlice(gpa, return_text);
         }
 
         const nesting = nestingDepth(&ast, start, end);
@@ -1272,18 +1341,24 @@ fn parseFile(model_ptr: *Model, io: Io, path: []const u8, rel_path: []const u8) 
             .end = end,
             .params = @intCast(proto.ast.params.len),
             .sig_text = try sig_buf.toOwnedSlice(gpa),
+            .display_sig = try display_buf.toOwnedSlice(gpa),
+            .return_text = if (return_text.len > 0) return_text else null,
+            .param_list = try param_infos.toOwnedSlice(gpa),
             .complexity = complexity,
             .nesting = nesting,
             .loc = loc,
-            .is_pub = proto.visib_token != null,
+            .is_pub = is_pub,
             .has_doc = has_doc,
             .sig_allocator = sig_allocator,
             .sig_io = sig_io,
             .alloc_source = if (sig_allocator) .param else .none,
             .io_source = if (sig_io) .param else .none,
+            .in_test = insideTestSpan(test_spans, start),
         });
         try model_ptr.files.items[file_idx].fns.append(gpa, fn_idx);
     }
+
+    try markDeclTestUsage(model_ptr, &ast, source, file_idx, test_spans);
 
     for (model_ptr.files.items[file_idx].fns.items) |fn_idx| {
         const f = model_ptr.fns.items[fn_idx];
@@ -1332,12 +1407,27 @@ fn parseFile(model_ptr: *Model, io: Io, path: []const u8, rel_path: []const u8) 
         }
         if (caller == null) continue;
 
+        const call_start = model.spanStart(&ast, node);
+        const call_end = model.spanEnd(&ast, node);
+        var arg_list: std.ArrayList([]const u8) = .empty;
+        for (call.ast.params) |param_node| {
+            const arg_text = mem.trim(u8, model.tokenTextRange(&ast, param_node, source), " \t\r\n");
+            try arg_list.append(gpa, arg_text);
+        }
+        const call_line_text = extractCallLineContext(source, call_start, call_end);
+        const result_usage = try extractResultUsage(gpa, source, call_start, call_end);
+
         markCallCapabilities(&model_ptr.fns.items[caller.?], &ast, source, call, callee, receiver, name);
         try model_ptr.calls.append(gpa, .{
             .name = name,
             .receiver = receiver,
             .line = Model.lineOf(source, off),
             .caller = caller,
+            .start = call_start,
+            .end = call_end,
+            .args = try arg_list.toOwnedSlice(gpa),
+            .call_line_text = call_line_text,
+            .result_usage = result_usage,
         });
     }
 
@@ -1395,6 +1485,98 @@ fn parseFile(model_ptr: *Model, io: Io, path: []const u8, rel_path: []const u8) 
     file_mut.const_cast_count = model.countOccurrences(source, "@constCast");
     file_mut.from_int_count = model.countOccurrences(source, "@intFromPtr") +
         model.countOccurrences(source, "@ptrFromInt");
+}
+
+const ParamMutInfo = struct {
+    is_mutable: bool = false,
+    is_const: bool = false,
+};
+
+fn classifyParamType(type_text: []const u8) ParamMutInfo {
+    var t = mem.trimStart(u8, type_text, " \t");
+    if (mem.startsWith(u8, t, "?")) t = mem.trimStart(u8, t[1..], " \t");
+    if (mem.startsWith(u8, t, "*")) {
+        const after = mem.trimStart(u8, t[1..], " \t");
+        if (mem.startsWith(u8, after, "const ")) return .{ .is_const = true };
+        return .{ .is_mutable = true };
+    }
+    if (mem.startsWith(u8, t, "[")) {
+        if (mem.findScalar(u8, t, ']')) |close| {
+            const after = mem.trimStart(u8, t[close + 1 ..], " \t");
+            if (mem.startsWith(u8, after, "const ")) return .{ .is_const = true };
+            if (close == 1 or mem.startsWith(u8, t, "[*")) return .{ .is_mutable = true };
+        }
+    }
+    return .{};
+}
+
+fn extractCallLineContext(source: []const u8, start: u32, end: u32) []const u8 {
+    if (start >= source.len or end > source.len or start > end) return "";
+    var line_start: usize = start;
+    while (line_start > 0 and source[line_start - 1] != '\n') line_start -= 1;
+    var line_end: usize = end;
+    while (line_end < source.len and source[line_end] != '\n') line_end += 1;
+    const raw = mem.trim(u8, source[line_start..line_end], " \t\r\n");
+    if (raw.len <= 320) return raw;
+    return raw[0..320];
+}
+
+fn extractResultUsage(gpa: Gpa, source: []const u8, start: u32, end: u32) ![]const u8 {
+    if (start >= source.len or end > source.len or start > end) return "";
+    var line_start: usize = start;
+    while (line_start > 0 and source[line_start - 1] != '\n') line_start -= 1;
+    var line_end: usize = end;
+    while (line_end < source.len and source[line_end] != '\n') line_end += 1;
+
+    const before = mem.trim(u8, source[line_start..start], " \t\r");
+    const after = mem.trim(u8, source[end..line_end], " \t\r");
+
+    const has_try = mem.endsWith(u8, before, "try") or mem.find(u8, before, "try ") != null;
+    const has_catch = mem.startsWith(u8, after, "catch") or mem.find(u8, after, " catch ") != null;
+    const has_orelse = mem.startsWith(u8, after, "orelse") or mem.find(u8, after, " orelse ") != null;
+
+    var lhs_target: ?[]const u8 = null;
+    var is_discard = false;
+    var is_return = false;
+
+    if (mem.startsWith(u8, before, "return")) {
+        is_return = true;
+    } else if (mem.findScalar(u8, before, '=')) |eq| {
+        const lhs_raw = mem.trim(u8, before[0..eq], " \t");
+        if (mem.eql(u8, lhs_raw, "_")) {
+            is_discard = true;
+        } else if (lhs_raw.len > 0) {
+            var rhs_name = lhs_raw;
+            if (mem.startsWith(u8, rhs_name, "const ")) rhs_name = mem.trimStart(u8, rhs_name["const ".len..], " \t");
+            if (mem.startsWith(u8, rhs_name, "var ")) rhs_name = mem.trimStart(u8, rhs_name["var ".len..], " \t");
+            if (mem.findScalar(u8, rhs_name, ':')) |colon| {
+                rhs_name = mem.trim(u8, rhs_name[0..colon], " \t");
+            }
+            if (rhs_name.len > 0 and rhs_name.len <= 48) lhs_target = rhs_name;
+        }
+    }
+
+    var buf: std.ArrayList(u8) = .empty;
+    if (has_try) try buf.appendSlice(gpa, "try");
+    if (has_catch) {
+        if (buf.items.len > 0) try buf.appendSlice(gpa, " + ");
+        try buf.appendSlice(gpa, "catch");
+    }
+    if (has_orelse) {
+        if (buf.items.len > 0) try buf.appendSlice(gpa, " + ");
+        try buf.appendSlice(gpa, "orelse");
+    }
+    if (is_return) {
+        if (buf.items.len > 0) try buf.appendSlice(gpa, " → ");
+        try buf.appendSlice(gpa, "return");
+    } else if (is_discard) {
+        if (buf.items.len > 0) try buf.appendSlice(gpa, " → ");
+        try buf.appendSlice(gpa, "discarded (_)");
+    } else if (lhs_target) |target| {
+        if (buf.items.len > 0) try buf.appendSlice(gpa, " → ");
+        try buf.appendSlice(gpa, target);
+    }
+    return buf.toOwnedSlice(gpa);
 }
 
 fn hasComponent(path: []const u8, name: []const u8) bool {
@@ -1727,9 +1909,46 @@ fn extractTypesTestSource(alloc: Gpa, source: [:0]const u8) !Model {
     const file_idx = try m.addFile("src/a.zig", source);
     var ast = try Ast.parse(alloc, source, .{});
     const test_spans = try collectTestSpans(alloc, &ast);
-    _ = try collectContainers(&m, &ast, source, file_idx, test_spans);
-    try markTypeTestUsage(&m, &ast, file_idx, test_spans);
+    const containers = try collectContainers(&m, &ast, source, file_idx, test_spans);
+    var fbuf: [1]Ast.Node.Index = undefined;
+    for (ast.nodes.items(.tag), 0..) |tag, raw| {
+        if (tag != .fn_decl) continue;
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(raw));
+        const proto = ast.fullFnProto(&fbuf, node) orelse continue;
+        const name_tok = proto.name_token orelse continue;
+        const name = ast.tokenSlice(name_tok);
+        if (name.len == 0) continue;
+        const start = model.spanStart(&ast, node);
+        const end = model.spanEnd(&ast, node);
+        const parent_container = containerFor(containers, start, end);
+        const fn_idx: u32 = @intCast(m.fns.items.len);
+        try m.fns.append(alloc, .{
+            .name = name,
+            .parent = if (parent_container) |c| c.name else null,
+            .file = file_idx,
+            .line = Model.lineOf(source, start),
+            .end_line = Model.lineOf(source, end),
+            .start = start,
+            .end = end,
+            .params = @intCast(proto.ast.params.len),
+            .complexity = 1,
+            .nesting = 0,
+            .loc = 1,
+            .is_pub = proto.visib_token != null,
+            .has_doc = false,
+            .in_test = insideTestSpan(test_spans, start),
+        });
+        try m.files.items[file_idx].fns.append(alloc, fn_idx);
+    }
+    try markDeclTestUsage(&m, &ast, source, file_idx, test_spans);
     return m;
+}
+
+fn fnByName(m: *const Model, name: []const u8) !model.FnInfo {
+    for (m.fns.items) |f| {
+        if (mem.eql(u8, f.name, name)) return f;
+    }
+    return error.TestExpectedFn;
 }
 
 fn typeByName(m: *const Model, name: []const u8) !model.TypeInfo {
@@ -1961,4 +2180,50 @@ test "nested pub under a private container is not public" {
     try std.testing.expect(!(try typeByName(&m, "Opts")).is_pub);
     try std.testing.expect((try typeByName(&m, "Opts")).isTestOnly());
     try std.testing.expect((try typeByName(&m, "Double")).isTestOnly());
+    try std.testing.expect((try fnByName(&m, "make")).isTestOnly());
+    try std.testing.expect((try fnByName(&m, "send")).isTestOnly());
+}
+
+test "marks test-only functions, transitive helpers, and in-test functions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const m = try extractTypesTestSource(alloc,
+        \\fn prodHelper() u32 {
+        \\    return 1;
+        \\}
+        \\pub fn prodEntry() u32 {
+        \\    return prodHelper();
+        \\}
+        \\fn leafTestHelper() u32 {
+        \\    return 2;
+        \\}
+        \\fn testHelper() u32 {
+        \\    return leafTestHelper();
+        \\}
+        \\fn makeFakeType() type {
+        \\    return struct {
+        \\        pub fn fakeMethod() void {}
+        \\    };
+        \\}
+        \\test "exercises helpers" {
+        \\    const Local = struct {
+        \\        pub fn localMethod() void {}
+        \\    };
+        \\    Local.localMethod();
+        \\    _ = testHelper();
+        \\    const Fake = makeFakeType();
+        \\    Fake.fakeMethod();
+        \\    _ = prodEntry();
+        \\}
+    );
+
+    try std.testing.expect(!(try fnByName(&m, "prodEntry")).isTestOnly());
+    try std.testing.expect(!(try fnByName(&m, "prodHelper")).isTestOnly());
+    try std.testing.expect((try fnByName(&m, "testHelper")).isTestOnly());
+    try std.testing.expect((try fnByName(&m, "leafTestHelper")).isTestOnly());
+    try std.testing.expect((try fnByName(&m, "makeFakeType")).isTestOnly());
+    try std.testing.expect((try fnByName(&m, "fakeMethod")).isTestOnly());
+    try std.testing.expect((try fnByName(&m, "localMethod")).isTestOnly());
 }
