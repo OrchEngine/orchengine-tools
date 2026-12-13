@@ -1,45 +1,34 @@
 //! Benchmark worker (Pickle · Benchmark Intern): posts nightly benchmark
 //! summaries to the `#benchmarks` Zulip stream.
 //!
-//! Replaces the "Post the summary to Zulip" step in
-//! `OrchEngine/orchengine`'s benchmark workflow: this process runs on the
-//! PC (systemd user timer), polls the private `orchengine-benchmarks`
-//! repo's `data/history.json` via the GitHub contents API, and posts
-//! a one-line update with dashboard and run links as the first message
-//! of a new topic named for that run (`formatTopic`), so a reply
-//! explaining one run lands under that run's topic instead of in a
-//! single shared feed of unrelated runs.
+//! Runs on the PC (systemd user timer), polls `orchengine-benchmarks`
+//! `data/history.json` via the GitHub contents API, and posts each new
+//! entry as the first message of its own per-run topic (`formatTopic`).
 //!
-//! Cursor semantics (state file keeps the existing
-//! `{"last_timestamp": "..."}` shape):
-//!   * No state file (or an empty cursor): bootstrap at the latest retained
-//!     history entry and post nothing, so a fresh installation does not
-//!     repost the retained history.
-//!   * Otherwise replay, in history order, every retained entry after the
-//!     cursor (e.g. all runs published while the PC was down), stopping at
-//!     the first failure and checkpointing the cursor after each
-//!     successful post before moving on to the next entry.
-//!   * Corrupt or unreadable state is an error, never a silent reset to
-//!     "new": a torn legacy state file must be fixed or removed by hand
-//!     rather than causing a repost of the latest entry.
+//! State (`{"last_timestamp", "last_missing_report_for"}`; the marker is
+//! null until a missing-benchmark report is checkpointed, and legacy
+//! files without it parse as null):
+//!   * No cursor: bootstrap at the latest entry, post no summaries. The
+//!     stale check below still applies.
+//!   * Otherwise replay entries after the cursor in order, checkpointing
+//!     after each successful post; stop at the first failure.
+//!   * Corrupt state is an error, never a silent reset to "new".
+//!   * Nothing pending + latest entry older than
+//!     `missing_report_after_sec` (48h): post one missing-benchmark
+//!     report and checkpoint the marker, so a broken or disabled nightly
+//!     reports once per stale episode instead of staying silent.
+//!   * Rollback: pre-change binaries reject the extra field
+//!     (`InvalidState` every tick) until it is stripped by hand.
 //!
-//! State writes are atomic (write a sibling `.tmp` file, sync, rename over
-//! the cursor), and invocations serialise on an exclusive lock on
-//! `<state>.lock`: a second instance that cannot take the lock skips this
-//! tick instead of racing the first instance's posts and checkpoints.
+//! State writes are atomic (tmp file + rename) under an exclusive
+//! `<state>.lock`; a tick that cannot take the lock skips. Posting is
+//! at-least-once: death between Zulip accepting a message and the
+//! checkpoint rename reposts that one entry next run — the webhook
+//! offers no server-side idempotency key, so checkpointing immediately
+//! after each post bounds the window to one entry.
 //!
-//! Residual duplicate window: posting is at-least-once. If the process dies
-//! after Zulip accepts a message but before the checkpoint rename lands,
-//! the next run reposts that one entry. The Slack-incoming webhook returns
-//! no message id, and neither it nor the regular messages API offers an
-//! idempotency key this worker could rely on (`queue_id`/`local_id` are
-//! local-echo fields, not server-side deduplication), so this window
-//! cannot be closed with a reliable API; checkpointing immediately after
-//! each post keeps it to at most one entry.
-//!
-//! Configuration comes from the environment:
-//!   GITHUB_TOKEN, ZULIP_SERVER, ZULIP_EMAIL, ZULIP_API_KEY
-//! Flags: --state FILE --check-only
+//! Config (env): GITHUB_TOKEN, ZULIP_SERVER, ZULIP_EMAIL, ZULIP_API_KEY
+//! Flags: --state FILE, --check-only
 
 const std = @import("std");
 const mem = std.mem;
@@ -54,6 +43,10 @@ const dashboard_url = "https://orchengine-benchmarks.pages.dev/";
 /// Honest fallback link for historical entries that carry no source-run
 /// provenance: the workflow's run listing, not some specific run.
 const workflow_runs_url = "https://github.com/OrchEngine/orchengine/actions/workflows/benchmark.yml";
+/// Latest entry older than this means a full daily cycle published
+/// nothing (workflow failing/disabled/publish broken): report it. 48h
+/// tolerates schedule delays and publish lag.
+const missing_report_after_sec: i64 = 48 * 60 * 60;
 
 const Config = struct {
     zulip: zulip.Config,
@@ -73,19 +66,20 @@ const HistoryEntry = struct {
     commit: []const u8,
     runner: []const u8,
     zig_version: []const u8 = "",
-    /// Source workflow-run URL recorded by the benchmark workflow when it
-    /// publishes the entry. Historical entries omit it; `formatSummary`
-    /// then falls back to the workflow listing instead of guessing a run.
+    /// Recorded by the publisher; null on historical entries, which fall
+    /// back to the workflow listing in `formatSummary`.
     workflow_run_url: ?[]const u8 = null,
-    /// Run ID stamped onto entries by the workflow's publish job.
-    /// `formatSummary` builds the run link from it when no explicit
-    /// `workflow_run_url` was recorded.
+    /// Stamped by the publish job; `formatSummary` links the run from it
+    /// when no explicit URL was recorded.
     run_id: ?[]const u8 = null,
     benchmarks: []const Bench,
 };
 
 const State = struct {
     last_timestamp: []const u8,
+    /// Latest entry a missing-benchmark report was already posted for
+    /// (null in legacy state files).
+    last_missing_report_for: ?[]const u8 = null,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -100,11 +94,8 @@ fn run(allocator: Allocator, init: std.process.Init) !void {
     const io = init.io;
     const config = try parseConfig(allocator, init);
 
-    // Serialise real runs: holding the lock across the whole
-    // fetch -> post -> checkpoint cycle prevents a timer tick that overlaps
-    // a still-running worker from double-posting the same entries. The
-    // lock is non-blocking; a skipped tick is picked up by the next one.
-    // `--check-only` posts and writes nothing, so it needs no lock.
+    // Hold the lock across fetch -> post -> checkpoint so overlapping
+    // ticks cannot double-post. Non-blocking; --check-only needs no lock.
     var lock_file: ?std.Io.File = null;
     if (!config.check_only) {
         lock_file = try tryAcquireStateLock(allocator, io, config.state_path);
@@ -129,23 +120,27 @@ fn run(allocator: Allocator, init: std.process.Init) !void {
     // A corrupt state file is a hard error here, before anything is
     // posted, so the cursor is never silently reset and overwritten.
     const state = try loadState(allocator, io, config.state_path);
-    const cursor: ?[]const u8 = blk: {
-        const loaded = state orelse break :blk null;
-        if (loaded.last_timestamp.len == 0) break :blk null;
-        break :blk loaded.last_timestamp;
-    };
-
-    if (cursor == null) {
-        std.log.info("no state cursor; bootstrapping at latest entry {s} without posting the retained backlog", .{latest.timestamp});
-        if (!config.check_only) {
-            try saveState(allocator, io, config.state_path, .{ .last_timestamp = latest.timestamp });
+    const reported_missing_for: ?[]const u8 = if (state) |loaded| loaded.last_missing_report_for else null;
+    var needs_bootstrap = true;
+    var cursor: []const u8 = latest.timestamp;
+    if (state) |loaded| {
+        if (loaded.last_timestamp.len != 0) {
+            needs_bootstrap = false;
+            cursor = loaded.last_timestamp;
         }
-        return;
     }
 
-    const pending = pendingEntries(entries, cursor.?);
+    if (needs_bootstrap) {
+        std.log.info("no state cursor; bootstrapping at latest entry {s} without posting the retained backlog", .{latest.timestamp});
+        if (!config.check_only) {
+            try saveState(allocator, io, config.state_path, .{ .last_timestamp = latest.timestamp, .last_missing_report_for = reported_missing_for });
+        }
+    }
+
+    const pending = pendingEntries(entries, cursor);
     if (pending.len == 0) {
-        std.log.info("no new benchmark entry (last={s})", .{cursor.?});
+        std.log.info("no new benchmark entry (last={s})", .{cursor});
+        try reportMissingBenchmark(allocator, io, zclient, config, latest, cursor, reported_missing_for);
         return;
     }
 
@@ -155,20 +150,22 @@ fn run(allocator: Allocator, init: std.process.Init) !void {
             const text = try formatSummary(allocator, entry);
             std.debug.print("topic: {s}\n{s}\n\n", .{ topic, text });
         }
+        try reportMissingBenchmark(allocator, io, zclient, config, latest, latest.timestamp, reported_missing_for);
         return;
     }
 
-    // Replay in history order. Each entry is checkpointed immediately
-    // after its post succeeds, and any failure stops the loop (the error
-    // propagates via `try`), so the next run resumes after the last
-    // checkpointed entry. See the residual duplicate window above.
+    // Checkpoint after each post; a failure stops the loop and the next
+    // run resumes after the last checkpoint. See header.
     for (pending) |entry| {
         const topic = try formatTopic(allocator, entry);
         const text = try formatSummary(allocator, entry);
         try zclient.slackIncoming("benchmarks", topic, text);
         std.log.info("posted benchmark summary for {s} to topic {s}", .{ entry.timestamp, topic });
-        try saveState(allocator, io, config.state_path, .{ .last_timestamp = entry.timestamp });
+        try saveState(allocator, io, config.state_path, .{ .last_timestamp = entry.timestamp, .last_missing_report_for = reported_missing_for });
     }
+
+    // A replay ending at a stale latest entry reports it in this run.
+    try reportMissingBenchmark(allocator, io, zclient, config, latest, latest.timestamp, reported_missing_for);
 }
 
 fn parseConfig(allocator: Allocator, init: std.process.Init) !Config {
@@ -194,10 +191,8 @@ fn parseConfig(allocator: Allocator, init: std.process.Init) !Config {
     return config;
 }
 
-/// Takes the exclusive lock on `<state_path>.lock` without blocking.
-/// Returns null when another instance already holds it. The caller keeps
-/// the returned file open (and locked) for the whole run; closing it
-/// releases the lock.
+/// Non-blocking exclusive lock on `<state_path>.lock`; null if another
+/// instance holds it. Keep the file open for the whole run.
 fn tryAcquireStateLock(allocator: Allocator, io: std.Io, state_path: []const u8) !?std.Io.File {
     if (std.Io.Dir.path.dirname(state_path)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
     const lock_path = try mem.concat(allocator, u8, &.{ state_path, ".lock" });
@@ -211,7 +206,9 @@ fn tryAcquireStateLock(allocator: Allocator, io: std.Io, state_path: []const u8)
 }
 
 fn parseState(allocator: Allocator, bytes: []const u8) !std.json.Parsed(State) {
-    return std.json.parseFromSlice(State, allocator, bytes, .{}) catch return error.InvalidState;
+    // Tolerate fields added by newer writers so a downgraded binary
+    // still reads the cursor instead of failing closed on the whole file.
+    return std.json.parseFromSlice(State, allocator, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidState;
 }
 
 /// Returns null only when no state file exists yet (bootstrap). Any other
@@ -252,15 +249,10 @@ fn githubGet(allocator: Allocator, client: *std.http.Client, token: []const u8, 
     const result = try client.fetch(.{
         .location = .{ .url = url },
         .method = .GET,
-        // Authenticated request: never follow a redirect, so the client
-        // cannot replay Authorization to a redirect target. The raw
-        // contents endpoint answers 200 inline, so a redirect is an
-        // error here, not a path to follow. Authorization must go in
-        // extra_headers: the pinned Zig 0.17.1 HTTP client serializes
-        // only extra_headers when sending, while privileged_headers are
-        // merely tracked for redirect stripping and never emitted --
-        // placing the header there would silently send the request
-        // unauthenticated.
+        // Never follow redirects (no Authorization replay); the raw
+        // endpoint answers 200 inline. Authorization goes in
+        // extra_headers: privileged_headers are never serialized by the
+        // pinned client and would send the request unauthenticated.
         .redirect_behavior = .not_allowed,
         .extra_headers = &.{
             .{ .name = "Authorization", .value = authorization },
@@ -293,11 +285,8 @@ fn parseHistory(allocator: Allocator, body: []const u8) ![]HistoryEntry {
     return entries.value;
 }
 
-/// Entries still to post for `cursor`, in history order. History is
-/// appended chronologically (the publish step appends one entry per run),
-/// so the pending set is the suffix after the last entry at or before the
-/// cursor. A cursor that no longer appears in the retained history (e.g.
-/// its entry aged out) still selects every retained entry after it by
+/// Entries after `cursor`, in history order (history is chronological).
+/// A cursor that aged out of retained history still selects by
 /// timestamp; a cursor newer than every entry selects nothing.
 fn pendingEntries(entries: []const HistoryEntry, cursor: []const u8) []const HistoryEntry {
     var start: usize = 0;
@@ -313,19 +302,10 @@ fn provenanceUrl(entry: HistoryEntry) ?[]const u8 {
     return url;
 }
 
-/// Topic for one history entry's post: one topic per nightly run, named
-/// `Nightly benchmark · <date> · <commit> · <runner>`, so each run's
-/// summary is the first message of its own topic and follow-up replies
-/// (e.g. an explanation of a regression in that run) land under that
-/// topic. The runner keeps same-day runs on different runners in
-/// distinct topics; a same-day, same-commit, same-runner re-run (even a
-/// distinct `workflow_dispatch` with its own run id) shares the topic,
-/// grouping the summaries under the date/commit they have in common.
-/// Topics are plain text (no markdown backticks). The runner segment
-/// is omitted for entries that carry none. The result is capped at
-/// Zulip's 60-codepoint topic maximum, truncating the runner tail
-/// first (date and commit always fit), so an over-long future runner
-/// label cannot wedge posting on a rejected topic.
+/// One topic per run: `Nightly benchmark · <date> · <commit> · <runner>`.
+/// Same-day/same-commit/same-runner re-runs share it; runner is omitted
+/// when empty. Capped at Zulip's 60-codepoint maximum by truncating the
+/// runner tail (date and commit always fit).
 fn formatTopic(allocator: Allocator, entry: HistoryEntry) ![]const u8 {
     const date = if (entry.timestamp.len >= 10) entry.timestamp[0..10] else entry.timestamp;
     const full: []u8 = if (entry.runner.len == 0)
@@ -366,6 +346,86 @@ fn formatSummary(allocator: Allocator, entry: HistoryEntry) ![]const u8 {
     return allocator.print("**Nightly benchmark** · {s} · `{s}` · [dashboard]({s}) · [{s}]({s})", .{
         date, entry.commit, day_url, label, run_url orelse workflow_runs_url,
     });
+}
+
+/// Post the missing-benchmark report if due (see `missingReportDue`)
+/// and checkpoint the marker. `--check-only` prints instead of posting
+/// or writing.
+fn reportMissingBenchmark(allocator: Allocator, io: std.Io, zclient: zulip.Client, config: Config, latest: HistoryEntry, cursor: []const u8, reported_for: ?[]const u8) !void {
+    const now_sec: i64 = @divTrunc(std.Io.Clock.real.now(io).toMicroseconds(), 1_000_000);
+    if (!missingReportDue(latest.timestamp, reported_for, now_sec)) return;
+    const topic = try formatMissingTopic(allocator, latest);
+    const text = try formatMissingSummary(allocator, latest, now_sec);
+    if (config.check_only) {
+        std.debug.print("topic: {s}\n{s}\n\n", .{ topic, text });
+        return;
+    }
+    try zclient.slackIncoming("benchmarks", topic, text);
+    std.log.warn("posted missing-benchmark report for stale latest entry {s} to topic {s}", .{ latest.timestamp, topic });
+    try saveState(allocator, io, config.state_path, .{ .last_timestamp = cursor, .last_missing_report_for = latest.timestamp });
+}
+
+/// Due when the latest entry is older than `missing_report_after_sec`
+/// and unreported. Malformed or future timestamps are never due.
+fn missingReportDue(latest_timestamp: []const u8, reported_for: ?[]const u8, now_sec: i64) bool {
+    if (reported_for) |reported| {
+        if (mem.eql(u8, reported, latest_timestamp)) return false;
+    }
+    const latest_sec = parseTimestampSec(latest_timestamp) orelse return false;
+    return now_sec - latest_sec > missing_report_after_sec;
+}
+
+/// `Nightly benchmark missing · <date of last published entry>`.
+fn formatMissingTopic(allocator: Allocator, entry: HistoryEntry) ![]const u8 {
+    const date = if (entry.timestamp.len >= 10) entry.timestamp[0..10] else entry.timestamp;
+    return allocator.print("Nightly benchmark missing · {s}", .{date});
+}
+
+/// One-line report: when publishing stopped, last good commit, and
+/// links to the dashboard day page and the workflow run listing.
+fn formatMissingSummary(allocator: Allocator, entry: HistoryEntry, now_sec: i64) ![]const u8 {
+    const date = if (entry.timestamp.len >= 10) entry.timestamp[0..10] else entry.timestamp;
+    const age_days: i64 = blk: {
+        const latest_sec = parseTimestampSec(entry.timestamp) orelse break :blk 0;
+        break :blk @max(@divTrunc(now_sec - latest_sec, 86_400), 0);
+    };
+    return allocator.print("**Nightly benchmark missing** · no new run published since {s} · latest entry `{s}` ({d} days ago) · [dashboard]({s}{s}) · [workflow runs]({s})", .{ date, entry.commit, age_days, dashboard_url, date, workflow_runs_url });
+}
+
+/// Epoch seconds for ISO-8601 UTC timestamps: parses the
+/// `YYYY-MM-DDTHH:MM:SS` prefix only; null if malformed/out of range.
+fn parseTimestampSec(timestamp: []const u8) ?i64 {
+    if (timestamp.len < 19) return null;
+    if (timestamp[4] != '-' or timestamp[7] != '-' or timestamp[10] != 'T' or timestamp[13] != ':' or timestamp[16] != ':') return null;
+    const year = parseFixedDigits(timestamp[0..4]) orelse return null;
+    const month = parseFixedDigits(timestamp[5..7]) orelse return null;
+    const day = parseFixedDigits(timestamp[8..10]) orelse return null;
+    const hour = parseFixedDigits(timestamp[11..13]) orelse return null;
+    const minute = parseFixedDigits(timestamp[14..16]) orelse return null;
+    const second = parseFixedDigits(timestamp[17..19]) orelse return null;
+    if (month < 1 or month > 12 or day < 1 or day > 31 or hour > 23 or minute > 59 or second > 59) return null;
+    return daysFromCivil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second;
+}
+
+fn parseFixedDigits(text: []const u8) ?i64 {
+    var value: i64 = 0;
+    for (text) |char| {
+        if (char < '0' or char > '9') return null;
+        value = value * 10 + @as(i64, char - '0');
+    }
+    return value;
+}
+
+/// Days from 1970-01-01 to `year`-`month`-`day` in the proleptic
+/// Gregorian calendar (Howard Hinnant's `days_from_civil`).
+fn daysFromCivil(year_in: i64, month: i64, day: i64) i64 {
+    const year = if (month <= 2) year_in - 1 else year_in;
+    const era = @divFloor(year, 400);
+    const year_of_era = year - era * 400; // [0, 399]
+    const month_prime = @rem(month + 9, 12); // March = 0, February = 11
+    const day_of_year = @divFloor(month_prime * 153 + 2, 5) + day - 1;
+    const day_of_era = year_of_era * 365 + @divFloor(year_of_era, 4) - @divFloor(year_of_era, 100) + day_of_year;
+    return era * 146_097 + day_of_era - 719_468;
 }
 
 test "history entry parses" {
@@ -472,10 +532,8 @@ test "formatTopic names one topic per run from date, commit and runner" {
     defer std.testing.allocator.free(bare_topic);
     try std.testing.expectEqualStrings("Nightly benchmark · 2026-12-09 · 96b1035e", bare_topic);
 
-    // A same-day, same-commit, same-runner re-run at a different time
-    // (a distinct dispatch with its own run id) shares the topic: the
-    // topic is per (date, commit, runner), not per entry. Pinned so
-    // making it strictly per-run later is a conscious change.
+    // Same-day/same-commit/same-runner re-runs share the topic: it is
+    // per (date, commit, runner), not per entry.
     var rerun = entry;
     rerun.timestamp = "2026-12-09T15:04:05.000Z";
     rerun.run_id = "48299999999";
@@ -493,10 +551,72 @@ test "formatTopic names one topic per run from date, commit and runner" {
     try std.testing.expectEqual(@as(usize, 60), std.unicode.utf8CountCodepoints(long_topic) catch unreachable);
 }
 
+test "parseTimestampSec parses ISO-8601 UTC prefixes and rejects malformed ones" {
+    try std.testing.expectEqual(@as(i64, 0), parseTimestampSec("1970-01-01T00:00:00Z").?);
+    try std.testing.expectEqual(@as(i64, 1796778608), parseTimestampSec("2026-12-09T01:10:08.070Z").?);
+    try std.testing.expectEqual(@as(i64, 1796951408), parseTimestampSec("2026-12-11T01:10:08Z").?);
+    // Only the prefix matters: a fractional part or zone suffix beyond
+    // the seconds field does not change the result.
+    try std.testing.expectEqual(parseTimestampSec("2026-12-09T01:10:08Z"), parseTimestampSec("2026-12-09T01:10:08.070+00:00"));
+    try std.testing.expect(parseTimestampSec("") == null);
+    try std.testing.expect(parseTimestampSec("2026-12-09") == null);
+    try std.testing.expect(parseTimestampSec("2026-13-09T01:10:08Z") == null);
+    try std.testing.expect(parseTimestampSec("2026-12-09 01:10:08Z") == null);
+    try std.testing.expect(parseTimestampSec("abcd-12-09T01:10:08Z") == null);
+    try std.testing.expect(parseTimestampSec("2026-12-09T25:10:08Z") == null);
+}
+
+test "missingReportDue fires only past the threshold and once per stale latest entry" {
+    const latest = "2026-12-09T01:10:08.070Z";
+    const latest_sec: i64 = 1796778608;
+    // Fresh: same-day publish lag and the threshold boundary itself are
+    // not an outage.
+    try std.testing.expect(!missingReportDue(latest, null, latest_sec + 24 * 3_600));
+    try std.testing.expect(!missingReportDue(latest, null, latest_sec + missing_report_after_sec));
+    // Past the threshold with no report yet for this latest entry: due.
+    try std.testing.expect(missingReportDue(latest, null, latest_sec + missing_report_after_sec + 1));
+    // Already reported for this latest entry: not due again tomorrow.
+    try std.testing.expect(!missingReportDue(latest, latest, latest_sec + 7 * 86_400));
+    // A report for an older latest entry does not suppress the next
+    // stale episode.
+    try std.testing.expect(missingReportDue(latest, "2026-12-08T01:10:08.070Z", latest_sec + missing_report_after_sec + 1));
+    // Malformed or future timestamps never fire.
+    try std.testing.expect(!missingReportDue("garbage", null, latest_sec + 7 * 86_400));
+    try std.testing.expect(!missingReportDue(latest, null, latest_sec - 3_600));
+}
+
+test "missing-benchmark report names the last good entry and links the failure" {
+    const entry = HistoryEntry{
+        .timestamp = "2026-12-09T01:10:08.070Z",
+        .commit = "96b1035e",
+        .runner = "linux-x64",
+        .benchmarks = &.{},
+    };
+    const topic = try formatMissingTopic(std.testing.allocator, entry);
+    defer std.testing.allocator.free(topic);
+    try std.testing.expectEqualStrings("Nightly benchmark missing · 2026-12-09", topic);
+    try std.testing.expectEqual(@as(usize, 38), std.unicode.utf8CountCodepoints(topic) catch unreachable);
+
+    const text = try formatMissingSummary(std.testing.allocator, entry, 1796778608 + 2 * 86_400 + 3_600);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("**Nightly benchmark missing** · no new run published since 2026-12-09 · latest entry `96b1035e` (2 days ago) · [dashboard](https://orchengine-benchmarks.pages.dev/2026-12-09) · [workflow runs](https://github.com/OrchEngine/orchengine/actions/workflows/benchmark.yml)", text);
+}
+
 test "parseState accepts the existing cursor shape and rejects corrupt state" {
     const parsed = try parseState(std.testing.allocator, "{\"last_timestamp\":\"2026-12-08T05:00:00.000Z\"}");
     defer parsed.deinit();
     try std.testing.expectEqualStrings("2026-12-08T05:00:00.000Z", parsed.value.last_timestamp);
+    try std.testing.expect(parsed.value.last_missing_report_for == null);
+
+    const with_marker = try parseState(std.testing.allocator, "{\"last_timestamp\":\"2026-12-09T05:00:00.000Z\",\"last_missing_report_for\":\"2026-12-08T05:00:00.000Z\"}");
+    defer with_marker.deinit();
+    try std.testing.expectEqualStrings("2026-12-09T05:00:00.000Z", with_marker.value.last_timestamp);
+    try std.testing.expectEqualStrings("2026-12-08T05:00:00.000Z", with_marker.value.last_missing_report_for.?);
+
+    // Fields written by a newer worker are tolerated, not corrupt.
+    const future_field = try parseState(std.testing.allocator, "{\"last_timestamp\":\"2026-12-08T05:00:00.000Z\",\"future_field\":true}");
+    defer future_field.deinit();
+    try std.testing.expectEqualStrings("2026-12-08T05:00:00.000Z", future_field.value.last_timestamp);
 
     try std.testing.expectError(error.InvalidState, parseState(std.testing.allocator, "{"));
     try std.testing.expectError(error.InvalidState, parseState(std.testing.allocator, "{}"));
@@ -521,9 +641,10 @@ test "state is missing-null, atomically saved, and corrupt state fails closed" {
     const loaded = (try loadState(alloc, io, path)).?;
     try std.testing.expectEqualStrings("2026-12-08T05:00:00.000Z", loaded.last_timestamp);
 
-    // The on-disk shape is unchanged.
+    // The on-disk shape is the cursor plus the missing-report marker
+    // (null until a missing report has been checkpointed).
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(64 * 1024));
-    try std.testing.expectEqualStrings("{\"last_timestamp\":\"2026-12-08T05:00:00.000Z\"}", raw);
+    try std.testing.expectEqualStrings("{\"last_timestamp\":\"2026-12-08T05:00:00.000Z\",\"last_missing_report_for\":null}", raw);
 
     // The temp file was renamed into place, not left behind.
     const tmp_path = try alloc.print("{s}.tmp", .{path});
@@ -532,6 +653,12 @@ test "state is missing-null, atomically saved, and corrupt state fails closed" {
     // A second save replaces the cursor in place.
     try saveState(alloc, io, path, .{ .last_timestamp = "2026-12-09T05:00:00.000Z" });
     try std.testing.expectEqualStrings("2026-12-09T05:00:00.000Z", (try loadState(alloc, io, path)).?.last_timestamp);
+
+    // A checkpointed missing-report marker round-trips alongside the cursor.
+    try saveState(alloc, io, path, .{ .last_timestamp = "2026-12-09T05:00:00.000Z", .last_missing_report_for = "2026-12-08T05:00:00.000Z" });
+    const after_marker = (try loadState(alloc, io, path)).?;
+    try std.testing.expectEqualStrings("2026-12-09T05:00:00.000Z", after_marker.last_timestamp);
+    try std.testing.expectEqualStrings("2026-12-08T05:00:00.000Z", after_marker.last_missing_report_for.?);
 
     // Corrupt state is an error, never a silent reset to "new".
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "{\"last_timestamp\":" });
@@ -559,13 +686,9 @@ test "state lock refuses a second concurrent holder" {
     again.close(io);
 }
 
-// ---------------------------------------------------------------------------
-// Loopback mock for githubGet: proves the Authorization header is actually
-// serialized onto the wire (in extra_headers, not the never-emitted
-// privileged_headers), that redirects are not followed, and that non-2xx
-// statuses surface as GithubHttpStatus. The server thread owns its own Io
-// instance and records the raw request bytes in fixed buffers; the test
-// thread joins it before inspecting them, so no allocation crosses threads.
+// Loopback mock for githubGet: proves Authorization reaches the wire,
+// redirects are not followed, and non-2xx maps to GithubHttpStatus. The
+// server thread records raw request bytes; the test thread joins it first.
 
 const MockGithubServer = struct {
     server: std.Io.net.Server,
@@ -693,4 +816,138 @@ test "githubGet does not follow redirects" {
     try std.testing.expect(outcome.err != null);
     try std.testing.expectEqual(@as(usize, 1), outcome.count);
     try std.testing.expectEqual(@as(usize, 0), outcome.second_request_len);
+}
+
+// Loopback mock for the Zulip Slack-incoming endpoint; reads the POST
+// body via Content-Length so the posted text can be asserted.
+
+const MockSlackServer = struct {
+    server: std.Io.net.Server,
+    response: []const u8,
+    request_buf: [8192]u8 = undefined,
+    request_len: usize = 0,
+    count: usize = 0,
+};
+
+fn mockSlackServe(mock: *MockSlackServer) void {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var stream = mock.server.accept(io) catch return;
+    defer stream.close(io);
+    mock.count = 1;
+    var total: usize = 0;
+    var body_start: ?usize = null;
+    var content_length: usize = 0;
+    while (total < mock.request_buf.len) {
+        var data = [_][]u8{mock.request_buf[total..]};
+        const n = stream.read(io, data[0..]) catch break;
+        if (n == 0) break;
+        total += n;
+        if (body_start == null) {
+            if (mem.find(u8, mock.request_buf[0..total], "\r\n\r\n")) |idx| {
+                body_start = idx + 4;
+                const headers = mock.request_buf[0..idx];
+                const cl_idx = mem.find(u8, headers, "Content-Length: ") orelse mem.find(u8, headers, "content-length: ");
+                if (cl_idx) |cl| {
+                    var i = cl + "Content-Length: ".len;
+                    while (i < headers.len and headers[i] >= '0' and headers[i] <= '9') : (i += 1) {
+                        content_length = content_length * 10 + (headers[i] - '0');
+                    }
+                }
+            }
+        }
+        if (body_start) |bs| {
+            if (total >= bs + content_length) break;
+        }
+    }
+    mock.request_len = total;
+    var writer = stream.writer(io, &.{});
+    writer.interface.writeAll(mock.response) catch return;
+    writer.interface.flush() catch return;
+    stream.shutdown(io, .send) catch {};
+}
+
+const MockSlackOutcome = struct {
+    err: ?anyerror = null,
+    request: []const u8 = "",
+    count: usize = 0,
+};
+
+fn runReportAgainstMock(allocator: Allocator, io: std.Io, status: []const u8, body: []const u8, state_path: []const u8, reported_for: ?[]const u8, check_only: bool) !MockSlackOutcome {
+    const latest = HistoryEntry{ .timestamp = "2020-01-01T00:00:00.000Z", .commit = "abc12345", .runner = "linux-x64", .benchmarks = &.{} };
+    if (check_only) {
+        // Nothing may connect or be written in check-only mode.
+        var client: std.http.Client = .{ .allocator = allocator, .io = io };
+        defer client.deinit();
+        const zclient: zulip.Client = .{ .allocator = allocator, .http = &client, .config = .{ .server = "http://127.0.0.1:1", .email = "mock@example.invalid", .api_key = "mock-key" } };
+        const config = Config{ .zulip = zclient.config, .github_token = "unused", .state_path = state_path, .check_only = true };
+        reportMissingBenchmark(allocator, io, zclient, config, latest, latest.timestamp, reported_for) catch |err| {
+            return .{ .err = err, .request = "", .count = 0 };
+        };
+        return .{ .request = "", .count = 0 };
+    }
+    var addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(io, .{});
+    const port = server.socket.address.getPort();
+    const response = try allocator.print("HTTP/1.1 {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, body.len, body });
+    var mock: MockSlackServer = .{ .server = server, .response = response };
+    defer mock.server.deinit(io);
+    var thread = try std.Thread.spawn(.{}, mockSlackServe, .{&mock});
+    var joined = false;
+    defer if (!joined) thread.join();
+    var client: std.http.Client = .{ .allocator = allocator, .io = io };
+    defer client.deinit();
+    const server_url = try allocator.print("http://127.0.0.1:{d}", .{port});
+    const zclient: zulip.Client = .{ .allocator = allocator, .http = &client, .config = .{ .server = server_url, .email = "mock@example.invalid", .api_key = "mock-key" } };
+    const config = Config{ .zulip = zclient.config, .github_token = "unused", .state_path = state_path, .check_only = false };
+    var outcome: MockSlackOutcome = .{};
+    reportMissingBenchmark(allocator, io, zclient, config, latest, latest.timestamp, reported_for) catch |err| {
+        outcome.err = err;
+    };
+    thread.join();
+    joined = true;
+    outcome.request = try allocator.dupe(u8, mock.request_buf[0..mock.request_len]);
+    outcome.count = mock.count;
+    return outcome;
+}
+
+test "reportMissingBenchmark posts and checkpoints, respects check-only, and leaves state untouched on post failure" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const latest_ts = "2020-01-01T00:00:00.000Z";
+
+    // Success: posts once to the Slack-incoming endpoint and checkpoints
+    // cursor + marker together.
+    const ok_path = try alloc.print(".zig-cache/tmp/{s}/ok-state.json", .{&tmp.sub_path});
+    try saveState(alloc, io, ok_path, .{ .last_timestamp = latest_ts });
+    const ok = try runReportAgainstMock(alloc, io, "200 OK", "{\"result\":\"success\",\"msg\":\"\",\"ok\":true}", ok_path, null, false);
+    try std.testing.expect(ok.err == null);
+    try std.testing.expectEqual(@as(usize, 1), ok.count);
+    try std.testing.expect(mem.find(u8, ok.request, "/api/v1/external/slack_incoming") != null);
+    try std.testing.expect(mem.find(u8, ok.request, "stream=benchmarks") != null);
+    try std.testing.expect(mem.find(u8, ok.request, "Nightly benchmark missing") != null);
+    const ok_state = (try loadState(alloc, io, ok_path)).?;
+    try std.testing.expectEqualStrings(latest_ts, ok_state.last_timestamp);
+    try std.testing.expectEqualStrings(latest_ts, ok_state.last_missing_report_for.?);
+
+    // Check-only: prints instead of posting and writes no state file.
+    const check_path = try alloc.print(".zig-cache/tmp/{s}/check-state.json", .{&tmp.sub_path});
+    const check = try runReportAgainstMock(alloc, io, "200 OK", "{}", check_path, null, true);
+    try std.testing.expect(check.err == null);
+    try std.testing.expectEqual(@as(usize, 0), check.count);
+    try std.testing.expect((try loadState(alloc, io, check_path)) == null);
+
+    // Post failure: the error propagates and the marker is not checkpointed.
+    const fail_path = try alloc.print(".zig-cache/tmp/{s}/fail-state.json", .{&tmp.sub_path});
+    try saveState(alloc, io, fail_path, .{ .last_timestamp = latest_ts });
+    const fail = try runReportAgainstMock(alloc, io, "500 Internal Server Error", "{}", fail_path, null, false);
+    try std.testing.expect(fail.err != null);
+    const fail_state = (try loadState(alloc, io, fail_path)).?;
+    try std.testing.expect(fail_state.last_missing_report_for == null);
 }
