@@ -5,17 +5,21 @@
 //! `data/history.json` via the GitHub contents API, and posts each new
 //! entry as the first message of its own per-run topic (`formatTopic`).
 //!
-//! State (`{"last_timestamp", "last_missing_report_for"}`; the marker is
-//! null until a missing-benchmark report is checkpointed, and legacy
-//! files without it parse as null):
+//! State (`{"last_timestamp", "last_missing_report_for", "last_failed_run_id"}`;
+//! the markers are null until checkpointed, and legacy files without them
+//! parse as null):
 //!   * No cursor: bootstrap at the latest entry, post no summaries. The
-//!     stale check below still applies.
+//!     failed-run and stale checks below still apply.
 //!   * Otherwise replay entries after the cursor in order, checkpointing
 //!     after each successful post; stop at the first failure.
 //!   * Corrupt state is an error, never a silent reset to "new".
+//!   * Failed `benchmark.yml` runs on `main` created after the latest
+//!     published entry and newer than `last_failed_run_id`: post one
+//!     failure report per run with its run link and conclusion,
+//!     checkpointing `last_failed_run_id` after each post.
 //!   * Nothing pending + latest entry older than
 //!     `missing_report_after_sec` (48h): post one missing-benchmark
-//!     report and checkpoint the marker, so a broken or disabled nightly
+//!     report and checkpoint the marker, so a disabled or stalled nightly
 //!     reports once per stale episode instead of staying silent.
 //!   * Rollback: pre-change binaries reject the extra field
 //!     (`InvalidState` every tick) until it is stripped by hand.
@@ -39,6 +43,8 @@ const history_url = "https://api.github.com/repos/OrchEngine/orchengine-benchmar
 /// Raw contents media type: returns the file bytes directly instead of the
 /// base64 `content` field, which the contents API only supports up to 1 MB.
 const history_accept = "application/vnd.github.raw+json";
+const workflow_runs_api_url = "https://api.github.com/repos/OrchEngine/orchengine/actions/workflows/benchmark.yml/runs?branch=main&per_page=20";
+const github_json_accept = "application/vnd.github+json";
 const dashboard_url = "https://orchengine-benchmarks.pages.dev/";
 /// Honest fallback link for historical entries that carry no source-run
 /// provenance: the workflow's run listing, not some specific run.
@@ -75,11 +81,27 @@ const HistoryEntry = struct {
     benchmarks: []const Bench,
 };
 
+const WorkflowRun = struct {
+    id: i64,
+    status: []const u8 = "",
+    conclusion: ?[]const u8 = null,
+    head_sha: []const u8 = "",
+    created_at: []const u8 = "",
+    html_url: []const u8 = "",
+};
+
+const WorkflowRunsResponse = struct {
+    workflow_runs: []const WorkflowRun = &.{},
+};
+
 const State = struct {
     last_timestamp: []const u8,
     /// Latest entry a missing-benchmark report was already posted for
     /// (null in legacy state files).
     last_missing_report_for: ?[]const u8 = null,
+    /// Newest failed workflow run id already reported (null in legacy
+    /// state files).
+    last_failed_run_id: ?i64 = null,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -119,53 +141,55 @@ fn run(allocator: Allocator, init: std.process.Init) !void {
 
     // A corrupt state file is a hard error here, before anything is
     // posted, so the cursor is never silently reset and overwritten.
-    const state = try loadState(allocator, io, config.state_path);
-    const reported_missing_for: ?[]const u8 = if (state) |loaded| loaded.last_missing_report_for else null;
+    const loaded_state = try loadState(allocator, io, config.state_path);
+    var current_state = State{
+        .last_timestamp = latest.timestamp,
+        .last_missing_report_for = if (loaded_state) |s| s.last_missing_report_for else null,
+        .last_failed_run_id = if (loaded_state) |s| s.last_failed_run_id else null,
+    };
     var needs_bootstrap = true;
-    var cursor: []const u8 = latest.timestamp;
-    if (state) |loaded| {
+    if (loaded_state) |loaded| {
         if (loaded.last_timestamp.len != 0) {
             needs_bootstrap = false;
-            cursor = loaded.last_timestamp;
+            current_state.last_timestamp = loaded.last_timestamp;
         }
     }
 
     if (needs_bootstrap) {
         std.log.info("no state cursor; bootstrapping at latest entry {s} without posting the retained backlog", .{latest.timestamp});
         if (!config.check_only) {
-            try saveState(allocator, io, config.state_path, .{ .last_timestamp = latest.timestamp, .last_missing_report_for = reported_missing_for });
+            try saveState(allocator, io, config.state_path, current_state);
         }
     }
 
-    const pending = pendingEntries(entries, cursor);
+    const pending = pendingEntries(entries, current_state.last_timestamp);
     if (pending.len == 0) {
-        std.log.info("no new benchmark entry (last={s})", .{cursor});
-        try reportMissingBenchmark(allocator, io, zclient, config, latest, cursor, reported_missing_for);
-        return;
-    }
-
-    if (config.check_only) {
+        std.log.info("no new benchmark entry (last={s})", .{current_state.last_timestamp});
+    } else if (config.check_only) {
         for (pending) |entry| {
             const topic = try formatTopic(allocator, entry);
             const text = try formatSummary(allocator, entry);
             std.debug.print("topic: {s}\n{s}\n\n", .{ topic, text });
         }
-        try reportMissingBenchmark(allocator, io, zclient, config, latest, latest.timestamp, reported_missing_for);
-        return;
+        current_state.last_timestamp = latest.timestamp;
+    } else {
+        // Checkpoint after each post; a failure stops the loop and the next
+        // run resumes after the last checkpoint. See header.
+        for (pending) |entry| {
+            const topic = try formatTopic(allocator, entry);
+            const text = try formatSummary(allocator, entry);
+            try zclient.slackIncoming("benchmarks", topic, text);
+            std.log.info("posted benchmark summary for {s} to topic {s}", .{ entry.timestamp, topic });
+            current_state.last_timestamp = entry.timestamp;
+            try saveState(allocator, io, config.state_path, current_state);
+        }
     }
 
-    // Checkpoint after each post; a failure stops the loop and the next
-    // run resumes after the last checkpoint. See header.
-    for (pending) |entry| {
-        const topic = try formatTopic(allocator, entry);
-        const text = try formatSummary(allocator, entry);
-        try zclient.slackIncoming("benchmarks", topic, text);
-        std.log.info("posted benchmark summary for {s} to topic {s}", .{ entry.timestamp, topic });
-        try saveState(allocator, io, config.state_path, .{ .last_timestamp = entry.timestamp, .last_missing_report_for = reported_missing_for });
-    }
+    const workflow_runs = try fetchWorkflowRuns(allocator, &client, config.github_token);
+    try reportFailedRuns(allocator, io, zclient, config, workflow_runs, latest.timestamp, &current_state);
 
-    // A replay ending at a stale latest entry reports it in this run.
-    try reportMissingBenchmark(allocator, io, zclient, config, latest, latest.timestamp, reported_missing_for);
+    // Report if publishing has been silent past the stale threshold.
+    try reportMissingBenchmark(allocator, io, zclient, config, latest, &current_state);
 }
 
 fn parseConfig(allocator: Allocator, init: std.process.Init) !Config {
@@ -348,12 +372,127 @@ fn formatSummary(allocator: Allocator, entry: HistoryEntry) ![]const u8 {
     });
 }
 
+fn fetchWorkflowRuns(allocator: Allocator, client: *std.http.Client, token: []const u8) ![]const WorkflowRun {
+    const body = try githubGet(allocator, client, token, workflow_runs_api_url, github_json_accept);
+    return parseWorkflowRuns(allocator, body);
+}
+
+fn parseWorkflowRuns(allocator: Allocator, body: []const u8) ![]const WorkflowRun {
+    const parsed = std.json.parseFromSlice(WorkflowRunsResponse, allocator, body, .{ .ignore_unknown_fields = true }) catch
+        return error.GithubInvalidJson;
+    return parsed.value.workflow_runs;
+}
+
+fn isFailedConclusion(conclusion: ?[]const u8) bool {
+    const value = conclusion orelse return false;
+    return mem.eql(u8, value, "failure") or
+        mem.eql(u8, value, "timed_out") or
+        mem.eql(u8, value, "startup_failure");
+}
+
+/// Completed failed runs created after `since_timestamp` and newer than
+/// `last_failed_run_id`, sorted ascending by run id. Runs at or before
+/// `since_timestamp` are already superseded by the latest published
+/// benchmark entry, so bootstrapping or upgrading never spams old
+/// failures.
+fn pendingFailedRuns(
+    allocator: Allocator,
+    runs: []const WorkflowRun,
+    since_timestamp: []const u8,
+    last_failed_run_id: ?i64,
+) ![]WorkflowRun {
+    const since_sec = parseTimestampSec(since_timestamp) orelse return &.{};
+    const min_id: i64 = last_failed_run_id orelse 0;
+    var selected: std.ArrayList(WorkflowRun) = .empty;
+    errdefer selected.deinit(allocator);
+    for (runs) |workflow_run| {
+        if (!mem.eql(u8, workflow_run.status, "completed")) continue;
+        if (!isFailedConclusion(workflow_run.conclusion)) continue;
+        if (workflow_run.id <= min_id) continue;
+        const created_sec = parseTimestampSec(workflow_run.created_at) orelse continue;
+        if (created_sec <= since_sec) continue;
+        try selected.append(allocator, workflow_run);
+    }
+    // Insertion sort ascending by run id so multiple failures replay in order.
+    var i: usize = 1;
+    while (i < selected.items.len) : (i += 1) {
+        var j = i;
+        while (j > 0 and selected.items[j - 1].id > selected.items[j].id) : (j -= 1) {
+            const tmp = selected.items[j - 1];
+            selected.items[j - 1] = selected.items[j];
+            selected.items[j] = tmp;
+        }
+    }
+    return selected.toOwnedSlice(allocator);
+}
+
+fn shortSha(sha: []const u8) []const u8 {
+    return if (sha.len > 8) sha[0..8] else sha;
+}
+
+/// `Nightly benchmark failed · <date> · <short_sha>` (fits Zulip's
+/// 60-codepoint topic cap).
+fn formatFailedTopic(allocator: Allocator, workflow_run: WorkflowRun) ![]const u8 {
+    const date = if (workflow_run.created_at.len >= 10) workflow_run.created_at[0..10] else workflow_run.created_at;
+    const sha = shortSha(workflow_run.head_sha);
+    if (sha.len == 0) return allocator.print("Nightly benchmark failed · {s}", .{date});
+    return allocator.print("Nightly benchmark failed · {s} · {s}", .{ date, sha });
+}
+
+fn formatFailedSummary(allocator: Allocator, workflow_run: WorkflowRun) ![]const u8 {
+    const date = if (workflow_run.created_at.len >= 10) workflow_run.created_at[0..10] else workflow_run.created_at;
+    const sha = shortSha(workflow_run.head_sha);
+    const conclusion = workflow_run.conclusion orelse "failure";
+    var owned_url: ?[]u8 = null;
+    defer if (owned_url) |url| allocator.free(url);
+    const run_url = if (workflow_run.html_url.len > 0) workflow_run.html_url else blk: {
+        const url = try allocator.print("https://github.com/OrchEngine/orchengine/actions/runs/{d}", .{workflow_run.id});
+        owned_url = url;
+        break :blk url;
+    };
+    if (sha.len == 0) {
+        return allocator.print("**Nightly benchmark failed** · {s} · `{s}` · [run {d}]({s}) · [workflow runs]({s})", .{
+            date, conclusion, workflow_run.id, run_url, workflow_runs_url,
+        });
+    }
+    return allocator.print("**Nightly benchmark failed** · {s} · `{s}` · `{s}` · [run {d}]({s}) · [workflow runs]({s})", .{
+        date, sha, conclusion, workflow_run.id, run_url, workflow_runs_url,
+    });
+}
+
+fn reportFailedRuns(
+    allocator: Allocator,
+    io: std.Io,
+    zclient: zulip.Client,
+    config: Config,
+    runs: []const WorkflowRun,
+    since_timestamp: []const u8,
+    state: *State,
+) !void {
+    const failed = try pendingFailedRuns(allocator, runs, since_timestamp, state.last_failed_run_id);
+    defer allocator.free(failed);
+    if (failed.len == 0) return;
+
+    for (failed) |workflow_run| {
+        const topic = try formatFailedTopic(allocator, workflow_run);
+        const text = try formatFailedSummary(allocator, workflow_run);
+        if (config.check_only) {
+            std.debug.print("topic: {s}\n{s}\n\n", .{ topic, text });
+            continue;
+        }
+        try zclient.slackIncoming("benchmarks", topic, text);
+        std.log.warn("posted failed-benchmark report for run {d} to topic {s}", .{ workflow_run.id, topic });
+        state.last_failed_run_id = workflow_run.id;
+        try saveState(allocator, io, config.state_path, state.*);
+    }
+}
+
 /// Post the missing-benchmark report if due (see `missingReportDue`)
 /// and checkpoint the marker. `--check-only` prints instead of posting
 /// or writing.
-fn reportMissingBenchmark(allocator: Allocator, io: std.Io, zclient: zulip.Client, config: Config, latest: HistoryEntry, cursor: []const u8, reported_for: ?[]const u8) !void {
+fn reportMissingBenchmark(allocator: Allocator, io: std.Io, zclient: zulip.Client, config: Config, latest: HistoryEntry, state: *State) !void {
     const now_sec: i64 = @divTrunc(std.Io.Clock.real.now(io).toMicroseconds(), 1_000_000);
-    if (!missingReportDue(latest.timestamp, reported_for, now_sec)) return;
+    if (!missingReportDue(latest.timestamp, state.last_missing_report_for, now_sec)) return;
     const topic = try formatMissingTopic(allocator, latest);
     const text = try formatMissingSummary(allocator, latest, now_sec);
     if (config.check_only) {
@@ -362,7 +501,8 @@ fn reportMissingBenchmark(allocator: Allocator, io: std.Io, zclient: zulip.Clien
     }
     try zclient.slackIncoming("benchmarks", topic, text);
     std.log.warn("posted missing-benchmark report for stale latest entry {s} to topic {s}", .{ latest.timestamp, topic });
-    try saveState(allocator, io, config.state_path, .{ .last_timestamp = cursor, .last_missing_report_for = latest.timestamp });
+    state.last_missing_report_for = latest.timestamp;
+    try saveState(allocator, io, config.state_path, state.*);
 }
 
 /// Due when the latest entry is older than `missing_report_after_sec`
@@ -641,10 +781,10 @@ test "state is missing-null, atomically saved, and corrupt state fails closed" {
     const loaded = (try loadState(alloc, io, path)).?;
     try std.testing.expectEqualStrings("2026-12-08T05:00:00.000Z", loaded.last_timestamp);
 
-    // The on-disk shape is the cursor plus the missing-report marker
-    // (null until a missing report has been checkpointed).
+    // The on-disk shape is the cursor plus the missing-report and
+    // failed-run markers (null until checkpointed).
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(64 * 1024));
-    try std.testing.expectEqualStrings("{\"last_timestamp\":\"2026-12-08T05:00:00.000Z\",\"last_missing_report_for\":null}", raw);
+    try std.testing.expectEqualStrings("{\"last_timestamp\":\"2026-12-08T05:00:00.000Z\",\"last_missing_report_for\":null,\"last_failed_run_id\":null}", raw);
 
     // The temp file was renamed into place, not left behind.
     const tmp_path = try alloc.print("{s}.tmp", .{path});
@@ -654,11 +794,13 @@ test "state is missing-null, atomically saved, and corrupt state fails closed" {
     try saveState(alloc, io, path, .{ .last_timestamp = "2026-12-09T05:00:00.000Z" });
     try std.testing.expectEqualStrings("2026-12-09T05:00:00.000Z", (try loadState(alloc, io, path)).?.last_timestamp);
 
-    // A checkpointed missing-report marker round-trips alongside the cursor.
-    try saveState(alloc, io, path, .{ .last_timestamp = "2026-12-09T05:00:00.000Z", .last_missing_report_for = "2026-12-08T05:00:00.000Z" });
+    // A checkpointed missing-report marker and failed-run cursor
+    // round-trip alongside the cursor.
+    try saveState(alloc, io, path, .{ .last_timestamp = "2026-12-09T05:00:00.000Z", .last_missing_report_for = "2026-12-08T05:00:00.000Z", .last_failed_run_id = 49154435962 });
     const after_marker = (try loadState(alloc, io, path)).?;
     try std.testing.expectEqualStrings("2026-12-09T05:00:00.000Z", after_marker.last_timestamp);
     try std.testing.expectEqualStrings("2026-12-08T05:00:00.000Z", after_marker.last_missing_report_for.?);
+    try std.testing.expectEqual(@as(i64, 49154435962), after_marker.last_failed_run_id.?);
 
     // Corrupt state is an error, never a silent reset to "new".
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "{\"last_timestamp\":" });
@@ -876,13 +1018,14 @@ const MockSlackOutcome = struct {
 
 fn runReportAgainstMock(allocator: Allocator, io: std.Io, status: []const u8, body: []const u8, state_path: []const u8, reported_for: ?[]const u8, check_only: bool) !MockSlackOutcome {
     const latest = HistoryEntry{ .timestamp = "2020-01-01T00:00:00.000Z", .commit = "abc12345", .runner = "linux-x64", .benchmarks = &.{} };
+    var state = State{ .last_timestamp = latest.timestamp, .last_missing_report_for = reported_for };
     if (check_only) {
         // Nothing may connect or be written in check-only mode.
         var client: std.http.Client = .{ .allocator = allocator, .io = io };
         defer client.deinit();
         const zclient: zulip.Client = .{ .allocator = allocator, .http = &client, .config = .{ .server = "http://127.0.0.1:1", .email = "mock@example.invalid", .api_key = "mock-key" } };
         const config = Config{ .zulip = zclient.config, .github_token = "unused", .state_path = state_path, .check_only = true };
-        reportMissingBenchmark(allocator, io, zclient, config, latest, latest.timestamp, reported_for) catch |err| {
+        reportMissingBenchmark(allocator, io, zclient, config, latest, &state) catch |err| {
             return .{ .err = err, .request = "", .count = 0 };
         };
         return .{ .request = "", .count = 0 };
@@ -902,7 +1045,7 @@ fn runReportAgainstMock(allocator: Allocator, io: std.Io, status: []const u8, bo
     const zclient: zulip.Client = .{ .allocator = allocator, .http = &client, .config = .{ .server = server_url, .email = "mock@example.invalid", .api_key = "mock-key" } };
     const config = Config{ .zulip = zclient.config, .github_token = "unused", .state_path = state_path, .check_only = false };
     var outcome: MockSlackOutcome = .{};
-    reportMissingBenchmark(allocator, io, zclient, config, latest, latest.timestamp, reported_for) catch |err| {
+    reportMissingBenchmark(allocator, io, zclient, config, latest, &state) catch |err| {
         outcome.err = err;
     };
     thread.join();
@@ -950,4 +1093,160 @@ test "reportMissingBenchmark posts and checkpoints, respects check-only, and lea
     try std.testing.expect(fail.err != null);
     const fail_state = (try loadState(alloc, io, fail_path)).?;
     try std.testing.expect(fail_state.last_missing_report_for == null);
+}
+
+test "parseWorkflowRuns parses GitHub Actions payload and rejects invalid JSON" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const runs = try parseWorkflowRuns(arena.allocator(),
+        \\{"total_count":1,"workflow_runs":[{"id":49154435962,"status":"completed","conclusion":"failure","head_sha":"f4a54faa4c47d896f831a2355e5acc3d55e99f70","created_at":"2026-12-13T19:38:00Z","html_url":"https://github.com/OrchEngine/orchengine/actions/runs/49154435962","extra":true}]}
+    );
+    try std.testing.expectEqual(@as(usize, 1), runs.len);
+    try std.testing.expectEqual(@as(i64, 49154435962), runs[0].id);
+    try std.testing.expectEqualStrings("failure", runs[0].conclusion.?);
+    try std.testing.expectError(error.GithubInvalidJson, parseWorkflowRuns(arena.allocator(), "{"));
+}
+
+test "pendingFailedRuns selects completed failures after latest published entry in ascending id order" {
+    const runs = [_]WorkflowRun{
+        // Newer in-progress run: ignored.
+        .{ .id = 500, .status = "in_progress", .conclusion = null, .head_sha = "55555555", .created_at = "2026-12-12T05:00:00Z" },
+        // Newer failed run (out of order relative to 400).
+        .{ .id = 450, .status = "completed", .conclusion = "timed_out", .head_sha = "44444444", .created_at = "2026-12-11T05:00:00Z" },
+        // Cancelled run: ignored.
+        .{ .id = 425, .status = "completed", .conclusion = "cancelled", .head_sha = "33333333", .created_at = "2026-12-10T12:00:00Z" },
+        // Earlier failed run after latest published timestamp.
+        .{ .id = 400, .status = "completed", .conclusion = "failure", .head_sha = "22222222", .created_at = "2026-12-10T05:00:00Z" },
+        // Successful run: ignored.
+        .{ .id = 350, .status = "completed", .conclusion = "success", .head_sha = "11111111", .created_at = "2026-12-10T01:00:00Z" },
+        // Failed run at/before latest published entry: superseded, ignored.
+        .{ .id = 300, .status = "completed", .conclusion = "failure", .head_sha = "00000000", .created_at = "2026-12-09T01:10:08Z" },
+    };
+
+    const all_new = try pendingFailedRuns(std.testing.allocator, &runs, "2026-12-09T01:10:08.070Z", null);
+    defer std.testing.allocator.free(all_new);
+    try std.testing.expectEqual(@as(usize, 2), all_new.len);
+    try std.testing.expectEqual(@as(i64, 400), all_new[0].id);
+    try std.testing.expectEqual(@as(i64, 450), all_new[1].id);
+
+    // Already reported up through 400: only 450 remains.
+    const after_400 = try pendingFailedRuns(std.testing.allocator, &runs, "2026-12-09T01:10:08.070Z", 400);
+    defer std.testing.allocator.free(after_400);
+    try std.testing.expectEqual(@as(usize, 1), after_400.len);
+    try std.testing.expectEqual(@as(i64, 450), after_400[0].id);
+
+    // Already reported up through 450: nothing left.
+    const after_450 = try pendingFailedRuns(std.testing.allocator, &runs, "2026-12-09T01:10:08.070Z", 450);
+    defer std.testing.allocator.free(after_450);
+    try std.testing.expectEqual(@as(usize, 0), after_450.len);
+}
+
+test "formatFailedTopic and formatFailedSummary link the exact failed run" {
+    const failed = WorkflowRun{
+        .id = 49154435962,
+        .status = "completed",
+        .conclusion = "failure",
+        .head_sha = "f4a54faa4c47d896f831a2355e5acc3d55e99f70",
+        .created_at = "2026-12-13T19:38:00Z",
+        .html_url = "https://github.com/OrchEngine/orchengine/actions/runs/49154435962",
+    };
+    const topic = try formatFailedTopic(std.testing.allocator, failed);
+    defer std.testing.allocator.free(topic);
+    try std.testing.expectEqualStrings("Nightly benchmark failed · 2026-12-13 · f4a54faa", topic);
+    try std.testing.expect((std.unicode.utf8CountCodepoints(topic) catch unreachable) <= 60);
+
+    const text = try formatFailedSummary(std.testing.allocator, failed);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(
+        "**Nightly benchmark failed** · 2026-12-13 · `f4a54faa` · `failure` · [run 49154435962](https://github.com/OrchEngine/orchengine/actions/runs/49154435962) · [workflow runs](https://github.com/OrchEngine/orchengine/actions/workflows/benchmark.yml)",
+        text,
+    );
+}
+
+test "reportFailedRuns posts and checkpoints, respects check-only, and leaves state untouched on post failure" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const since_ts = "2026-12-09T01:10:08.070Z";
+    const runs = [_]WorkflowRun{.{
+        .id = 49154435962,
+        .status = "completed",
+        .conclusion = "failure",
+        .head_sha = "f4a54faa4c47d896f831a2355e5acc3d55e99f70",
+        .created_at = "2026-12-13T19:38:00Z",
+        .html_url = "https://github.com/OrchEngine/orchengine/actions/runs/49154435962",
+    }};
+
+    // Check-only: prints and writes nothing.
+    const check_path = try alloc.print(".zig-cache/tmp/{s}/failed-check.json", .{&tmp.sub_path});
+    {
+        var client: std.http.Client = .{ .allocator = alloc, .io = io };
+        defer client.deinit();
+        const zclient: zulip.Client = .{ .allocator = alloc, .http = &client, .config = .{ .server = "http://127.0.0.1:1", .email = "mock@example.invalid", .api_key = "mock-key" } };
+        const config = Config{ .zulip = zclient.config, .github_token = "unused", .state_path = check_path, .check_only = true };
+        var state = State{ .last_timestamp = since_ts };
+        try reportFailedRuns(alloc, io, zclient, config, &runs, since_ts, &state);
+        try std.testing.expect((try loadState(alloc, io, check_path)) == null);
+    }
+
+    // Success: posts to #benchmarks and checkpoints last_failed_run_id while preserving last_timestamp.
+    const ok_path = try alloc.print(".zig-cache/tmp/{s}/failed-ok.json", .{&tmp.sub_path});
+    try saveState(alloc, io, ok_path, .{ .last_timestamp = since_ts, .last_missing_report_for = since_ts });
+    {
+        var addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        var server = try addr.listen(io, .{});
+        const port = server.socket.address.getPort();
+        const body = "{\"result\":\"success\",\"msg\":\"\",\"ok\":true}";
+        const response = try alloc.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+        var mock: MockSlackServer = .{ .server = server, .response = response };
+        defer mock.server.deinit(io);
+        var thread = try std.Thread.spawn(.{}, mockSlackServe, .{&mock});
+        var joined = false;
+        defer if (!joined) thread.join();
+        var client: std.http.Client = .{ .allocator = alloc, .io = io };
+        defer client.deinit();
+        const server_url = try alloc.print("http://127.0.0.1:{d}", .{port});
+        const zclient: zulip.Client = .{ .allocator = alloc, .http = &client, .config = .{ .server = server_url, .email = "mock@example.invalid", .api_key = "mock-key" } };
+        const config = Config{ .zulip = zclient.config, .github_token = "unused", .state_path = ok_path, .check_only = false };
+        var state = (try loadState(alloc, io, ok_path)).?;
+        try reportFailedRuns(alloc, io, zclient, config, &runs, since_ts, &state);
+        thread.join();
+        joined = true;
+        try std.testing.expectEqual(@as(usize, 1), mock.count);
+        try std.testing.expect(mem.find(u8, mock.request_buf[0..mock.request_len], "Nightly benchmark failed") != null);
+        const saved = (try loadState(alloc, io, ok_path)).?;
+        try std.testing.expectEqualStrings(since_ts, saved.last_timestamp);
+        try std.testing.expectEqualStrings(since_ts, saved.last_missing_report_for.?);
+        try std.testing.expectEqual(@as(i64, 49154435962), saved.last_failed_run_id.?);
+    }
+
+    // Post failure: propagates error and leaves last_failed_run_id untouched.
+    const fail_path = try alloc.print(".zig-cache/tmp/{s}/failed-err.json", .{&tmp.sub_path});
+    try saveState(alloc, io, fail_path, .{ .last_timestamp = since_ts });
+    {
+        var addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        var server = try addr.listen(io, .{});
+        const port = server.socket.address.getPort();
+        const response = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        var mock: MockSlackServer = .{ .server = server, .response = response };
+        defer mock.server.deinit(io);
+        var thread = try std.Thread.spawn(.{}, mockSlackServe, .{&mock});
+        var joined = false;
+        defer if (!joined) thread.join();
+        var client: std.http.Client = .{ .allocator = alloc, .io = io };
+        defer client.deinit();
+        const server_url = try alloc.print("http://127.0.0.1:{d}", .{port});
+        const zclient: zulip.Client = .{ .allocator = alloc, .http = &client, .config = .{ .server = server_url, .email = "mock@example.invalid", .api_key = "mock-key" } };
+        const config = Config{ .zulip = zclient.config, .github_token = "unused", .state_path = fail_path, .check_only = false };
+        var state = (try loadState(alloc, io, fail_path)).?;
+        try std.testing.expectError(error.ZulipHttpStatus, reportFailedRuns(alloc, io, zclient, config, &runs, since_ts, &state));
+        thread.join();
+        joined = true;
+        const saved = (try loadState(alloc, io, fail_path)).?;
+        try std.testing.expect(saved.last_failed_run_id == null);
+    }
 }
