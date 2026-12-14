@@ -922,16 +922,11 @@
         activeEdge = options.edge || null;
 
         const fn = fnMap[id];
+        // Keep the selected code view (diff/head/base/refs) across
+        // function-to-function navigation; only an explicit
+        // options.view, the source tabs, or the d/h/b/r keys change it.
         if (options.view) {
             sourceView = options.view;
-        } else if (fn.status === "added") {
-            sourceView = "head";
-        } else if (fn.status === "removed") {
-            sourceView = "base";
-        } else if (fn.status === "modified") {
-            sourceView = "diff";
-        } else {
-            sourceView = "head";
         }
 
         if (options.pushHistory) {
