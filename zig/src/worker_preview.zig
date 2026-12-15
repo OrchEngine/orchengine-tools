@@ -7,6 +7,7 @@ const std = @import("std");
 const mem = std.mem;
 
 const job_name = "Dependency preview";
+const changes_job_name = "Changed files";
 const step_name = "Summarize preview deployment";
 const marker = "Dependency preview deployed: ";
 const tail = ".orchengine-zigdepends.pages.dev/report.html";
@@ -38,17 +39,33 @@ pub fn runId(value: std.json.Value, number: i64, head_sha: []const u8) ?i64 {
     return best;
 }
 
-/// Latest (highest-id) `Dependency preview` job from the official `jobs`
-/// payload; returned only when job and summarize step both succeeded.
+/// Latest eligible preview-carrying job. Each layout's job name is
+/// selected and gated separately (standalone `Dependency preview`, or
+/// the `Changed files` gating job carrying the preview steps since
+/// Dec 14), so a rerun of one job cannot mask the other's deployment.
+/// Highest eligible id wins; a cross-name tie fails closed.
 pub fn jobId(value: std.json.Value) ?i64 {
     if (value != .object) return null;
     const jobs = arrayField(jsonField(value, "jobs")) orelse return null;
+    const standalone = latestEligibleJob(jobs, job_name);
+    const changes = latestEligibleJob(jobs, changes_job_name);
+    if (standalone) |a| {
+        if (changes) |b| {
+            if (a == b) return null;
+            return @max(a, b);
+        }
+        return a;
+    }
+    return changes;
+}
+
+fn latestEligibleJob(jobs: []const std.json.Value, name: []const u8) ?i64 {
     var best: ?i64 = null;
     var best_job: std.json.Value = .null;
     var tied = false;
     for (jobs) |job| {
-        const name = stringField(job, "name") orelse continue;
-        if (!mem.eql(u8, name, job_name)) continue;
+        const actual = stringField(job, "name") orelse continue;
+        if (!mem.eql(u8, actual, name)) continue;
         const id = integerField(job, "id") orelse continue;
         if (id <= 0) continue;
         if (best == null or id > best.?) {
@@ -232,6 +249,45 @@ test "jobId returns the latest deployed preview job only" {
     }
 }
 
+test "jobId accepts the Changed files job that now carries the preview" {
+    const body =
+        \\{"jobs":[
+        \\{"id":975,"name":"Changed files","status":"completed","conclusion":"success","steps":[{"name":"Classify the diff","status":"completed","conclusion":"success"},{"name":"Deploy the preview","status":"completed","conclusion":"success"},{"name":"Summarize preview deployment","status":"completed","conclusion":"success"}]}]}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(?i64, 975), jobId(parsed.value));
+
+    // Per-name selection: a rerun Changed files job with no summarize
+    // step must not mask an eligible standalone job (and vice versa);
+    // highest eligible id wins, cross-name tie fails closed.
+    const mixed = [_]struct { body: []const u8, want: ?i64 }{
+        .{ .body = "{\"jobs\":[{\"id\":950,\"name\":\"Changed files\",\"status\":\"completed\",\"conclusion\":\"success\",\"steps\":[{\"name\":\"Classify the diff\",\"status\":\"completed\",\"conclusion\":\"success\"}]},{\"id\":800,\"name\":\"Dependency preview\",\"status\":\"completed\",\"conclusion\":\"success\",\"steps\":[{\"name\":\"Summarize preview deployment\",\"status\":\"completed\",\"conclusion\":\"success\"}]}]}", .want = 800 },
+        .{ .body = "{\"jobs\":[{\"id\":950,\"name\":\"Changed files\",\"status\":\"completed\",\"conclusion\":\"success\",\"steps\":[{\"name\":\"Summarize preview deployment\",\"status\":\"completed\",\"conclusion\":\"success\"}]},{\"id\":800,\"name\":\"Dependency preview\",\"status\":\"completed\",\"conclusion\":\"success\",\"steps\":[{\"name\":\"Summarize preview deployment\",\"status\":\"completed\",\"conclusion\":\"success\"}]}]}", .want = 950 },
+        .{ .body = "{\"jobs\":[{\"id\":800,\"name\":\"Changed files\",\"status\":\"completed\",\"conclusion\":\"success\",\"steps\":[{\"name\":\"Summarize preview deployment\",\"status\":\"completed\",\"conclusion\":\"success\"}]},{\"id\":950,\"name\":\"Dependency preview\",\"status\":\"completed\",\"conclusion\":\"success\",\"steps\":[{\"name\":\"Summarize preview deployment\",\"status\":\"completed\",\"conclusion\":\"success\"}]}]}", .want = 950 },
+        .{ .body = "{\"jobs\":[{\"id\":900,\"name\":\"Changed files\",\"status\":\"completed\",\"conclusion\":\"success\",\"steps\":[{\"name\":\"Summarize preview deployment\",\"status\":\"completed\",\"conclusion\":\"success\"}]},{\"id\":900,\"name\":\"Dependency preview\",\"status\":\"completed\",\"conclusion\":\"success\",\"steps\":[{\"name\":\"Summarize preview deployment\",\"status\":\"completed\",\"conclusion\":\"success\"}]}]}", .want = null },
+        .{ .body = "{\"jobs\":[{\"id\":950,\"name\":\"Changed files\",\"status\":\"completed\",\"conclusion\":\"failure\",\"steps\":[{\"name\":\"Summarize preview deployment\",\"status\":\"completed\",\"conclusion\":\"success\"}]}]}", .want = null },
+        .{ .body = "{\"jobs\":[{\"id\":950,\"name\":\"Changed files\",\"status\":\"completed\",\"conclusion\":\"success\",\"steps\":[{\"name\":\"Summarize preview deployment\",\"status\":\"completed\",\"conclusion\":\"success\"},{\"name\":\"Summarize preview deployment\",\"status\":\"completed\",\"conclusion\":\"skipped\"}]}]}", .want = null },
+    };
+    for (mixed) |case| {
+        const m = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.body, .{});
+        defer m.deinit();
+        try std.testing.expectEqual(case.want, jobId(m.value));
+    }
+
+    // The gating job itself succeeds even when preview steps fail
+    // (continue-on-error), so a skipped/absent summarize step yields null.
+    const bad = [_][]const u8{
+        "{\"jobs\":[{\"id\":975,\"name\":\"Changed files\",\"status\":\"completed\",\"conclusion\":\"success\",\"steps\":[{\"name\":\"Summarize preview deployment\",\"status\":\"completed\",\"conclusion\":\"skipped\"}]}]}",
+        "{\"jobs\":[{\"id\":975,\"name\":\"Changed files\",\"status\":\"completed\",\"conclusion\":\"success\",\"steps\":[{\"name\":\"Deploy the preview\",\"status\":\"completed\",\"conclusion\":\"success\"}]}]}",
+    };
+    for (bad) |text| {
+        const p = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, text, .{});
+        defer p.deinit();
+        try std.testing.expectEqual(@as(?i64, null), jobId(p.value));
+    }
+}
+
 const url = "https://f48d014c.orchengine-zigdepends.pages.dev/report.html";
 const other_url = "https://0123abcd.orchengine-zigdepends.pages.dev/report.html";
 const header = "2026-12-11T14:00:49.0000000Z ##[group]Run url=\"" ++ url ++ "\"\n";
@@ -263,6 +319,19 @@ test "deploymentUrl binds the group URL to the emitted marker" {
         "2026-12-11T14:00:11Z Dependency preview deployed: " ++ other_url ++ "\n" ++
         header ++ endgroup ++ deployed_line ++ "\n" ++ fake_header;
     try std.testing.expectEqualStrings(url, deploymentUrl(spoof) orelse return error.MissingUrl);
+}
+
+test "deploymentUrl binds after preceding non-URL groups in a long log" {
+    const log =
+        "2026-12-15T00:56:10Z ##[group]Run set -euo pipefail\n" ++
+        "2026-12-15T00:56:10Z echo \"Dependency preview deployed: https://f48d014c.orchengine-zigdepends.pages.dev/report.html\"\n" ++
+        "2026-12-15T00:56:10Z ##[endgroup]\n" ++
+        "2026-12-15T00:56:11Z ##[group]Run cloudflare/wrangler-action@v4\n" ++
+        "2026-12-15T00:56:12Z Deploying...\n" ++
+        "2026-12-15T00:56:12Z ##[endgroup]\n" ++
+        header ++ endgroup ++ deployed_line ++ "\n" ++
+        "2026-12-11T14:00:51Z Post job cleanup.\n";
+    try std.testing.expectEqualStrings(url, deploymentUrl(log) orelse return error.MissingUrl);
 }
 
 test "deploymentUrl never panics on any truncated prefix" {
