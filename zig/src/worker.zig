@@ -573,7 +573,8 @@ fn latestReportFrom(comments: []std.json.Value) []const u8 {
 // ---------------------------------------------------------------------------
 // Official-repo dependency preview (OrchEngine/orchengine only).
 //
-// CI writes the deployment URL to the Dependency preview job summary; the
+// CI writes the deployment URL from the preview's summarize step (in the
+// Changed files job since Dec 14, formerly the Dependency preview job); the
 // companion module (worker_preview.zig) owns the strict parsing: which run
 // belongs to this PR head, which job is the successful preview job, and
 // which URL a log line may yield. This worker owns the queries, the cache,
