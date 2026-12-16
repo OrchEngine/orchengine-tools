@@ -38,6 +38,35 @@ Commands:
 tooling is not: `zlint-rules-build`, `zlint-rules-test`, `zlint-rules-parity`,
 and `zlint-release` all run on macOS (aarch64 and x86_64) as well as Linux.
 
+## github-wire
+
+`github-wire` extracts the selected GitHub issue/pull-request schemas from a
+locally downloaded `github/rest-api-description` document and emits the
+private wire types consumed by `orchengine`'s SDK parity tests. It never
+touches the network, never writes partial output, and refuses malformed
+commit pins.
+
+```bash
+cd ~/Projects/orchengine-tools/zig
+zig build
+commit=$(git ls-remote https://github.com/github/rest-api-description refs/heads/main | cut -f1)
+curl -fsSL -o /tmp/api.github.com.json \
+  "https://raw.githubusercontent.com/github/rest-api-description/$commit/descriptions/api.github.com/api.github.com.json"
+./zig-out/bin/github-wire --commit "$commit" /tmp/api.github.com.json \
+  ../orchengine/src/sdks/github/wire_gen.zig
+./zig-out/bin/github-wire --check --commit "$commit" /tmp/api.github.com.json \
+  ../orchengine/src/sdks/github/wire_gen.zig
+```
+
+The selection manifest and mapping rules live in `src/github_wire_extract.zig`
+and `src/github_wire_gen.zig`. The full upstream description is never vendored;
+the generated header records the upstream repository, path, commit, and
+description SHA-256. A scheduled updater in `orchengine` resolves the latest
+upstream commit, regenerates into a temp file, and opens a PR only when the
+generated types change; review that PR as the record of upstream contract
+drift. The normal `orchengine` build stays offline and runs only the parity
+tests against the committed `wire_gen.zig`.
+
 ## zlint rules
 
 OrchEngine's per-file zlint rules live in `zlint_rules/` and are compiled into
