@@ -61,11 +61,11 @@ curl -fsSL -o /tmp/api.github.com.json \
 The selection manifest and mapping rules live in `src/github_wire_extract.zig`
 and `src/github_wire_gen.zig`. The full upstream description is never vendored;
 the generated header records the upstream repository, path, commit, and
-description SHA-256. A scheduled updater in `orchengine` resolves the latest
-upstream commit, regenerates into a temp file, and opens a PR only when the
-generated types change; review that PR as the record of upstream contract
-drift. The normal `orchengine` build stays offline and runs only the parity
-tests against the committed `wire_gen.zig`.
+description SHA-256. A refresh resolves the current upstream commit,
+regenerates into a temp file, and opens a PR only when the generated types
+change; review that PR as the record of upstream contract drift. The normal
+`orchengine` build stays offline and runs only the parity tests against the
+committed `wire_gen.zig`.
 
 ## zlint rules
 
