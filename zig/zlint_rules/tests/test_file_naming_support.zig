@@ -1,4 +1,4 @@
-//! Snapshot-free helpers for testing the test-only-scope rule.
+//! Snapshot-free helpers for testing the test-file-naming rule.
 
 const std = @import("std");
 const zlint = @import("zlint");

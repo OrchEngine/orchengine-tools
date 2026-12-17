@@ -28,9 +28,11 @@ compatibility fork. Custom rules and project policy live here.
   section, not in the file header
 - `test_only_scope.zig` — private file-scope helpers used by one test belong
   inside that test; public API and shared helpers are excluded
-- `test_file_naming.zig` — checks that test-only files match their role:
-  `<subject>_test.zig` for tests, `<subject>_fixtures_test.zig` for shared
-  non-test fixtures; legacy names may be grandfathered with `allow_paths`
+- `test_file_naming.zig` — checks four file roles: `<subject>_test.zig` holds
+  tests with no public helpers; `<subject>_fixtures_test.zig` exposes shared
+  fixtures and holds no tests; `<subject>_test_root.zig` only registers
+  tests through imports; `<subject>_test_steps.zig` exposes build wiring
+  without test declarations. Ordinary source files can contain inline tests.
 - `no_deprecated.zig` — deprecated Zig 0.17.1 std APIs, with replacements
 
 ## Build

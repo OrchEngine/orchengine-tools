@@ -1,9 +1,7 @@
-//! Checks that test-only files are named for how they are treated: files
-//! containing tests and no production API are `<subject>_test.zig`; shared
-//! fixture modules are `<subject>_fixtures_test.zig` and contain no tests.
-//! Legacy test-like names are reported unless grandfathered through
-//! `allow_paths`. Off by default: an arbitrary pub-API module cannot be
-//! distinguished from a production library without cross-file graph analysis.
+//! Checks the local shape of dedicated tests, shared fixtures, test suite
+//! roots, and test build steps. For ordinary names, only diagnose files that
+//! are clearly test-only from their declarations. Import boundaries are
+//! checked separately by the dependency analyzer.
 
 const std = @import("std");
 const mem = std.mem;
@@ -15,53 +13,61 @@ const Ast = zlint.Semantic.Ast;
 const Node = Ast.Node;
 const TestFileNaming = @This();
 
-allow_paths: []const []const u8 = &.{},
-
 pub const meta: Rule.Meta = .{
     .name = "test-file-naming",
     .category = .style,
     .default = .off,
 };
 
-pub fn runOnce(self: *const TestFileNaming, ctx: *LinterContext) void {
+pub fn runOnce(_: *const TestFileNaming, ctx: *LinterContext) void {
     const pathname = ctx.source.pathname orelse return;
-    for (self.allow_paths) |allowed| {
-        if (mem.eql(u8, pathname, allowed)) return;
-        if (mem.endsWith(u8, pathname, allowed) and pathname.len > allowed.len and
-            pathname[pathname.len - allowed.len - 1] == '/') return;
-    }
-    const basename = if (mem.findScalarLast(u8, pathname, '/')) |slash| pathname[slash + 1 ..] else pathname;
-    const decls = ctx.ast().rootDecls();
-    if (decls.len == 0) return;
+    const basename = std.fs.path.basename(pathname);
+    const ast = ctx.ast();
+    const decls = ast.rootDecls();
+    const anchor = if (decls.len == 0) Node.Index.root else decls[0];
     if (isLegacyTestName(basename)) {
-        report(ctx, decls[0], "name test-only files <subject>_test.zig and shared fixtures <subject>_fixtures_test.zig; grandfather existing files in allow_paths");
+        report(ctx, anchor, "use <subject>_test.zig for tests, <subject>_fixtures_test.zig for fixtures, <subject>_test_root.zig for suite registration, or <subject>_test_steps.zig for build wiring");
         return;
     }
 
-    const has_tests = hasTestDecl(ctx, decls);
-    const has_public = hasPublicDecl(ctx, decls);
-    const has_entry = hasProductionEntry(ctx, decls);
-    const is_test = mem.endsWith(u8, basename, "_test.zig");
-    const is_fixture = mem.endsWith(u8, basename, "_fixtures_test.zig");
+    if (mem.endsWith(u8, basename, "_test_root.zig")) {
+        if (!isRegistrationRoot(ast, decls)) {
+            report(ctx, anchor, "test roots must consist of comptime or anonymous test blocks that only register imports");
+        }
+        return;
+    }
 
-    if (is_fixture) {
+    const has_tests = hasTestDecl(ast, decls);
+    if (mem.endsWith(u8, basename, "_test_steps.zig")) {
         if (has_tests) {
-            report(ctx, decls[0], "fixture modules contain no tests; name test files <subject>_test.zig");
-        } else if (!has_public) {
-            report(ctx, decls[0], "shared fixture modules expose public helpers; name test roots <subject>_test.zig");
+            report(ctx, anchor, "test build steps configure the build; put test declarations in a separate test file");
+        } else if (!hasPublicDecl(ast, decls)) {
+            report(ctx, anchor, "test build steps must expose a public build API");
         }
         return;
     }
-    if (!is_test) {
-        if (has_tests and !has_public and !has_entry) {
-            report(ctx, decls[0], "test-only file contains tests; name test files <subject>_test.zig");
+    if (mem.endsWith(u8, basename, "_fixtures_test.zig")) {
+        if (has_tests) {
+            report(ctx, anchor, "fixture modules contain no tests; put tests in <subject>_test.zig");
+        } else if (!hasPublicDecl(ast, decls)) {
+            report(ctx, anchor, "shared fixture modules must expose public helpers");
         }
         return;
     }
-    if (!has_tests and has_public) {
-        report(ctx, decls[0], "test file has no tests and exposes public helpers; name shared fixture modules <subject>_fixtures_test.zig");
-    } else if (has_tests and has_public) {
-        report(ctx, decls[0], "test file exposes public helpers; move shared fixtures to <subject>_fixtures_test.zig");
+    if (mem.endsWith(u8, basename, "_test.zig")) {
+        if (isRegistrationRoot(ast, decls)) {
+            report(ctx, anchor, "name a file that only registers tests <subject>_test_root.zig");
+        } else if (!has_tests) {
+            report(ctx, anchor, "dedicated test files must contain tests; name shared fixtures <subject>_fixtures_test.zig");
+        } else if (hasPublicDecl(ast, decls)) {
+            report(ctx, anchor, "test file exposes public helpers; move shared fixtures to <subject>_fixtures_test.zig");
+        }
+        return;
+    }
+    if (isRegistrationRoot(ast, decls) and has_tests) {
+        report(ctx, anchor, "name a file that only registers tests <subject>_test_root.zig");
+    } else if (has_tests and onlyTestsAndImports(ast, decls)) {
+        report(ctx, anchor, "name dedicated test files <subject>_test.zig");
     }
 }
 
@@ -80,16 +86,14 @@ fn isLegacyTestName(basename: []const u8) bool {
         mem.eql(u8, basename, "test_fixture.zig");
 }
 
-fn hasTestDecl(ctx: *LinterContext, decls: []const Node.Index) bool {
-    const ast = ctx.ast();
+fn hasTestDecl(ast: *const Ast, decls: []const Node.Index) bool {
     for (decls) |decl| {
         if (ast.nodeTag(decl) == .test_decl) return true;
     }
     return false;
 }
 
-fn hasPublicDecl(ctx: *LinterContext, decls: []const Node.Index) bool {
-    const ast = ctx.ast();
+fn hasPublicDecl(ast: *const Ast, decls: []const Node.Index) bool {
     var fbuf: [1]Node.Index = undefined;
     for (decls) |decl| {
         switch (ast.nodeTag(decl)) {
@@ -99,8 +103,7 @@ fn hasPublicDecl(ctx: *LinterContext, decls: []const Node.Index) bool {
             },
             .simple_var_decl, .global_var_decl, .local_var_decl, .aligned_var_decl => {
                 const var_decl = ast.fullVarDecl(decl) orelse continue;
-                const mut = var_decl.ast.mut_token;
-                if (mut > 0 and mem.eql(u8, ctx.semantic.tokenSlice(mut - 1), "pub")) return true;
+                if (var_decl.visib_token != null) return true;
             },
             else => {},
         }
@@ -108,30 +111,56 @@ fn hasPublicDecl(ctx: *LinterContext, decls: []const Node.Index) bool {
     return false;
 }
 
-fn hasProductionEntry(ctx: *LinterContext, decls: []const Node.Index) bool {
-    const ast = ctx.ast();
-    var fbuf: [1]Node.Index = undefined;
+fn isRegistrationRoot(ast: *const Ast, decls: []const Node.Index) bool {
+    if (decls.len == 0) return false;
     for (decls) |decl| {
-        if (ast.nodeTag(decl) != .fn_decl) continue;
-        const proto = ast.fullFnProto(&fbuf, decl) orelse continue;
-        if (proto.name_token) |name_tok| {
-            if (mem.eql(u8, ctx.semantic.tokenSlice(name_tok), "main")) return true;
-        }
-        if (proto.extern_export_inline_token) |tok| {
-            const modifier = ctx.semantic.tokenSlice(tok);
-            if (mem.eql(u8, modifier, "export") or mem.eql(u8, modifier, "extern")) return true;
-        }
-    }
-    for (ast.nodes.items(.tag), 0..) |tag, raw| {
-        switch (tag) {
-            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                const node: Node.Index = @fromBackingInt(@intCast(raw));
-                if (mem.eql(u8, ctx.semantic.tokenSlice(ast.nodeMainToken(node)), "@export")) return true;
+        const block = switch (ast.nodeTag(decl)) {
+            .@"comptime" => ast.nodeData(decl).node,
+            .test_decl => blk: {
+                const name, const body = ast.nodeData(decl).opt_token_and_node;
+                if (name.unwrap() != null) return false;
+                break :blk body;
             },
-            else => {},
+            else => return false,
+        };
+        var buffer: [2]Node.Index = undefined;
+        const statements = ast.blockStatements(&buffer, block) orelse return false;
+        if (statements.len == 0) return false;
+        for (statements) |statement| {
+            if (ast.nodeTag(statement) != .assign) return false;
+            const lhs, const rhs = ast.nodeData(statement).node_and_node;
+            if (ast.nodeTag(lhs) != .identifier or
+                !mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(lhs)), "_") or
+                !isRegistrationImport(ast, rhs)) return false;
         }
     }
-    return false;
+    return true;
+}
+
+fn isImport(ast: *const Ast, node: Node.Index) bool {
+    var buffer: [2]Node.Index = undefined;
+    const args = ast.builtinCallParams(&buffer, node) orelse return false;
+    return args.len == 1 and ast.nodeTag(args[0]) == .string_literal and
+        mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(node)), "@import");
+}
+
+fn isRegistrationImport(ast: *const Ast, expression: Node.Index) bool {
+    var node = expression;
+    while (ast.nodeTag(node) == .field_access) {
+        node = ast.nodeData(node).node_and_token[0];
+    }
+    return isImport(ast, node);
+}
+
+fn onlyTestsAndImports(ast: *const Ast, decls: []const Node.Index) bool {
+    for (decls) |decl| {
+        if (ast.nodeTag(decl) == .test_decl) continue;
+        const variable = ast.fullVarDecl(decl) orelse return false;
+        if (variable.visib_token != null) return false;
+        const init = variable.ast.init_node.unwrap() orelse return false;
+        if (!isImport(ast, init)) return false;
+    }
+    return true;
 }
 
 pub fn rule(self: *TestFileNaming) Rule {
@@ -142,7 +171,7 @@ const support = @import("tests/test_file_naming_support.zig");
 
 test TestFileNaming {
     const allocator = std.testing.allocator;
-    var impl = TestFileNaming{ .allow_paths = &.{"src/legacy_tests.zig"} };
+    var impl = TestFileNaming{};
     const r = impl.rule();
     const tests = "test \"works\" {}\n";
     const fixtures = "pub fn fixture() void {}\n";
@@ -150,21 +179,31 @@ test TestFileNaming {
     try support.expectPassPath(allocator, r, "src/new_test.zig", tests);
     try support.expectPassPath(allocator, r, "src/item_fixtures_test.zig", fixtures);
     try support.expectPassPath(allocator, r, "src/types_fixtures_test.zig", "pub const Helper = struct {};\n");
-    try support.expectPassPath(allocator, r, "/repo/src/legacy_tests.zig", tests);
     try support.expectPassPath(allocator, r, "src/fixture.zig", fixtures);
-    try support.expectPassPath(allocator, r, "src/root_test.zig", "test { _ = @import(\"item_test.zig\"); }\n");
+    try support.expectPassPath(allocator, r, "src/private.zig", "fn value() u8 { return 1; }\ntest \"value\" { _ = value(); }\n");
+    try support.expectPassPath(allocator, r, "src/public.zig", public_tests);
+    try support.expectPassPath(allocator, r, "src/root_test_root.zig", "test { _ = @import(\"item_test.zig\"); }\ncomptime { _ = @import(\"item.zig\").nested; }\n");
+    try support.expectPassPath(allocator, r, "build/library_test_steps.zig", "pub fn add() void {}\n");
     try support.expectPassPath(allocator, r, "src/entry.zig", "export fn entry() void {}\ntest \"works\" {}\n");
     try support.expectPassPath(allocator, r, "src/module_entry.zig", "fn entry() void {}\ncomptime { @export(&entry, .{ .name = \"entry\" }); }\ntest \"works\" {}\n");
     try support.expectFailCountPath(allocator, r, "src/new_tests.zig", tests, 1);
-    try support.expectFailCountPath(allocator, r, "src/otherlegacy_tests.zig", tests, 1);
+    try support.expectFailCountPath(allocator, r, "build/library_tests.zig", fixtures, 1);
     try support.expectFailCountPath(allocator, r, "src/test_support.zig", tests, 1);
     try support.expectFailCountPath(allocator, r, "src/item_test_fixtures.zig", tests, 1);
     try support.expectFailCountPath(allocator, r, "src/test_fixtures.zig", tests, 1);
     try support.expectFailCountPath(allocator, r, "src/scale_test_fixture.zig", fixtures, 1);
     try support.expectFailCountPath(allocator, r, "src/tests.zig", tests, 1);
     try support.expectFailCountPath(allocator, r, "src/helpers.zig", tests, 1);
+    try support.expectFailCountPath(allocator, r, "src/unnamed.zig", "const std = @import(\"std\");\ntest \"works\" { _ = std; }\n", 1);
     try support.expectFailCountPath(allocator, r, "src/item_fixtures_test.zig", tests, 1);
     try support.expectFailCountPath(allocator, r, "src/api_test.zig", fixtures, 1);
     try support.expectFailCountPath(allocator, r, "src/helper_test.zig", public_tests, 1);
     try support.expectFailCountPath(allocator, r, "src/empty_fixtures_test.zig", "const std = @import(\"std\");\n", 1);
+    try support.expectFailCountPath(allocator, r, "src/empty_test.zig", "", 1);
+    try support.expectFailCountPath(allocator, r, "src/root_test.zig", "comptime { _ = @import(\"item_test.zig\"); }\n", 1);
+    try support.expectFailCountPath(allocator, r, "src/behavior_test_root.zig", tests, 1);
+    try support.expectFailCountPath(allocator, r, "src/mixed_test_root.zig", "test { _ = @import(\"item.zig\"); _ = 123; }\n", 1);
+    try support.expectFailCountPath(allocator, r, "src/helper_test_root.zig", "const helper = 1;\ncomptime { _ = @import(\"item.zig\"); }\n", 1);
+    try support.expectFailCountPath(allocator, r, "build/check_test_steps.zig", public_tests, 1);
+    try support.expectFailCountPath(allocator, r, "build/no_api_test_steps.zig", "fn add() void {}\n", 1);
 }
