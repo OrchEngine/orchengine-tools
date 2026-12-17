@@ -1,7 +1,8 @@
 //! Checks the local shape of dedicated tests, shared fixtures, test suite
-//! roots, and test build steps. For ordinary names, only diagnose files that
-//! are clearly test-only from their declarations. Import boundaries are
-//! checked separately by the dependency analyzer.
+//! roots, and test build steps. Legacy test-like names are always errors.
+//! For ordinary names, only diagnose files that are clearly test-only from
+//! their declarations. Import boundaries are checked separately by the
+//! dependency analyzer.
 
 const std = @import("std");
 const mem = std.mem;
@@ -64,7 +65,7 @@ pub fn runOnce(_: *const TestFileNaming, ctx: *LinterContext) void {
         }
         return;
     }
-    if (isRegistrationRoot(ast, decls) and has_tests) {
+    if (isRegistrationRoot(ast, decls)) {
         report(ctx, anchor, "name a file that only registers tests <subject>_test_root.zig");
     } else if (has_tests and onlyTestsAndImports(ast, decls)) {
         report(ctx, anchor, "name dedicated test files <subject>_test.zig");
@@ -182,7 +183,8 @@ test TestFileNaming {
     try support.expectPassPath(allocator, r, "src/fixture.zig", fixtures);
     try support.expectPassPath(allocator, r, "src/private.zig", "fn value() u8 { return 1; }\ntest \"value\" { _ = value(); }\n");
     try support.expectPassPath(allocator, r, "src/public.zig", public_tests);
-    try support.expectPassPath(allocator, r, "src/root_test_root.zig", "test { _ = @import(\"item_test.zig\"); }\ncomptime { _ = @import(\"item.zig\").nested; }\n");
+    try support.expectPassPath(allocator, r, "src/root_test_root.zig", "test { _ = @import(\"item_test.zig\"); }\n");
+    try support.expectPassPath(allocator, r, "src/comptime_test_root.zig", "comptime { _ = @import(\"item.zig\").nested; }\n");
     try support.expectPassPath(allocator, r, "build/library_test_steps.zig", "pub fn add() void {}\n");
     try support.expectPassPath(allocator, r, "src/entry.zig", "export fn entry() void {}\ntest \"works\" {}\n");
     try support.expectPassPath(allocator, r, "src/module_entry.zig", "fn entry() void {}\ncomptime { @export(&entry, .{ .name = \"entry\" }); }\ntest \"works\" {}\n");
@@ -195,6 +197,7 @@ test TestFileNaming {
     try support.expectFailCountPath(allocator, r, "src/tests.zig", tests, 1);
     try support.expectFailCountPath(allocator, r, "src/helpers.zig", tests, 1);
     try support.expectFailCountPath(allocator, r, "src/unnamed.zig", "const std = @import(\"std\");\ntest \"works\" { _ = std; }\n", 1);
+    try support.expectFailCountPath(allocator, r, "src/comptime_root.zig", "comptime { _ = @import(\"item_test.zig\"); }\n", 1);
     try support.expectFailCountPath(allocator, r, "src/item_fixtures_test.zig", tests, 1);
     try support.expectFailCountPath(allocator, r, "src/api_test.zig", fixtures, 1);
     try support.expectFailCountPath(allocator, r, "src/helper_test.zig", public_tests, 1);
@@ -204,6 +207,9 @@ test TestFileNaming {
     try support.expectFailCountPath(allocator, r, "src/behavior_test_root.zig", tests, 1);
     try support.expectFailCountPath(allocator, r, "src/mixed_test_root.zig", "test { _ = @import(\"item.zig\"); _ = 123; }\n", 1);
     try support.expectFailCountPath(allocator, r, "src/helper_test_root.zig", "const helper = 1;\ncomptime { _ = @import(\"item.zig\"); }\n", 1);
+    try support.expectFailCountPath(allocator, r, "src/empty_test_root.zig", "", 1);
+    try support.expectFailCountPath(allocator, r, "src/empty_block_test_root.zig", "test {}\n", 1);
+    try support.expectFailCountPath(allocator, r, "src/call_test_root.zig", "test { _ = @import(\"item.zig\").run(); }\n", 1);
     try support.expectFailCountPath(allocator, r, "build/check_test_steps.zig", public_tests, 1);
     try support.expectFailCountPath(allocator, r, "build/no_api_test_steps.zig", "fn add() void {}\n", 1);
 }
