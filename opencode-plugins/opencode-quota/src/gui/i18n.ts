@@ -34,7 +34,23 @@ export const en = {
 
   "view.cost": "Cost",
   "view.tokens": "Tokens",
+  "view.allowance": "Allowance",
   "view.limits": "Limits",
+
+  "allowance.loading": "Reading the allowance history…",
+  "allowance.error": "Could not load allowance: {{message}}",
+  "allowance.empty":
+    "No subscription history recorded yet. Readings are saved as quota checks run; use a subscription model, then reopen.",
+  "allowance.plan": "{{price}}/mo plan",
+  "allowance.unattributed":
+    "{{share}} of this pool's use is not attributed to local tokens (other clients or rounding).",
+  "allowance.model": "Model",
+  "allowance.multiplier": "Multiplier",
+  "allowance.relative": "vs baseline",
+  "allowance.samples": "Samples",
+  "allowance.tokens": "Anchor tokens",
+  "allowance.change.up": "price up {{from}} → {{to}}",
+  "allowance.change.down": "price down {{from}} → {{to}}",
 
   "limits.none": "No provider is enabled and signed in.",
   "limits.current": "serves the current model",

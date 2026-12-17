@@ -54,6 +54,22 @@ passes. These checks need Linux, Bubblewrap, Bun, and Python 3 in addition to
 Node.js and npm, and they expect the repository layout with
 `../opencode-quota-rune/` next to this directory.
 
+## Allowance: what each model costs the subscription
+
+The usage window's **Allowance** view (and `opencode-quota allowance [--json]`) reports, per
+subscription pool and model, the effective multiplier: plan dollars consumed per API-priced
+dollar. Every new quota snapshot appends its percent rows to a local timeline
+(`allowance-history.jsonl` beside the snapshot file); intervals where one model accounts for
+almost all of a pool's usage attribute that interval's burn to it. One percent of a pool's
+monthly window is worth `planPrice / 100`; shorter windows are calibrated against it. Lower is
+cheaper, and a step change in a model's multiplier is flagged as a likely price increase.
+
+Plan prices are yours to record in `allowance-plans.json` in the same state directory:
+`{ "defaults": { "<providerId>": 20 }, "accounts": { "<providerId>|<account>": 20 } }`
+(monthly USD). An OpenAI login naming a Plus plan defaults to $20 without an entry. Pools with
+no price still show percent-per-API-dollar rates. Readings older than 60 days expire.
+`node scripts/test-allowance.mjs` (after `npm run build`) checks the estimator.
+
 ## Registration
 
 After a fresh clone or pull, run `npm ci --ignore-scripts` in this directory

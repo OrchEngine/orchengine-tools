@@ -7,7 +7,7 @@ import { loadSettings } from "../settings/index.js";
 import { offProviderId, PROVIDER_IDS } from "../settings/schema.js";
 import { hasAnthropicCredentialsConfigured } from "./anthropic.js";
 import { API_KEY_VENDORS, resolveApiKeyLogin } from "./api-key-resolver.js";
-import { buildCliShowJson, buildCliShowText, buildCliStatus, } from "./cli-reports.js";
+import { buildCliAllowance, buildCliShowJson, buildCliShowText, buildCliStatus, } from "./cli-reports.js";
 import { findGitWorktreeRoot } from "./config-file-utils.js";
 import { usePricingSettings } from "./modelsdev-pricing.js";
 import { createSqliteCredentialSource } from "./opencode-auth-sqlite.js";
@@ -45,6 +45,18 @@ const USAGE = {
         "  1  error",
         "  2  no comparable provider data (with --json only)",
     ].join("\n"),
+    allowance: [
+        "Usage:",
+        "  npx @slkiser/opencode-quota allowance [--provider <provider-id>] [--json]",
+        "",
+        "Print each subscription pool's models by observed multiplier: the plan dollars their",
+        "quota percent consumed per API-priced dollar, over the recorded allowance history.",
+        "",
+        "Options:",
+        "  --provider <provider-id>  Show one provider's pools",
+        "  --json                    Machine-readable JSON output",
+        "  --help, -h                Show help",
+    ].join("\n"),
 };
 const THRESHOLD_REDIRECT = "--threshold is not supported by status. For threshold exit codes, use: opencode-quota show --json --threshold <pct>";
 function parseArgs(command, argv) {
@@ -63,6 +75,12 @@ function parseArgs(command, argv) {
         if (arg === "--threshold" || arg.startsWith("--threshold=")) {
             if (command === "status")
                 return { ok: false, error: THRESHOLD_REDIRECT };
+            if (command === "allowance") {
+                return {
+                    ok: false,
+                    error: "--threshold is not supported by allowance. For threshold exit codes, use: opencode-quota show --json --threshold <pct>",
+                };
+            }
             let value;
             if (arg === "--threshold") {
                 value = argv[index + 1];
@@ -227,7 +245,11 @@ async function runCliCommand(command, options, build) {
     }
     return runCliReport({
         cwd: options.cwd ?? process.cwd(),
-        failurePrefix: command === "show" ? "Failed to show quota" : "Failed to generate quota status",
+        failurePrefix: command === "show"
+            ? "Failed to show quota"
+            : command === "allowance"
+                ? "Failed to generate allowance report"
+                : "Failed to generate quota status",
         build: (host) => build(host, { ...parsed, providerId }),
         stdout,
         stderr,
@@ -241,6 +263,10 @@ export function runCliShowCommand(options = {}) {
             ? buildCliShowJson({ host: only, threshold: args.threshold })
             : buildCliShowText(only);
     });
+}
+/** `allowance`: per-model subscription multipliers over the recorded allowance history. */
+export function runCliAllowanceCommand(options = {}) {
+    return runCliCommand("allowance", options, (host, args) => buildCliAllowance({ host, providerId: args.providerId, json: args.json }));
 }
 /** `status`: the same Quota Status diagnostics as /quota_status, without OpenCode. */
 export function runCliStatusCommand(options = {}) {

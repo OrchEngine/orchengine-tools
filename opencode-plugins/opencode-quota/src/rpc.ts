@@ -13,6 +13,7 @@
  * them, and where settings.jsonc is); the `changed` event carries every new snapshot.
  */
 import type { Rpc } from "@opencode/plugin";
+import type { AllowanceReport } from "./core/allowance.js";
 import type { QuotaSnapshot } from "./core/types.js";
 import type { UsageQuery, UsageRange, UsageReport } from "./core/usage.js";
 import { parseCalendarDate } from "./lib/calendar-date.js";
@@ -42,6 +43,9 @@ export type QuotaRpcNoticeListInput = Record<string, never>;
 export type QuotaRpcNoticeListOutput = { notices: Notice[] };
 export type QuotaRpcUsageInput = UsageQuery;
 export type QuotaRpcUsageOutput = { report: UsageReport };
+export type QuotaRpcAllowanceInput = Record<string, never>;
+/** Per-model subscription multipliers observed over the recorded allowance history. */
+export type QuotaRpcAllowanceOutput = { report: AllowanceReport };
 export type QuotaRpcDownloadPricesInput = Record<string, never>;
 /** `message` says what happened, for a toast. */
 export type QuotaRpcDownloadPricesOutput = { ok: boolean; message: string };
@@ -237,6 +241,12 @@ export const QuotaRpc = {
     usage: {
       input: inputSchema<QuotaRpcUsageInput>(checkUsageInput),
       output: schema<QuotaRpcUsageOutput>((value) =>
+        isRecord(value) && isRecord(value.report) ? null : "output must carry a report",
+      ),
+    },
+    allowance: {
+      input: inputSchema<QuotaRpcAllowanceInput>(checkObjectInput),
+      output: schema<QuotaRpcAllowanceOutput>((value) =>
         isRecord(value) && isRecord(value.report) ? null : "output must carry a report",
       ),
     },

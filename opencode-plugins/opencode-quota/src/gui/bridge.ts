@@ -21,6 +21,7 @@
  * snapshot. Reads follow the folders: a read of a folder that is added or forgotten runs again.
  */
 import { createSignal } from "solid-js";
+import type { AllowanceReport } from "../core/allowance.js";
 import type { QuotaSnapshot } from "../core/types.js";
 import type { UsageQuery, UsageReport } from "../core/usage.js";
 import {
@@ -88,6 +89,8 @@ export type GuiQuota = {
   ): Promise<void>;
   /** Tokens and cost from OpenCode's history for one range, in a folder (none: the server's own). */
   usage(query: UsageQuery, directory: string | undefined): Promise<UsageReport>;
+  /** Per-model subscription multipliers from the recorded allowance history, in a folder. */
+  allowance(directory: string | undefined): Promise<AllowanceReport>;
   settings(): Promise<ClientSettings>;
   /** A patch of settings.jsonc, through the server's settings code; see `QuotaRpc`. */
   saveSettings(input: QuotaRpcSaveSettingsInput): Promise<QuotaRpcSaveSettingsOutput>;
@@ -224,6 +227,8 @@ export function createGuiQuota(host: GuiQuotaHost): GuiQuota {
 
     usage: async (query, directory) =>
       (await rpc().usage(query, quotaCallOptions(hostFor(directory)))).report,
+    allowance: async (directory) =>
+      (await rpc().allowance({}, quotaCallOptions(hostFor(directory)))).report,
     settings: () => rpc().settings({}, quotaCallOptions(currentHost())),
     saveSettings: (input) => rpc().saveSettings(input, quotaCallOptions(currentHost())),
     settingsSchema: () => rpc().settingsSchema({}, quotaCallOptions(currentHost())),

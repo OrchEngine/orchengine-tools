@@ -2,9 +2,12 @@
  * The reports behind `opencode-quota show` and `status`. The terminal command builds them
  * in its own process (`cli-show.ts`) and prints them.
  */
+import { allowanceReport } from "../core/allowance-report.js";
+import { appendAllowanceReadings } from "../core/allowance-history.js";
 import { snapshotFilePath } from "../core/persist.js";
 import { loadProviderSource } from "../core/provider-source.js";
 import { createQuotaStore } from "../core/store.js";
+import { allowanceText } from "../view/allowance.js";
 import { checkProviders, quotaReportLines, statusReport } from "./quota-dialog-commands.js";
 import { buildQuotaExportFromSnapshot } from "./quota-export.js";
 function line(message) {
@@ -94,5 +97,35 @@ export async function buildCliStatus(params) {
         };
     }
     return { exitCode: 0, stdout: line(report.text), stderr: "" };
+}
+/**
+ * `allowance`: samples the last known quota into the timeline (best effort), then reports the
+ * per-model subscription multipliers observed over the recorded history. With JSON, the whole
+ * report object, optionally narrowed to one provider's pools.
+ */
+export async function buildCliAllowance(params) {
+    try {
+        const store = createQuotaStore({
+            source: () => loadProviderSource(params.host),
+            file: snapshotFilePath(),
+        });
+        try {
+            await appendAllowanceReadings(await store.snapshot({ refresh: false }));
+        }
+        finally {
+            await store.dispose();
+        }
+    }
+    catch {
+        // Sampling is best effort; the recorded history still reports.
+    }
+    const report = await allowanceReport();
+    const shown = params.providerId
+        ? { ...report, pools: report.pools.filter((pool) => pool.providerId === params.providerId) }
+        : report;
+    if (params.json) {
+        return { exitCode: 0, stdout: line(JSON.stringify(shown, null, 2)), stderr: "" };
+    }
+    return { exitCode: 0, stdout: line(allowanceText(shown)), stderr: "" };
 }
 //# sourceMappingURL=cli-reports.js.map

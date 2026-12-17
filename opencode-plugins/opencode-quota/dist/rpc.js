@@ -151,6 +151,10 @@ export const QuotaRpc = {
             input: inputSchema(checkUsageInput),
             output: schema((value) => isRecord(value) && isRecord(value.report) ? null : "output must carry a report"),
         },
+        allowance: {
+            input: inputSchema(checkObjectInput),
+            output: schema((value) => isRecord(value) && isRecord(value.report) ? null : "output must carry a report"),
+        },
         downloadPrices: {
             input: inputSchema(checkObjectInput),
             output: schema((value) => isRecord(value) && typeof value.ok === "boolean" && typeof value.message === "string"

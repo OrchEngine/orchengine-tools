@@ -8,6 +8,7 @@
  */
 import { Plugin } from "@opencode/plugin";
 import { quotaAgentTools } from "./agent-tools.js";
+import { allowanceReport } from "./core/allowance-report.js";
 import { snapshotFilePath } from "./core/persist.js";
 import { customRowPrefix, loadProviderSource, loadServerSettings, } from "./core/provider-source.js";
 import { safeErrorText } from "./core/redact.js";
@@ -214,6 +215,10 @@ export function createQuotaServerPlugin(options = {}) {
                 usage: (input) => logRpcFailure("usage", async () => {
                     const { range, sessionID, subagents, from, to } = input;
                     return { report: await loadUsageReport({ range, sessionID, subagents, from, to }) };
+                }),
+                allowance: () => logRpcFailure("allowance", async () => {
+                    await refreshPricesIfDue();
+                    return { report: await allowanceReport() };
                 }),
                 downloadPrices: () => logRpcFailure("downloadPrices", downloadPrices),
                 // Read now, so a custom provider changed a moment ago shows as it is before a switch-on.

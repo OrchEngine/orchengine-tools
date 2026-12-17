@@ -6,6 +6,7 @@ const USAGE = [
     "Usage:",
     "  npx @slkiser/opencode-quota show [--provider <provider-id>] [--json] [--threshold <pct>]",
     "  npx @slkiser/opencode-quota status [--provider <provider-id>] [--json]",
+    "  npx @slkiser/opencode-quota allowance [--provider <provider-id>] [--json]",
     "  npx @slkiser/opencode-quota --help",
     "",
     "Commands:",
@@ -14,6 +15,9 @@ const USAGE = [
     "          --threshold <pct>    With --json, exit 1 if below <pct>%, 2 if incomplete/not comparable",
     "          --provider <id>      Filter to one provider",
     "  status  Print Quota Status diagnostics (same data as /quota_status)",
+    "          --json               Machine-readable JSON output",
+    "          --provider <id>      Filter to one provider",
+    "  allowance  Per-model subscription multipliers from the allowance history",
     "          --json               Machine-readable JSON output",
     "          --provider <id>      Filter to one provider",
 ].join("\n");
@@ -67,6 +71,10 @@ export async function main(argv = process.argv.slice(2)) {
     if (command === "status") {
         const { runCliStatusCommand } = await import("../lib/cli-show.js");
         return await runCliStatusCommand({ argv: rest });
+    }
+    if (command === "allowance") {
+        const { runCliAllowanceCommand } = await import("../lib/cli-show.js");
+        return await runCliAllowanceCommand({ argv: rest });
     }
     printUsage();
     return 1;

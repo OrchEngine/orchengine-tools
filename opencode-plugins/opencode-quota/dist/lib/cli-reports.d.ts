@@ -31,3 +31,13 @@ export declare function buildCliStatus(params: {
     providerId?: string;
     json: boolean;
 }): Promise<CliReport>;
+/**
+ * `allowance`: samples the last known quota into the timeline (best effort), then reports the
+ * per-model subscription multipliers observed over the recorded history. With JSON, the whole
+ * report object, optionally narrowed to one provider's pools.
+ */
+export declare function buildCliAllowance(params: {
+    host: ProviderSourceHost;
+    providerId?: string;
+    json: boolean;
+}): Promise<CliReport>;

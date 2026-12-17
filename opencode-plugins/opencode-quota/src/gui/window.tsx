@@ -1,8 +1,8 @@
 /** @jsxImportSource solid-js */
 /**
- * The usage window: a large dialog titled with the plugin's version, a header and one of three
+ * The usage window: a large dialog titled with the plugin's version, a header and one of four
  * views. The header has the provider filter, the sessions that count, the ranges, the views
- * (Cost, Tokens, Limits) and the refresh button, the same in every view; "Between" shows its two
+ * (Cost, Tokens, Allowance, Limits) and the refresh button, the same in every view; "Between" shows its two
  * dates in the dialog's title row. It opens on Limits.
  *
  * Limits reads the quota snapshot of the folder on screen, with what it says about the session
@@ -32,6 +32,8 @@ import { rpcErrorMessage } from "../tui/client.js";
 import { rangeDates } from "../view/usage.js";
 import type { GuiQuota } from "./bridge.js";
 import { displayOf, limitProviders } from "./limits-model.js";
+import type { AllowanceReport } from "../core/allowance.js";
+import { AllowanceView } from "./allowance-view.js";
 import { LimitsView } from "./limits-view.js";
 import {
   type UsageMode,
@@ -44,9 +46,9 @@ import {
 import { UsageView } from "./usage-view.js";
 import { PLUGIN_VERSION } from "./version.js";
 
-export type WindowView = UsageMode | "limits";
+export type WindowView = UsageMode | "limits" | "allowance";
 
-const VIEWS: readonly WindowView[] = ["cost", "tokens", "limits"];
+const VIEWS: readonly WindowView[] = ["cost", "tokens", "allowance", "limits"];
 const SCOPES: readonly UsageScope[] = ["all", "session", "tree"];
 /** How often the window updates the times it shows ("Checked 2m ago", reset times). */
 const CLOCK_MS = 30_000;
@@ -54,6 +56,7 @@ const CLOCK_MS = 30_000;
 /** The last report, with the range and sessions it was asked for (its label). */
 type Answered = { report: UsageReport; range: WindowRange; scope: UsageScope };
 type UsageState = { answered?: Answered; loading: boolean; error?: string };
+type AllowanceState = { report?: AllowanceReport; loading: boolean; error?: string };
 
 type WindowProps = {
   ctx: Context;
@@ -86,10 +89,12 @@ export function UsageWindow(props: WindowProps) {
   const [to, setTo] = createSignal(localDate(today));
   const [limitProvider, setLimitProvider] = createSignal<string>();
   const [usageProvider, setUsageProvider] = createSignal<string>();
+  const [allowanceProvider, setAllowanceProvider] = createSignal<string>();
   const [nowMs, setNowMs] = createSignal(Date.now());
   const [reloads, setReloads] = createSignal(0);
   const [refreshing, setRefreshing] = createSignal(false);
   const [usage, setUsage] = createSignal<UsageState>({ loading: false });
+  const [allowance, setAllowance] = createSignal<AllowanceState>({ loading: false });
 
   const clock = setInterval(() => setNowMs(Date.now()), CLOCK_MS);
   onCleanup(() => clearInterval(clock));
@@ -111,7 +116,7 @@ export function UsageWindow(props: WindowProps) {
 
   const query = createMemo<UsageQuery | undefined>(
     () => {
-      if (view() === "limits") return undefined;
+      if (view() === "limits" || view() === "allowance") return undefined;
       return usageQuery({
         range: range(),
         scope: scope(),
@@ -147,8 +152,41 @@ export function UsageWindow(props: WindowProps) {
     asked += 1;
   });
 
+  // The Allowance view asks for its own report whenever it shows (or the window refreshes);
+  // the ranges and scopes do not apply to the recorded history.
+  let askedAllowance = 0;
+  createEffect(() => {
+    if (view() !== "allowance") return;
+    const directory = props.directory();
+    reloads();
+    const call = ++askedAllowance;
+    setAllowance((previous) => ({ report: previous.report, loading: true }));
+    data.allowance(directory).then(
+      (report) => {
+        if (call === askedAllowance) setAllowance({ report, loading: false });
+      },
+      (error: unknown) => {
+        if (call === askedAllowance) {
+          setAllowance({ loading: false, error: rpcErrorMessage(error) });
+        }
+      },
+    );
+  });
+  onCleanup(() => {
+    askedAllowance += 1;
+  });
+
   /** The providers the filter lists for the view on screen: [id, name]. */
   const providers = (): Array<[string, string]> => {
+    if (view() === "allowance") {
+      const report = allowance().report;
+      if (!report) return [];
+      const seen = new Map<string, string>();
+      for (const pool of report.pools) {
+        if (!seen.has(pool.providerId)) seen.set(pool.providerId, pool.label);
+      }
+      return [...seen.entries()];
+    }
     if (view() === "limits") {
       const shown = snapshot();
       return shown ? limitProviders(shown) : [];
@@ -158,11 +196,20 @@ export function UsageWindow(props: WindowProps) {
   };
   /** The picked provider when the view lists it; else all of them. */
   const picked = () => {
-    const id = view() === "limits" ? limitProvider() : usageProvider();
+    const id =
+      view() === "limits"
+        ? limitProvider()
+        : view() === "allowance"
+          ? allowanceProvider()
+          : usageProvider();
     return providers().some(([providerId]) => providerId === id) ? id : undefined;
   };
   const pickProvider = (id: string | undefined) =>
-    view() === "limits" ? setLimitProvider(id) : setUsageProvider(id);
+    view() === "limits"
+      ? setLimitProvider(id)
+      : view() === "allowance"
+        ? setAllowanceProvider(id)
+        : setUsageProvider(id);
   const providerName = () =>
     providers().find(([id]) => id === picked())?.[1] ?? ctx.t("provider.all");
 
@@ -173,17 +220,17 @@ export function UsageWindow(props: WindowProps) {
   };
   /** Why Cost and Tokens can't ask, when they can't. */
   const queryProblem = () => {
-    if (view() === "limits" || query()) return undefined;
+    if (view() === "limits" || view() === "allowance" || query()) return undefined;
     return scope() !== "all" ? ctx.t("scope.needsSession") : ctx.t("range.badDates");
   };
 
   const pickRange = (next: WindowRange) => {
     setRange(next);
-    if (view() === "limits") setView("cost");
+    if (view() === "limits" || view() === "allowance") setView("cost");
   };
   const pickScope = (next: UsageScope) => {
     setScope(next);
-    if (view() === "limits") setView("cost");
+    if (view() === "limits" || view() === "allowance") setView("cost");
   };
   const refresh = () => {
     setRefreshing(true);
@@ -229,7 +276,9 @@ export function UsageWindow(props: WindowProps) {
             {(item) => (
               <button
                 type="button"
-                aria-pressed={view() !== "limits" && range() === item}
+                aria-pressed={
+                  (view() === "cost" || view() === "tokens") && range() === item
+                }
                 disabled={scope() !== "all"}
                 title={scope() !== "all" ? ctx.t("range.wholeSession") : undefined}
                 onClick={() => pickRange(item)}
@@ -252,7 +301,11 @@ export function UsageWindow(props: WindowProps) {
           <ctx.ui.IconButton
             icon="refresh"
             label={ctx.t("window.refresh")}
-            busy={refreshing() || (view() !== "limits" && usage().loading)}
+            busy={
+              refreshing() ||
+              (view() !== "limits" && view() !== "allowance" && usage().loading) ||
+              (view() === "allowance" && allowance().loading)
+            }
             onClick={refresh}
           />
         </ctx.ui.Tooltip>
@@ -275,7 +328,25 @@ export function UsageWindow(props: WindowProps) {
     const frame = requestAnimationFrame(() => setTitleRow(find() ?? null));
     onCleanup(() => cancelAnimationFrame(frame));
   });
-  const between = () => view() !== "limits" && scope() === "all" && range() === "between";
+  const between = () =>
+    (view() === "cost" || view() === "tokens") && scope() === "all" && range() === "between";
+  const allowanceContent = () => {
+    const shown = allowance();
+    if (shown.error) {
+      return <p class="oq-error">{ctx.t("allowance.error", { message: shown.error })}</p>;
+    }
+    if (shown.report) {
+      return (
+        <AllowanceView ctx={ctx} report={shown.report} providerId={picked()} />
+      );
+    }
+    return (
+      <>
+        <ctx.ui.Loader size="large" />
+        <p class="oq-note">{ctx.t("allowance.loading")}</p>
+      </>
+    );
+  };
   const dates = () => (
     <div class="oq-between">
       {ctx.t("range.from")}
@@ -315,6 +386,7 @@ export function UsageWindow(props: WindowProps) {
         </Show>
         <Show when={failureText()}>{(text) => <p class="oq-error">{text()}</p>}</Show>
         <Switch>
+          <Match when={view() === "allowance"}>{allowanceContent()}</Match>
           <Match when={view() === "limits"}>
             <Show
               when={snapshot()}

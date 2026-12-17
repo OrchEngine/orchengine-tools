@@ -13,6 +13,7 @@
  * them, and where settings.jsonc is); the `changed` event carries every new snapshot.
  */
 import type { Rpc } from "@opencode/plugin";
+import type { AllowanceReport } from "./core/allowance.js";
 import type { QuotaSnapshot } from "./core/types.js";
 import type { UsageQuery, UsageReport } from "./core/usage.js";
 import type { ClientSettings, CustomSwitch, SettingRule, SettingsIssue } from "./settings/index.js";
@@ -55,6 +56,11 @@ export type QuotaRpcNoticeListOutput = {
 export type QuotaRpcUsageInput = UsageQuery;
 export type QuotaRpcUsageOutput = {
     report: UsageReport;
+};
+export type QuotaRpcAllowanceInput = Record<string, never>;
+/** Per-model subscription multipliers observed over the recorded allowance history. */
+export type QuotaRpcAllowanceOutput = {
+    report: AllowanceReport;
 };
 export type QuotaRpcDownloadPricesInput = Record<string, never>;
 /** `message` says what happened, for a toast. */
@@ -136,6 +142,10 @@ export declare const QuotaRpc: {
         usage: {
             input: QuotaRpcSchema<UsageQuery>;
             output: QuotaRpcSchema<QuotaRpcUsageOutput>;
+        };
+        allowance: {
+            input: QuotaRpcSchema<QuotaRpcAllowanceInput>;
+            output: QuotaRpcSchema<QuotaRpcAllowanceOutput>;
         };
         downloadPrices: {
             input: QuotaRpcSchema<QuotaRpcDownloadPricesInput>;

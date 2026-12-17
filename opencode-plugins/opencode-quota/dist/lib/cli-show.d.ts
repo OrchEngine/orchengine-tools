@@ -17,6 +17,8 @@ export declare function createCliQuotaClient(params: {
     anthropicBinaryPath: string;
 }): QuotaProviderContext["client"];
 export declare function runCliShowCommand(options?: RunCliCommandOptions): Promise<number>;
+/** `allowance`: per-model subscription multipliers over the recorded allowance history. */
+export declare function runCliAllowanceCommand(options?: RunCliCommandOptions): Promise<number>;
 /** `status`: the same Quota Status diagnostics as /quota_status, without OpenCode. */
 export declare function runCliStatusCommand(options?: RunCliCommandOptions): Promise<number>;
 export {};
