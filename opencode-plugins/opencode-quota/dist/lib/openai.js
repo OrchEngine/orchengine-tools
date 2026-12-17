@@ -24,6 +24,9 @@ function parseJwtPayload(token) {
 const WINDOW_KIND_BY_DURATION = {
     18000: "hourly",
     604800: "weekly",
+    // Both month lengths ChatGPT reports: an average month (2628000) and an exact
+    // 30-day month (2592000, the Go plan's only window).
+    2592000: "monthly",
     2628000: "monthly",
 };
 function isoFromMilliseconds(milliseconds) {
