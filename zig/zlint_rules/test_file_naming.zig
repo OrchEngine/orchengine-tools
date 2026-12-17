@@ -22,7 +22,7 @@ pub const meta: Rule.Meta = .{
 
 pub fn runOnce(_: *const TestFileNaming, ctx: *LinterContext) void {
     const pathname = ctx.source.pathname orelse return;
-    const basename = std.fs.path.basename(pathname);
+    const basename = if (mem.findScalarLast(u8, pathname, '/')) |slash| pathname[slash + 1 ..] else pathname;
     const ast = ctx.ast();
     const decls = ast.rootDecls();
     const anchor = if (decls.len == 0) Node.Index.root else decls[0];
