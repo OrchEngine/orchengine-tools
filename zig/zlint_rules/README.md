@@ -26,6 +26,11 @@ compatibility fork. Custom rules and project policy live here.
   `std.debug.assert`
 - `test_alias_placement.zig` — `const testing = std.testing;` sits in the test
   section, not in the file header
+- `test_only_scope.zig` — private file-scope helpers used by one test belong
+  inside that test; public API and shared helpers are excluded
+- `test_file_naming.zig` — checks that test-only files match their role:
+  `<subject>_test.zig` for tests, `<subject>_fixtures_test.zig` for shared
+  non-test fixtures; legacy names may be grandfathered with `allow_paths`
 - `no_deprecated.zig` — deprecated Zig 0.17.1 std APIs, with replacements
 
 ## Build

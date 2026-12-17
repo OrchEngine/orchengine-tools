@@ -82,8 +82,8 @@ Rules:
 - `forbid_casts.zig`, `mutual_type_cycles.zig`,
   `uncalled_private_function.zig`, `deinit_returns_void.zig`
 - `assert_density.zig`, `no_test_arena.zig`, `prefer_unmanaged.zig`
-- `std_aliases.zig`, `prefer_std_alias.zig`, `no_deprecated.zig`
-  (detection-only; no autofix)
+- `std_aliases.zig`, `prefer_std_alias.zig`, `test_only_scope.zig`,
+  `test_file_naming.zig`, `no_deprecated.zig` (detection-only; no autofix)
 
 Build:
 
