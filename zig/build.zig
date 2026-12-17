@@ -31,6 +31,17 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(orche);
 
+    const github_wire_mod = b.createModule(.{
+        .root_source_file = b.path("src/github_wire_main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const github_wire = b.addExecutable(.{
+        .name = "github-wire",
+        .root_module = github_wire_mod,
+    });
+    b.installArtifact(github_wire);
+
     const worker_mod = b.createModule(.{
         .root_source_file = b.path("src/worker.zig"),
         .target = target,

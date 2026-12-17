@@ -12,4 +12,7 @@ test {
     _ = @import("patch_worker.zig");
     _ = @import("benchmark_worker.zig");
     _ = @import("health_worker.zig");
+    _ = @import("github_wire.zig");
+    _ = @import("github_wire_extract.zig");
+    _ = @import("github_wire_gen.zig");
 }
