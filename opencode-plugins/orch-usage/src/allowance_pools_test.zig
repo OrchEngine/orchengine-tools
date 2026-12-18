@@ -42,7 +42,7 @@ test "legacy Anthropic readings join the one live login" {
     try std.testing.expectEqualStrings("Claude · Max 5x", general.label);
     try std.testing.expectEqual(@as(f64, 100), general.plan_usd_month.?);
     const fable = t.poolNamed(report, "anthropic.weekly_fable").?;
-    try std.testing.expectEqualStrings("Claude · Max 5x · weekly_fable", fable.label);
+    try std.testing.expectEqualStrings("Claude · Max 5x · Fable weekly", fable.label);
     // The legacy and live halves are one series: all three consecutive spans burn.
     try std.testing.expect(mem.find(u8, general.note, "No consumption") == null);
 }
@@ -127,7 +127,7 @@ test "pool labels use the account or the plan, never an id or an e-mail address"
     try std.testing.expectEqualStrings("OpenAI · Plus", try format.poolLabel(a, "openai", "", "Plus", "plus"));
     try std.testing.expectEqualStrings("Claude · Max 5x", try format.poolLabel(a, "anthropic", "", "", "max_5x"));
     try std.testing.expectEqualStrings("Claude · Work · weekly_opus", try format.poolLabel(a, "anthropic", "weekly_opus", "Work", "max_20x"));
-    try std.testing.expectEqualStrings("Antigravity · gemini", try format.poolLabel(a, "google-agy", "gemini", "me@example.com", ""));
+    try std.testing.expectEqualStrings("Antigravity · Gemini", try format.poolLabel(a, "google-agy", "gemini", "me@example.com", ""));
     try std.testing.expectEqualStrings("OpenCode Go · Go", try format.poolLabel(a, "opencode-go", "", "", "go"));
     try std.testing.expectEqualStrings("OpenAI", try format.poolLabel(a, "openai", "", "", ""));
     // OpenCode's own name for the Claude login says nothing the provider name does not.

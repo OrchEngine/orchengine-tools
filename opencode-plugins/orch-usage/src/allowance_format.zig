@@ -124,20 +124,43 @@ fn isNameOf(account: []const u8, provider_name: []const u8) bool {
     return !std.ascii.eqlIgnoreCase(head, provider_name);
 }
 
-/// "OpenAI · Plus", "Claude · Max 5x · weekly_fable", "Antigravity · gemini": the account name
+/// "OpenAI · Plus", "Claude · Max 5x · Fable weekly", "Antigravity · Gemini": the account name
 /// (or the plan when the login has none; an e-mail address is not shown) and the pool. A
 /// credential id is never printed.
 pub fn poolLabel(arena: Allocator, provider_id: []const u8, pool: []const u8, account: []const u8, plan: []const u8) ![]u8 {
     var aw: Writer.Allocating = .init(arena);
     const out = &aw.writer;
     try out.writeAll(labelName(provider_id));
-    if (isNameOf(account, labelName(provider_id))) {
-        try out.print(" · {s}", .{account});
+    // The provider marks the login OpenCode uses "(active)"; that is session state, not a name.
+    const name = if (mem.endsWith(u8, account, " (active)")) account[0 .. account.len - " (active)".len] else account;
+    if (isNameOf(name, labelName(provider_id))) {
+        try out.print(" · {s}", .{name});
     } else if (plan.len > 0) {
         try out.print(" · {s}", .{try planName(arena, plan)});
     }
-    if (pool.len > 0) try out.print(" · {s}", .{pool});
+    if (pool.len > 0) try out.print(" · {s}", .{poolName(pool)});
     return aw.toOwnedSlice();
+}
+
+/// How a pool reads to a person; an unknown pool keeps its key.
+fn poolName(pool: []const u8) []const u8 {
+    const names = [_][2][]const u8{
+        .{ "gemini", "Gemini" },
+        .{ "claude_gpt", "Claude/GPT" },
+        .{ "weekly_fable", "Fable weekly" },
+        .{ "weekly_opus", "Opus weekly" },
+        .{ "weekly_sonnet", "Sonnet weekly" },
+    };
+    for (names) |entry| if (mem.eql(u8, pool, entry[0])) return entry[1];
+    return pool;
+}
+
+test "pool labels drop the active marker and name pools for people" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("OpenAI · Plus", try poolLabel(arena, "openai", "", "Plus (active)", "plus"));
+    try std.testing.expectEqualStrings("Antigravity · Claude/GPT", try poolLabel(arena, "google-agy", "claude_gpt", "", ""));
 }
 
 /// "12% of burn unattributed", or "" when nothing is unexplained.
