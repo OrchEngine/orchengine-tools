@@ -28,6 +28,14 @@ jobs:
       - run: cd zig && ./zlint-rules-build
       - run: cd zig && ./zlint-rules-golden
       - run: cd zig && ./bin/zlint-orche -q -c zlint.json src zlint_rules
+      - name: orch-usage
+        working-directory: opencode-plugins/orch-usage
+        run: |
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev
+          zig fmt --check build.zig src/*.zig
+          zig build -Doptimize=ReleaseSafe
+          zig build test
+          ../../zig/bin/zlint-orche -q -c ../../zig/zlint.json src
       - run: cd zig && ./zig-out/bin/orche --help
       - run: cd zig && ./zigdepends-test
       - name: ShellCheck
