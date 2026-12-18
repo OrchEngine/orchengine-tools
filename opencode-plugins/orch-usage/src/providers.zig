@@ -52,6 +52,16 @@ const Provider = enum {
         };
     }
 
+    /// The least time between two requests for one login. Anthropic answers
+    /// 429 to frequent polling; the others are cheap but gain nothing from
+    /// being asked faster than the quota moves.
+    fn minSpacingMs(provider: Provider) i64 {
+        return switch (provider) {
+            .anthropic => 5 * std.time.ms_per_min,
+            .openai, .google_agy, .opencode_go => std.time.ms_per_min,
+        };
+    }
+
     fn name(provider: Provider) []const u8 {
         return switch (provider) {
             .openai => openai.provider_name,
@@ -85,6 +95,9 @@ const Unit = struct {
     finished: std.atomic.Value(bool) = .init(false),
     outcome: rows_mod.Outcome = .{ .failure = "no answer" },
     timed_out: bool = false,
+    /// The outcome is stored rows or a cooldown message, no request was made,
+    /// and the stored state stays as it was (no new success, no strike).
+    served_cache: bool = false,
     /// A token this unit read itself (Claude Code's credentials file), for
     /// scrubbing error text. Lives in `arena_state`.
     secret: ?[]const u8 = null,
@@ -211,9 +224,10 @@ fn dispatch(arena: Allocator, client: *std.http.Client, source: Source, now_ms: 
     };
 }
 
-/// Load each unit's stored state and, for units still in cooldown, set their
-/// outcome now (cached rows or a "retry in" failure) and mark them finished so
-/// `runUnit` makes no request. An unusable database means no cooldowns.
+/// Load each unit's stored state and, for units still in cooldown or whose last
+/// success is younger than the provider's minimum spacing, set their outcome
+/// now (cached rows or a "retry in" failure) and mark them finished so
+/// `runUnit` makes no request. An unusable database means no cooldowns and no spacing.
 fn startCooldowns(arena: Allocator, io: Io, history_db: ?[]const u8, units: []Unit, now_ms: i64) void {
     const db_path = history_db orelse return;
     if (units.len == 0) return;
@@ -225,9 +239,15 @@ fn startCooldowns(arena: Allocator, io: Io, history_db: ?[]const u8, units: []Un
     };
     for (units, states) |*unit, state| {
         unit.state = state;
-        if (!state.cooling(now_ms)) continue;
         const unit_arena = unit.arena_state.allocator();
-        unit.outcome = provider_state.cooldownOutcome(unit_arena, unit.provider.name(), state, now_ms) catch continue;
+        if (state.cooling(now_ms)) {
+            unit.outcome = provider_state.cooldownOutcome(unit_arena, unit.provider.name(), state, now_ms) catch continue;
+        } else {
+            // A fresh enough success is served again instead of asking the provider.
+            const cached = provider_state.spacingOutcome(unit_arena, state, unit.provider.minSpacingMs(), now_ms) catch continue;
+            unit.outcome = cached orelse continue;
+        }
+        unit.served_cache = true;
         unit.finished.store(true, .release);
     }
 }
@@ -238,7 +258,7 @@ fn startCooldowns(arena: Allocator, io: Io, history_db: ?[]const u8, units: []Un
 fn settle(arena: Allocator, io: Io, history_db: ?[]const u8, units: []Unit, now_ms: i64) Allocator.Error!void {
     var updates: std.ArrayList(provider_state.Update) = .empty;
     for (units) |*unit| {
-        if (unit.timed_out or unit.state.cooling(now_ms)) continue;
+        if (unit.timed_out or unit.served_cache or unit.state.cooling(now_ms)) continue;
         const unit_arena = unit.arena_state.allocator();
         switch (unit.outcome) {
             .rows => |found| {
@@ -855,4 +875,47 @@ test "without a database a 429 is a plain failure" {
     unit.outcome = .{ .rate_limited = .{} };
     try settle(arena, testing.io, null, (&unit)[0..1], 1000);
     try testing.expectEqualStrings("Claude is rate limiting quota checks, try again later", unit.outcome.failure);
+}
+
+test "minimum fetch spacing: Claude 5 minutes, the others 1 minute" {
+    try testing.expectEqual(@as(i64, 300_000), Provider.anthropic.minSpacingMs());
+    try testing.expectEqual(@as(i64, 60_000), Provider.openai.minSpacingMs());
+    try testing.expectEqual(@as(i64, 60_000), Provider.google_agy.minSpacingMs());
+    try testing.expectEqual(@as(i64, 60_000), Provider.opencode_go.minSpacingMs());
+}
+
+test "a recent success is served stale without a request or a strike; an older one is fetched" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const db_path = try Io.Dir.path.join(arena, &.{ dir, "history.sqlite" });
+
+    const good = [_]types.Row{.{ .id = "openai.c1.weekly", .provider_id = "openai", .credential_id = "c1", .label = "Weekly", .window = .weekly, .percent_remaining = 55, .value_text = "55% left" }};
+    const json = try provider_state.rowsToJson(arena, &good);
+    const now: i64 = 1_766_000_000_000;
+    // An expired login: a real fetch fails ("login expired") without any network.
+    const creds = [_]types.Credential{try credential(arena, "c1", "openai", "", true, "{\"type\":\"oauth\",\"access\":\"tok-expired\",\"expires\":5}")};
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+
+    // 30 s ago: inside the 1 minute spacing, so the cache is served.
+    const recent = provider_state.succeeded(json, now - 30_000);
+    try provider_state.save(arena, testing.io, db_path, &.{.{ .key = "openai.c1", .state = recent }});
+    const cached = try fetchAll(arena, testing.io, &env, &creds, now, "openai", db_path);
+    try testing.expect(cached.providers[0].ok);
+    try testing.expect(cached.providers[0].rows[0].stale);
+    try testing.expectEqualStrings("cached 1m ago", cached.providers[0].rows[0].detail_text);
+    const kept = (try provider_state.load(arena, testing.io, db_path, &.{"openai.c1"}))[0];
+    try testing.expectEqual(@as(?i64, now - 30_000), kept.last_ok_ms);
+    try testing.expectEqual(@as(u32, 0), kept.strikes);
+    try testing.expectEqual(@as(?i64, null), kept.retry_after_ms);
+
+    // 90 s ago: old enough, so the unit is fetched (and fails offline).
+    try provider_state.save(arena, testing.io, db_path, &.{.{ .key = "openai.c1", .state = provider_state.succeeded(json, now - 90_000) }});
+    const fetched = try fetchAll(arena, testing.io, &env, &creds, now, "openai", db_path);
+    try testing.expect(!fetched.providers[0].ok);
+    try testing.expectEqualStrings(http.login_expired_text, fetched.providers[0].error_text.?);
 }

@@ -85,8 +85,12 @@ and is the one column beyond the four first sketched).
   `ok = false` ("Claude is rate limiting quota checks, retry in 8m").
 - `stale` rows are display-only: `--record` skips them, so a cached value never
   makes a fake flat interval in the history.
-- If the database cannot be opened, quota checks run without cooldown; it never
-  fails the command.
+- Minimum fetch spacing, from `last_ok_ms`: Claude at least 5 minutes between
+  requests per login, the other providers 1 minute. Inside it the unit makes no
+  request and returns its last good rows, `stale`, with "cached 2m ago" (no new
+  success, no strike). A manual refresh therefore gets cached rows.
+- If the database cannot be opened, quota checks run without cooldown or
+  spacing; it never fails the command.
 
 ## Server plugin (`plugin/`)
 
