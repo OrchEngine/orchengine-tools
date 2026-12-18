@@ -183,29 +183,25 @@ function extract(root: string): Decl[] {
   return [...found.values()].sort((a, b) => a.path.localeCompare(b.path));
 }
 
-function table(): { paths: Set<string>; members: Set<string> } {
+function table(): Set<string> {
   const source = readFileSync(ruleFile, "utf8");
   const paths = new Set<string>();
-  const members = new Set<string>();
 
   const deprecations = source.split("const deprecations = [_]Deprecation{")[1]?.split("};")[0] ?? "";
   for (const m of deprecations.matchAll(/\.path = "([^"]+)"/g)) paths.add(m[1]!);
 
-  const memberBlock = source.split("const members = [_]MemberDeprecation{")[1]?.split("};")[0] ?? "";
-  for (const m of memberBlock.matchAll(/\.name = "([^"]+)"/g)) members.add(m[1]!);
-
-  return { paths, members };
+  return paths;
 }
 
 function main(): void {
   const root = stdDir();
   const extracted = extract(root);
-  const { paths, members } = table();
+  const paths = table();
 
-  const missing = extracted.filter((d) => {
-    if (paths.has(d.path)) return false;
-    return !members.has(d.path.slice(d.path.lastIndexOf(".") + 1));
-  });
+  // A method-name entry does not cover a std path: the rule only uses the
+  // method-name table for receivers that do not resolve to `std`, so a literal
+  // or aliased `std.…` chain needs its own path entry.
+  const missing = extracted.filter((d) => !paths.has(d.path));
   const known = new Set(extracted.map((d) => d.path));
   const stale = [...paths].filter((p) => !known.has(p)).sort();
 

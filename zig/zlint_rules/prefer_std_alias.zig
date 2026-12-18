@@ -51,6 +51,15 @@
 //! }
 //! ```
 //!
+//! The alias suggestion is only made where it can be followed. A call such as
+//! `const log = std.log.scoped(.worker);` (the scoped logger idiom) is not
+//! reported, and neither is a use of `std.log` when the file already binds a
+//! different `log` of its own (a top-level `const`/`fn`, a parameter or a
+//! local), since `const log = std.log;` would collide. The same applies to the
+//! "name this alias" suggestion.
+//! Other call initializers (`var tmp = std.testing.tmpDir(.{});`) are ordinary
+//! uses and are still reported.
+//!
 //! ### Limitations
 //!
 //! ZLint does not have a type checker. A receiver whose value happens to be
@@ -221,6 +230,36 @@ fn declaredName(ctx: *LinterContext, node: Node.Index) ?[]const u8 {
     return null;
 }
 
+/// Is `decl` the canonical `const <alias.name> = std.<alias.path>;`?
+fn isCanonicalAlias(ctx: *LinterContext, decl: Node.Index, alias: Alias) bool {
+    const var_decl = ctx.ast().fullVarDecl(decl) orelse return false;
+    const init = var_decl.ast.init_node.unwrap() orelse return false;
+    const chain = getChain(ctx, init) orelse return false;
+    const resolution = resolve(ctx, chain) orelse return false;
+    const match = matchAlias(resolution.rel) orelse return false;
+    return match.exact and mem.eql(u8, match.alias.path, alias.path);
+}
+
+/// Does the file already bind `alias.name` to something other than the
+/// canonical `const <name> = std.<path>;`?
+///
+/// The suggested `const log = std.log;` would collide with it: a top-level
+/// `const`, `var` or `fn`, a parameter, or a local anywhere in the file (Zig
+/// rejects a local that shadows a container-level declaration, and a local
+/// would shadow the new alias). Container fields are not bindings.
+fn nameTakenByOther(ctx: *LinterContext, alias: Alias) bool {
+    const symbols = ctx.symbols().symbols;
+    const names = symbols.items(.name);
+    const decls = symbols.items(.decl);
+    const flags = symbols.items(.flags);
+    for (names, decls, flags) |name, decl, flag| {
+        if (flag.s_member) continue;
+        if (!mem.eql(u8, name, alias.name)) continue;
+        if (!isCanonicalAlias(ctx, decl, alias)) return true;
+    }
+    return false;
+}
+
 fn chainSpan(ctx: *LinterContext, chain: Chain) Span {
     const first = ctx.semantic.tokenSpan(chain.tokens[0]);
     const last = ctx.semantic.tokenSpan(chain.tokens[chain.len - 1]);
@@ -262,6 +301,9 @@ pub fn runOnNode(_: *const PreferStdAlias, wrapper: NodeWrapper, ctx: *LinterCon
     const match = matchAlias(resolution.rel) orelse return;
 
     if (!match.exact) {
+        // `const log = std.log.scoped(.foo);` declares the alias name itself
+        // with something that is not a plain path to the namespace.
+        if (nameTakenByOther(ctx, match.alias)) return;
         ctx.report(aliasDiagnostic(ctx, chain, match.alias));
         return;
     }
@@ -270,10 +312,13 @@ pub fn runOnNode(_: *const PreferStdAlias, wrapper: NodeWrapper, ctx: *LinterCon
     // reported once at the declaration instead of at every call site.
     if (declaredName(ctx, node)) |name| {
         if (mem.eql(u8, name, match.alias.name)) return;
+        // Renaming to a name that is already taken would not compile.
+        if (nameTakenByOther(ctx, match.alias)) return;
         ctx.report(renameDiagnostic(ctx, chain, match.alias, name));
         return;
     }
 
+    if (nameTakenByOther(ctx, match.alias)) return;
     ctx.report(aliasDiagnostic(ctx, chain, match.alias));
 }
 
@@ -314,6 +359,62 @@ test PreferStdAlias {
         \\};
         \\fn run() void {
         \\    other.log();
+        \\}
+        \\
+        ,
+        // The scoped logger idiom declares the alias name with a call.
+        \\const std = @import("std");
+        \\const log = std.log.scoped(.worker);
+        \\fn run() void {
+        \\    log.info("x", .{});
+        \\}
+        \\
+        ,
+        // A local scoped logger initializer is a call, not a namespace path.
+        \\const std = @import("std");
+        \\fn run() void {
+        \\    const log = std.log.scoped(.worker);
+        \\    log.info("x", .{});
+        \\}
+        \\
+        ,
+        // A top-level fn named like the alias takes the name.
+        \\const std = @import("std");
+        \\fn assert(ok: bool) void {
+        \\    _ = ok;
+        \\}
+        \\fn run(ok: bool) void {
+        \\    std.debug.assert(ok);
+        \\}
+        \\
+        ,
+        // A name declared in the enclosing function body takes the name too:
+        // the suggested top-level alias would be shadowed.
+        \\const std = @import("std");
+        \\fn run() void {
+        \\    const log = std.log.scoped(.w);
+        \\    std.log.info("x", .{});
+        \\    _ = log;
+        \\}
+        \\
+        ,
+        // The scoped logger and a differently named alias of `std.log`: the
+        // rename suggestion would collide with the scoped logger.
+        \\const std = @import("std");
+        \\const log = std.log.scoped(.x);
+        \\const base_log = std.log;
+        \\fn run() void {
+        \\    log.info("x", .{});
+        \\    base_log.info("y", .{});
+        \\}
+        \\
+        ,
+        // `log` is already taken by something else, so `const log = std.log;`
+        // cannot be declared and must not be suggested.
+        \\const std = @import("std");
+        \\const log = std.log.scoped(.worker);
+        \\fn run() void {
+        \\    std.log.info("x", .{});
         \\}
         \\
         ,
@@ -370,6 +471,43 @@ test PreferStdAlias {
             \\const t = std.testing;
             \\test "adds" {
             \\    try t.expect(true);
+            \\}
+            \\
+            ,
+            .count = 1,
+        },
+        .{
+            // The canonical alias exists and `std.log` is still spelled out.
+            .source =
+            \\const std = @import("std");
+            \\const log = std.log;
+            \\fn run() void {
+            \\    std.log.info("x", .{});
+            \\}
+            \\
+            ,
+            .count = 1,
+        },
+        .{
+            // A call initializer that does not take the alias name is an
+            // ordinary use of the namespace.
+            .source =
+            \\const std = @import("std");
+            \\test "tmp" {
+            \\    var tmp = std.testing.tmpDir(.{});
+            \\    defer tmp.cleanup();
+            \\}
+            \\
+            ,
+            .count = 1,
+        },
+        .{
+            // No alias declared: a plain `std.log.scoped` call site elsewhere
+            // than a declaration initializer is still flagged.
+            .source =
+            \\const std = @import("std");
+            \\fn run() void {
+            \\    std.log.scoped(.worker).info("x", .{});
             \\}
             \\
             ,

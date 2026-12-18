@@ -4,6 +4,8 @@
 //! function body. Off by default; enabled by `zlint.json`.
 
 const std = @import("std");
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const zlint = @import("zlint");
 
 const Rule = zlint.linter.rule.Rule;
@@ -67,7 +69,7 @@ fn collectNestedFns(
     ctx: *LinterContext,
     outer: Ast.Node.Index,
     ranges: *std.ArrayList(TokenRange),
-) std.mem.Allocator.Error!void {
+) Allocator.Error!void {
     const ast = ctx.ast();
     const outer_first = ast.firstToken(outer);
     const outer_last = ast.lastToken(outer);

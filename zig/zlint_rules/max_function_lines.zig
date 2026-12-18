@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const mem = std.mem;
+const Allocator = mem.Allocator;
 const zlint = @import("zlint");
 
 const Rule = zlint.linter.rule.Rule;
@@ -61,7 +62,7 @@ fn collectNestedFns(
     outer: Ast.Node.Index,
     outer_start: usize,
     ranges: *std.ArrayList(ByteRange),
-) std.mem.Allocator.Error!void {
+) Allocator.Error!void {
     const ast = ctx.ast();
     const outer_first = ast.firstToken(outer);
     const outer_last = ast.lastToken(outer);
