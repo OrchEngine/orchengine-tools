@@ -24,7 +24,7 @@ pub fn runOnce(self: *const MaxFileImports, ctx: *LinterContext) void {
     var count: u32 = 0;
     var first_node: ?zlint.Semantic.Ast.Node.Index = null;
     for (ctx.semantic.modules.imports.items) |entry| {
-        if (entry.kind != .file) continue;
+        if (!isFileSpecifier(entry.specifier)) continue;
         count += 1;
         if (first_node == null) first_node = entry.node;
     }
@@ -35,6 +35,12 @@ pub fn runOnce(self: *const MaxFileImports, ctx: *LinterContext) void {
         .{ count, self.max_imports },
         .{ctx.spanN(node)},
     ));
+}
+
+/// Zig treats an `@import` operand as a file path only when it ends in `.zig`
+/// or `.zon`; anything else, dotted or not, names a module.
+fn isFileSpecifier(specifier: []const u8) bool {
+    return mem.endsWith(u8, specifier, ".zig") or mem.endsWith(u8, specifier, ".zon");
 }
 
 pub fn rule(self: *MaxFileImports) Rule {
@@ -182,5 +188,21 @@ test MaxFileImports {
         try t.expect(labels.len == 1);
         const first_import = mem.find(u8, source, "@import(\"a.zig\")").?;
         try t.expectEqual(first_import, @as(usize, labels[0].span.start));
+    }
+
+    // Only `.zig` and `.zon` specifiers are files. A dotted module name, such
+    // as one registered with `addImport("my.module", ...)`, is a module.
+    {
+        const source =
+            \\const a = @import("my.module");
+            \\const b = @import("vendor.dep.v2");
+            \\const c = @import("a.zig");
+            \\const d = @import("data.zon");
+            \\
+        ;
+        var at = MaxFileImports{ .max_imports = 2 };
+        try support.expectPass(t.allocator, at.rule(), source);
+        var under = MaxFileImports{ .max_imports = 1 };
+        try support.expectOneMessage(t.allocator, under.rule(), source, "file has 2 local imports (max 1)");
     }
 }
