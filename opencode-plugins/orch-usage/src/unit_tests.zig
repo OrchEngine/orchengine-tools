@@ -25,6 +25,14 @@ test {
     _ = @import("provider_google_agy.zig");
     _ = @import("provider_opencode_go.zig");
     _ = @import("review_time.zig");
+    _ = @import("opencode_review_db.zig");
+    _ = @import("review_data.zig");
+    _ = @import("review_types.zig");
+    _ = @import("review_load_test.zig");
+    _ = @import("review_report_test.zig");
+    _ = @import("review_shell.zig");
+    _ = @import("review_format.zig");
+    _ = @import("review_experiments.zig");
 }
 
 test "every source file with tests is imported by the test root" {
