@@ -8,7 +8,9 @@ const review_activity = @import("review_activity.zig");
 const review_data = @import("review_data.zig");
 const review_experiments = @import("review_experiments.zig");
 const review_exploration = @import("review_exploration.zig");
+const review_headlines = @import("review_headlines.zig");
 const review_metrics = @import("review_metrics.zig");
+const review_render_cost = @import("review_render_cost.zig");
 const review_time = @import("review_time.zig");
 const review_types = @import("review_types.zig");
 
@@ -104,6 +106,8 @@ fn totalsOf(arena: Allocator, sessions: []const review_types.SessionMetrics, tim
     totals.active_text = try review_time.formatDuration(arena, totals.active_ms);
     totals.idle_text = try review_time.formatDuration(arena, totals.idle_ms);
     totals.list_text = try review_time.formatMoney(arena, totals.list_usd);
+    totals.tokens_text = try review_headlines.tokensText(arena, totals.tokens);
+    totals.rates_text = try review_headlines.ratesText(arena, totals);
     return totals;
 }
 
@@ -195,6 +199,7 @@ pub fn build(arena: Allocator, inputs: Inputs) Allocator.Error!review_types.Revi
         .unlabeled_sessions = rollup.unlabeled,
         .done = inputs.done,
     };
+    report.categories_text = try review_render_cost.categoriesText(arena, report);
     report.experiments = try review_experiments.suggest(arena, report);
     return report;
 }

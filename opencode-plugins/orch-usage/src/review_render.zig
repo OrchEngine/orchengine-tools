@@ -4,8 +4,8 @@ const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const Io = std.Io;
-const review_experiments = @import("review_experiments.zig");
 const review_format = @import("review_format.zig");
+const review_headlines = @import("review_headlines.zig");
 const review_render_cost = @import("review_render_cost.zig");
 const review_time = @import("review_time.zig");
 const review_types = @import("review_types.zig");
@@ -61,11 +61,6 @@ fn ratio(numerator: anytype, denominator: anytype) f64 {
     return @as(f64, @floatFromInt(numerator)) / @as(f64, @floatFromInt(denominator));
 }
 
-/// JavaScript `Math.round(value * scale) / scale`, printed as a number.
-fn rounded(value: f64, scale: f64) f64 {
-    return review_time.jsRound(value * scale) / scale;
-}
-
 fn totalsSection(arena: Allocator, w: *Io.Writer, report: review_types.ReviewReport) Error!void {
     const totals = report.totals;
     const elapsed = @max(1, @min(report.to_ms, report.generated_at_ms) - report.from_ms);
@@ -84,17 +79,9 @@ fn totalsSection(arena: Allocator, w: *Io.Writer, report: review_types.ReviewRep
     });
     try w.print("- Failures: **{d}** tool errors · **{d}** command failures\n", .{ totals.failed_tool_calls, totals.failed_commands });
     try w.print("- List-price value: **{s}** (subscription billed separately)\n", .{totals.list_text});
-    try w.print("- {d:.1} steps/prompt · {d:.1} tool calls/step · {s} reasoning\n", .{
-        ratio(totals.steps, totals.user_turns),
-        ratio(totals.tool_calls, totals.steps),
-        try review_time.formatPercent(arena, review_experiments.reasoningShare(totals)),
-    });
-    const tokens = totals.tokens;
-    try w.print("- Tokens: {d}M input · {d}K output · {d}M cache read\n", .{
-        rounded(@as(f64, @floatFromInt(tokens.input)) / 1_000_000, 100),
-        rounded(@as(f64, @floatFromInt(tokens.output + tokens.reasoning)) / 1_000, 1),
-        rounded(@as(f64, @floatFromInt(tokens.cache_read)) / 1_000_000, 10),
-    });
+    // Snapshots saved before these texts existed have them empty.
+    try w.print("- {s}\n", .{if (totals.rates_text.len > 0) totals.rates_text else try review_headlines.ratesText(arena, totals)});
+    try w.print("- Tokens: {s}\n", .{if (totals.tokens_text.len > 0) totals.tokens_text else try review_headlines.tokensText(arena, totals.tokens)});
     if (totals.unpriced_steps > 0) try w.print("- ⚠ {d} steps used models without pricing; their cost is excluded.\n", .{totals.unpriced_steps});
     try w.writeByte('\n');
 }

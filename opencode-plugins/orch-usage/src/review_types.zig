@@ -148,6 +148,10 @@ pub const Totals = struct {
     active_text: []const u8 = "",
     idle_text: []const u8 = "",
     list_text: []const u8 = "",
+    /// `13.04M input · 3075K output · 454.8M cache read`.
+    tokens_text: []const u8 = "",
+    /// `17.0 steps/prompt · 1.3 tool calls/step · 49% reasoning`.
+    rates_text: []const u8 = "",
 };
 
 pub const ModelMetrics = struct {
@@ -243,6 +247,9 @@ pub const ReviewReport = struct {
     generated_at_ms: i64,
     quota: []const QuotaLine = &.{},
     totals: Totals = .{},
+    /// `Understanding 66% · Writing 2% · Fix+verify 2% · Planning 12% · Other 18%`
+    /// (share of list value); "" when nothing was attributed.
+    categories_text: []const u8 = "",
     sessions: []const SessionMetrics = &.{},
     models: []const ModelMetrics = &.{},
     activities: []const ActivityMetrics = &.{},

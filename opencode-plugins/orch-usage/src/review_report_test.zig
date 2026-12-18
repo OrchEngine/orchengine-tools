@@ -300,3 +300,26 @@ test "DeepSeek peak pricing is twice off-peak" {
     try std.testing.expectApproxEqAbs(@as(f64, 1.2), peak, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 0.6), off_peak, 1e-9);
 }
+
+test "headline texts are stored in the report and match the Markdown" {
+    const scope = try Scope.init("headlines.db");
+    defer scope.deinit();
+    var fx = &scope.fixture;
+    try fx.session(.{ .id = "ses_h", .title = "H" });
+    try fx.user("u1", "ses_h", 1, t0);
+    try fx.assistant(.{ .id = "a1", .session = "ses_h", .seq = 2, .at = t0 + 1_000, .completed = t0 + 5_000, .tokens = .{ .input = 2_500_000, .output = 3_000, .cache_read = 12_300_000 } });
+    const report = try scope.report(t0 - 1_000, t0 + 100 * minute);
+    try std.testing.expectEqualStrings("2.5M input · 3K output · 12.3M cache read", report.totals.tokens_text);
+    try std.testing.expectEqualStrings("1.0 steps/prompt · 0.0 tool calls/step · 0% reasoning", report.totals.rates_text);
+    try std.testing.expect(mem.startsWith(u8, report.categories_text, "Understanding "));
+    const rendered = try renderAll(scope.arena(), report);
+    try std.testing.expect(mem.find(u8, rendered.markdown, "- Tokens: 2.5M input · 3K output · 12.3M cache read") != null);
+    try std.testing.expect(mem.find(u8, rendered.markdown, report.categories_text) != null);
+    // A snapshot from before the texts existed still renders them.
+    var old = report;
+    old.totals.tokens_text = "";
+    old.totals.rates_text = "";
+    old.categories_text = "";
+    const legacy = try renderAll(scope.arena(), old);
+    try std.testing.expectEqualStrings(rendered.markdown, legacy.markdown);
+}

@@ -32,17 +32,28 @@ fn percent(arena: Allocator, value: f64) Allocator.Error![]const u8 {
     return review_time.formatPercent(arena, value);
 }
 
-pub fn activity(arena: Allocator, w: *Io.Writer, report: Report) Error!void {
+/// `Understanding 66% · Writing 2% · Fix+verify 2% · Planning 12% · Other 18%`
+/// (share of list value), or "" when no activity was attributed.
+pub fn categoriesText(arena: Allocator, report: Report) Allocator.Error![]const u8 {
+    var active = false;
+    for (report.activities) |item| active = active or item.steps > 0;
+    if (!active) return "";
     const understanding = share(report, .exploration) + share(report, .analysis);
     const other = share(report, .interaction) + share(report, .other);
-    try w.writeAll("## Where the tokens went\n\n");
-    try w.print("**Understanding {s} · Writing {s} · Fix+verify {s} · Planning {s} · Other {s}**\n\n", .{
+    return arena.print("Understanding {s} · Writing {s} · Fix+verify {s} · Planning {s} · Other {s}", .{
         try percent(arena, understanding),
         try percent(arena, share(report, .writing)),
         try percent(arena, share(report, .fixing) + share(report, .verification)),
         try percent(arena, share(report, .planning)),
         try percent(arena, other),
     });
+}
+
+pub fn activity(arena: Allocator, w: *Io.Writer, report: Report) Error!void {
+    try w.writeAll("## Where the tokens went\n\n");
+    // Snapshots saved before `categories_text` existed have it empty.
+    const categories = if (report.categories_text.len > 0) report.categories_text else try categoriesText(arena, report);
+    try w.print("**{s}**\n\n", .{categories});
     try w.writeAll("| Activity | Steps | Tool calls | List $ | Share | Input | Cache read | Output |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
     for (report.activities) |item| {
         try w.print("| {s} | {s} | {d} | {s} | {s} | {s} | {s} | {s} |\n", .{
