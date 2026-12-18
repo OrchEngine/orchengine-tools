@@ -37,6 +37,7 @@ test {
     _ = @import("review_args.zig");
     _ = @import("review_quota.zig");
     _ = @import("review_cli.zig");
+    _ = @import("review_cli_test.zig");
     _ = @import("review_history_test.zig");
 }
 

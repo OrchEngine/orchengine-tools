@@ -12,12 +12,15 @@ pub const Context = struct {
     env: *const std.process.Environ.Map,
     now_ms: i64,
     out: *Io.Writer,
+    /// Print nothing to stderr (tests).
+    quiet: bool = false,
 };
 
 pub const UsageError = error{UsageShown};
 
 /// Print a message to stderr (progress and errors never mix into stdout).
 pub fn warn(ctx: Context, comptime fmt: []const u8, args: anytype) void {
+    if (ctx.quiet) return;
     var buffer: [2048]u8 = undefined;
     var writer = Io.File.stderr().writer(ctx.io, &buffer);
     writer.interface.print(fmt, args) catch return;

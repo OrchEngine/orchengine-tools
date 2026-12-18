@@ -55,7 +55,7 @@ pub const usage =
 
 /// Run `orch-usage review <argv...>`; exits with status 1 after printing the problem.
 pub fn run(ctx: Context, argv: []const []const u8) !void {
-    runInner(ctx, argv) catch |err| {
+    execute(ctx, argv) catch |err| {
         if (err != error.UsageShown) warn(ctx, "error: {s}\n", .{describe(err)});
         ctx.out.flush() catch |flush_err| warn(ctx, "error: {s}\n", .{@errorName(flush_err)});
         std.process.exit(1);
@@ -85,7 +85,8 @@ fn describe(err: anyerror) []const u8 {
     };
 }
 
-fn runInner(ctx: Context, argv: []const []const u8) !void {
+/// `run` without the process exit: the errors are returned (tests use this).
+pub fn execute(ctx: Context, argv: []const []const u8) !void {
     const args = try review_args.parse(ctx.arena, argv);
     if (args.help) return ctx.out.writeAll(usage);
     const command = args.command();

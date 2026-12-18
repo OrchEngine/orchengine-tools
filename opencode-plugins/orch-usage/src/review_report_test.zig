@@ -3,6 +3,7 @@
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
+const pricing = @import("pricing.zig");
 const review_render = @import("review_render.zig");
 const review_render_text = @import("review_render_text.zig");
 const review_testing = @import("review_testing.zig");
@@ -287,4 +288,15 @@ test "free-model calls render in markdown and text" {
     const rendered = try renderAll(scope.arena(), report);
     try std.testing.expect(mem.find(u8, rendered.markdown, "Free-model calls: **1**") != null);
     try std.testing.expect(mem.find(u8, rendered.text, "Free-model calls: 1 (50% of steps)") != null);
+}
+
+test "DeepSeek peak pricing is twice off-peak" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const table = try pricing.PriceTable.loadLeaky(arena_state.allocator());
+    const usage: @import("types.zig").Tokens = .{ .output = 1_000_000 };
+    const peak = pricing.apiCostUsd(&table, "opencode-go", "deepseek-v4.1-flash", usage, 1794276000000).?;
+    const off_peak = pricing.apiCostUsd(&table, "opencode-go", "deepseek-v4.1-flash", usage, 1794312000000).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 1.2), peak, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.6), off_peak, 1e-9);
 }
