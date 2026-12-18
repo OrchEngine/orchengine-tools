@@ -73,6 +73,18 @@ pub fn send(arena: Allocator, client: *std.http.Client, request: Request) SendEr
         if (std.ascii.eqlIgnoreCase(header.name, "retry-after")) retry_after = try arena.dupe(u8, header.value);
     }
 
+    const body = readBody(arena, &response) catch |err| {
+        // A non-2xx reply is judged by its status and headers (a 429's
+        // Retry-After), never by its body, so a body that is too large or
+        // cannot be decoded is dropped instead of hiding the status.
+        if (err == error.OutOfMemory or (status >= 200 and status < 300)) return err;
+        return .{ .status = status, .body = "", .retry_after = retry_after };
+    };
+    return .{ .status = status, .body = body, .retry_after = retry_after };
+}
+
+/// The reply body, decompressed, up to `max_body_bytes`.
+fn readBody(arena: Allocator, response: *std.http.Client.Response) SendError![]const u8 {
     const buffer = try arena.alloc(u8, max_body_bytes);
     var body: Io.Writer = .fixed(buffer);
     const decompress_buffer: []u8 = switch (response.head.content_encoding) {
@@ -90,7 +102,7 @@ pub fn send(arena: Allocator, client: *std.http.Client, request: Request) SendEr
         error.WriteFailed => return error.TooLarge,
         else => return error.Network,
     };
-    return .{ .status = status, .body = body.buffered(), .retry_after = retry_after };
+    return body.buffered();
 }
 
 fn mapError(err: anyerror) SendError {
@@ -118,6 +130,8 @@ fn parseHttpDate(text: []const u8) ?i64 {
     const day = std.fmt.parseInt(i64, parts.next() orelse return null, 10) catch return null;
     const month_name = parts.next() orelse return null;
     const year = std.fmt.parseInt(i64, parts.next() orelse return null, 10) catch return null;
+    // Bounded so the arithmetic below cannot overflow; no real delay is past year 9999.
+    if (year < 1970 or year > 9999) return null;
     const clock = parts.next() orelse return null;
     const zone = parts.next() orelse return null;
     if (!mem.eql(u8, zone, "GMT") or parts.next() != null) return null;
@@ -129,7 +143,7 @@ fn parseHttpDate(text: []const u8) ?i64 {
     const hour = std.fmt.parseInt(i64, fields.next() orelse return null, 10) catch return null;
     const minute = std.fmt.parseInt(i64, fields.next() orelse return null, 10) catch return null;
     const second = std.fmt.parseInt(i64, fields.next() orelse return null, 10) catch return null;
-    if (day < 1 or day > 31 or hour > 23 or minute > 59 or second > 60) return null;
+    if (day < 1 or day > 31 or hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 60) return null;
     const days = rows.daysFromCivil(year, month, day);
     return ((days * 24 + hour) * 60 + minute) * 60_000 + second * 1000;
 }
@@ -429,4 +443,90 @@ test "checkedInt rejects what an i64 cannot hold" {
     try std.testing.expectEqual(@as(?i64, null), checkedInt(9.3e18));
     try std.testing.expectEqual(@as(?i64, null), checkedInt(std.math.nan(f64)));
     try std.testing.expectEqual(@as(?i64, null), checkedInt(std.math.inf(f64)));
+}
+
+test "a Retry-After date with a huge year is ignored instead of overflowing" {
+    const now: i64 = 1_796_995_200_000;
+    try std.testing.expectEqual(@as(?i64, null), parseRetryAfter("Fri, 11 Dec 9223372036854775 13:25:00 GMT", now));
+    try std.testing.expectEqual(@as(?i64, null), parseRetryAfter("Fri, 11 Dec 10000 13:25:00 GMT", now));
+    try std.testing.expectEqual(@as(?i64, null), parseRetryAfter("Fri, 11 Dec 1969 13:25:00 GMT", now));
+    try std.testing.expectEqual(@as(?i64, null), parseRetryAfter("Fri, 11 Dec 2026 -1:25:00 GMT", now));
+    // The far end of the range is a large but harmless delay (the caller bounds it).
+    try std.testing.expect(parseRetryAfter("Fri, 11 Dec 9999 13:25:00 GMT", now).? > 0);
+}
+
+/// A one-reply HTTP server on localhost: reads the request head, writes `head`
+/// and `body` as they are, closes. `finish` joins it.
+const Stub = struct {
+    server: Io.net.Server,
+    thread: std.Thread,
+    url: []const u8,
+
+    fn start(arena: Allocator, head: []const u8, body: []const u8) !*Stub {
+        const stub = try arena.create(Stub);
+        const address = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        stub.server = try address.listen(std.testing.io, .{});
+        stub.url = try arena.print("http://127.0.0.1:{d}/usage", .{stub.server.socket.address.getPort()});
+        stub.thread = try std.Thread.spawn(.{}, serveOnce, .{ &stub.server, head, body });
+        return stub;
+    }
+
+    fn finish(stub: *Stub) void {
+        stub.thread.join();
+        stub.server.deinit(std.testing.io);
+    }
+};
+
+fn serveOnce(server: *Io.net.Server, head: []const u8, body: []const u8) void {
+    const io = std.testing.io;
+    const stream = server.accept(io) catch return;
+    defer stream.close(io);
+    var in_buf: [4096]u8 = undefined;
+    var reader = stream.reader(io, &in_buf);
+    while (true) {
+        const line = reader.interface.takeDelimiterInclusive('\n') catch return;
+        if (line.len <= 2) break;
+    }
+    var out_buf: [4096]u8 = undefined;
+    var writer = stream.writer(io, &out_buf);
+    writer.interface.writeAll(head) catch return;
+    writer.interface.writeAll(body) catch return;
+    writer.interface.flush() catch return;
+}
+
+fn fetchStub(arena: Allocator, head: []const u8, body: []const u8) !SendError!Reply {
+    const stub = try Stub.start(arena, head, body);
+    defer stub.finish();
+    var client: std.http.Client = .{ .allocator = std.heap.smp_allocator, .io = std.testing.io };
+    defer client.deinit();
+    return send(arena, &client, .{ .url = stub.url });
+}
+
+test "a 429 whose body is too large or undecodable still carries its status and Retry-After" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const huge = try arena.alloc(u8, max_body_bytes + 50_000);
+    @memset(huge, 'x');
+    const oversized_head = try arena.print("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 90\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{huge.len});
+    const big = try fetchStub(arena, oversized_head, huge);
+    const big_reply = try big;
+    try std.testing.expectEqual(@as(u16, 429), big_reply.status);
+    try std.testing.expectEqualStrings("90", big_reply.retry_after.?);
+    try std.testing.expectEqual(@as(usize, 0), big_reply.body.len);
+    const limited = try failureOutcome(arena, "Anthropic", big_reply, 0);
+    try std.testing.expectEqual(@as(?i64, 90_000), limited.rate_limited.delay_ms);
+
+    const garbled = try fetchStub(arena, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Encoding: gzip\r\nContent-Length: 13\r\nConnection: close\r\n\r\n", "not gzip data");
+    const garbled_reply = try garbled;
+    try std.testing.expectEqual(@as(u16, 429), garbled_reply.status);
+    try std.testing.expectEqualStrings("30", garbled_reply.retry_after.?);
+    try std.testing.expect((try failureOutcome(arena, "Anthropic", garbled_reply, 0)) == .rate_limited);
+
+    // Any other non-2xx keeps its status too, but a success with a bad body is still an error.
+    const server_error_head = try arena.print("HTTP/1.1 500 Internal Server Error\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{huge.len});
+    try std.testing.expectEqual(@as(u16, 500), (try fetchStub(arena, server_error_head, huge) catch unreachable).status);
+    const ok_head = try arena.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{huge.len});
+    try std.testing.expectError(error.TooLarge, try fetchStub(arena, ok_head, huge));
 }

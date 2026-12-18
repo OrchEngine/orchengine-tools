@@ -140,22 +140,40 @@ fn runQuota(arena: Allocator, io: Io, env: *const std.process.Environ.Map, optio
     else
         try opencode_db.readCredentials(arena, io, try paths.opencodeDb(arena, env));
 
-    // The same file keeps rate-limit cooldowns; without it quota checks still work.
+    // The same file keeps the polling state (attempts, cooldowns, last good rows).
+    // Without a usable one no provider is asked: each reports why in the snapshot.
     const history_path: ?[]const u8 = paths.historyDb(arena, env) catch |err| blk: {
         std.log.warn("history database path unavailable: {t}", .{err});
         break :blk null;
     };
     const snapshot = try providers.fetchAll(arena, io, env, creds, now_ms, options.provider, history_path);
-    if (options.record) {
-        const readings = try history.readingsFromSnapshot(arena, snapshot);
-        try history.record(arena, io, history_path orelse return error.HistoryPathUnavailable, readings);
-    }
+    if (options.record) recordSnapshot(arena, io, history_path, snapshot);
     if (options.json) {
         try std.json.Stringify.value(snapshot, .{}, out);
         try out.writeByte('\n');
     } else {
         try text.snapshot(out, snapshot);
     }
+}
+
+/// Append the snapshot's readings to the history. A failure only warns on
+/// stderr: the snapshot is still printed and the command still exits 0, because
+/// the JS plugin (`plugin/binary.js`) rejects any non-zero exit and drops stdout,
+/// which would lose quota rows that were already fetched (and that the polling
+/// limits already counted). A broken history shows up as the providers' own
+/// "history database unavailable" failures.
+fn recordSnapshot(arena: Allocator, io: Io, history_path: ?[]const u8, snapshot: types.Snapshot) void {
+    const db_path = history_path orelse {
+        std.log.warn("quota readings not recorded: history database path unavailable", .{});
+        return;
+    };
+    const readings = history.readingsFromSnapshot(arena, snapshot) catch |err| {
+        std.log.warn("quota readings not recorded: {t}", .{err});
+        return;
+    };
+    history.record(arena, io, db_path, readings) catch |err| {
+        std.log.warn("quota readings not recorded: {t}", .{err});
+    };
 }
 
 fn runIntegrations(options: Options, out: *Io.Writer) !void {
@@ -204,4 +222,29 @@ fn readStdinCredentials(arena: Allocator, io: Io) ![]types.Credential {
 
 test "parse quota options" {
     _ = Options{ .command = .quota, .json = true };
+}
+
+const sample_snapshot: types.Snapshot = .{ .generated_at_ms = 5, .providers = &.{.{
+    .id = "anthropic",
+    .name = "Claude",
+    .ok = true,
+    .rows = &.{.{ .id = "anthropic.c.weekly", .provider_id = "anthropic", .credential_id = "c", .label = "Weekly", .percent_remaining = 40, .value_text = "40% left" }},
+}} };
+
+test "a history that cannot be written does not stop the snapshot being printed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
+
+    // A directory where the database should be, and no path at all: warn, return.
+    recordSnapshot(arena, std.testing.io, dir, sample_snapshot);
+    recordSnapshot(arena, std.testing.io, null, sample_snapshot);
+
+    // A working path records.
+    const db_path = try Io.Dir.path.join(arena, &.{ dir, "history.sqlite" });
+    recordSnapshot(arena, std.testing.io, db_path, sample_snapshot);
+    try std.testing.expectEqual(@as(usize, 1), (try history.load(arena, std.testing.io, db_path, 0)).len);
 }

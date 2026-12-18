@@ -65,12 +65,19 @@ any terminal  ------------------------------------------>  orch-usage (Zig)  <- 
 appends one `Reading` per percent row to the history database (equal to the
 row's latest stored reading → skipped). Rows of a provider with `ok = false` are
 recorded too (a multi-login provider fails when one login does, yet the other
-logins' rows are good); `stale` rows are never recorded.
+logins' rows are good); `stale` rows are never recorded. A failure to record
+(corrupt, locked or unwritable history) only warns on stderr: the snapshot is
+still printed and the command exits 0, because the JS plugin treats any
+non-zero exit as a failed run and drops stdout, which would lose quota rows
+that were already fetched.
 
 ## Paths
 
 - OpenCode database: `$XDG_DATA_HOME/opencode/opencode.db` (default `~/.local/share`).
 - History: `$XDG_STATE_HOME/orch-usage/history.sqlite` (default `~/.local/state`).
+  The tool creates the file with mode 0600 and a directory it has to create
+  with 0700 (an existing directory is never changed; an existing database file
+  and its `-wal`/`-shm` are tightened to 0600).
 - Plan prices: embedded `src/data/plans.json`, overridable by
   `$XDG_CONFIG_HOME/orch-usage/plans.json`. Shape:
   `{"plans": {"<provider_id>": {"<plan>": USD}}, "providers": {"<provider_id>": USD}, "pools": {"<provider_id>[.<pool>]": USD},
@@ -122,31 +129,63 @@ Only the providers in use: `openai` (ChatGPT plans, one row set per login),
 `opencode-go`. Reference implementations: `opencode-plugins/opencode-quota/src/providers/*.ts`
 and `src/lib/*.ts`.
 
-### Rate limits: cooldown and last-good rows
+### Polling limits: attempts, cooldown and last-good rows
 
-The binary is stateless, but the server plugin samples every few minutes, so a
-provider that answers 429 would be hit again and again. The history database
-therefore also holds `provider_state(source_key, retry_after_ms, strikes,
-last_ok_ms, last_rows_json)`, one row per fetch unit (`<provider_id>.<credential
-key | account key>`, never a secret; `strikes` counts consecutive rate limits
-and is the one column beyond the four first sketched).
+The binary is stateless, but the server plugin samples every few minutes and
+several processes (timer, manual refresh, CLI) may run at once, so polling is
+limited by state in the history database: `provider_state(source_key,
+retry_after_ms, strikes, last_ok_ms, last_rows_json, last_attempt_ms)`, one row
+per fetch unit (`<provider_id>.<credential key | account key>`, never a secret;
+`strikes` counts consecutive rate limits). Existing databases gain
+`last_attempt_ms` in place (no data lost, `user_version` unchanged).
 
-- Every success stores the unit's rows as JSON and clears the cooldown.
+The rule: a provider is never asked more than once per its minimum spacing
+(Claude 5 minutes per login, the others 1 minute), whatever happened to the
+earlier request, and a 429 is always respected.
+
+- **Claim before the request.** One `BEGIN IMMEDIATE` transaction reads every
+  unit's state, decides and stores `last_attempt_ms = now` for the units that
+  may be polled, then commits and closes. A second process runs its claim after
+  the first committed and sees the attempt, so only one polls. The database is
+  never open during a network request.
+- **Spacing runs from the last attempt**, not the last success: a crash, 401,
+  5xx, timeout or any other failure still counts. The last contact is the later of
+  `last_attempt_ms` and `last_ok_ms` (a database from before attempts were
+  stored only has the latter). A unit inside its spacing makes no request.
+- A unit inside its spacing or cooldown shows its last good rows with
+  `Row.stale = true` and `detail_text` "cached 2m ago" (spacing) or "cached 12m
+  ago · rate limited, retry in 8m" (cooldown), and its provider stays `ok = true`.
+  With no cache, or one that does not parse, it is `ok = false`: "Claude checked
+  2m ago, next check in 3m" (spacing), or "Claude is rate limiting quota checks,
+  retry in 8m" (cooldown). After fixing a bad login a wait of up to the spacing
+  is therefore normal (a failed attempt counts).
 - A 429, or a 503 with `Retry-After`, sets `retry_after_ms`: the `Retry-After`
-  delay (seconds or HTTP date, kept within 1 s..24 h) or, without one, 5, 10,
-  20, 40 then 60 minutes for each consecutive rate limit. A success resets it.
-- A unit still in cooldown makes no request. It returns its last good rows
-  with `Row.stale = true` and `detail_text` "cached 12m ago · rate limited,
-  retry in 8m", and its provider stays `ok = true`; with no cache it is
-  `ok = false` ("Claude is rate limiting quota checks, retry in 8m").
+  delay (seconds or HTTP date, kept within 1 s..24 h; a date past year 9999 is
+  ignored) or, without one, 5, 10, 20, 40 then 60 minutes for each consecutive
+  rate limit. The wait is never shorter than the provider's spacing, so a short
+  `Retry-After` cannot make Claude pollable inside 5 minutes. A 429 whose body
+  is too large or cannot be decoded still counts: status and headers are kept.
+- **Save merges.** After the requests, one transaction merges each answer with
+  the row as it is then: rows and `last_ok_ms` only move forward; a success
+  clears the cooldown only if no newer attempt was claimed since; a 429 is added
+  on top of the current row (more strikes, the longer cooldown, rows kept). A
+  slower, older request never erases a newer cooldown.
+- **Clock moved backwards** (a stored time is later than now): the stored times
+  move back together, so the waits left stay as long as they were. No free poll,
+  and no lock-out until the old time comes round again; a cooldown is also cut to
+  at most 24 h from now.
 - `stale` rows are display-only: `--record` skips them, so a cached value never
   makes a fake flat interval in the history.
-- Minimum fetch spacing, from `last_ok_ms`: Claude at least 5 minutes between
-  requests per login, the other providers 1 minute. Inside it the unit makes no
-  request and returns its last good rows, `stale`, with "cached 2m ago" (no new
-  success, no strike). A manual refresh therefore gets cached rows.
-- If the database cannot be opened, quota checks run without cooldown or
-  spacing; it never fails the command.
+- **No state, no polling.** If the history path is unknown, or the database
+  cannot be opened or written (locked, permissions, disk full), no provider is
+  asked: each unit fails with "Claude not checked: history database unavailable
+  (<reason>)". Nothing is moved or deleted for such errors.
+- **Corrupt database.** A file SQLite positively reports as corrupt or not a
+  database (`SQLITE_CORRUPT`, `SQLITE_NOTADB`) is moved aside, with its `-wal`
+  and `-shm`, to `history.sqlite.corrupt-<ms>` (a name no earlier backup has;
+  never deleted or overwritten), a warning goes to stderr and a fresh database
+  is created. The polling memory is lost with it, so the next check is not
+  spaced once.
 
 ## Server plugin (`plugin/`)
 
@@ -167,7 +206,7 @@ next timed sample stale (stale rows are never recorded) and lose the reading. A 
 the row's latest stored one is skipped, so recording more often never adds duplicate points.
 
 A timer (default 10 min, `ORCH_USAGE_INTERVAL_MS`) runs `refresh`; the binary
-also enforces a per-provider minimum spacing (Anthropic 5 min). `/quota` and `/allowance` slash
+also enforces a per-provider minimum spacing (Anthropic 5 min, see above). `/quota` and `/allowance` slash
 commands post the text output into the session (works in every client). The
 TUI part is optional and only draws RPC results.
 

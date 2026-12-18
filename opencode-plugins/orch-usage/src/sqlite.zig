@@ -19,6 +19,9 @@ pub const Error = error{
     Constraint,
     /// The SQL did not compile (wrong table, column or syntax).
     Prepare,
+    /// SQLite positively reports the file as not a database or as damaged
+    /// (`SQLITE_NOTADB`, `SQLITE_CORRUPT`). Not a lock, permission or disk problem.
+    Corrupt,
     /// Any other SQLite failure; `Db.message` has the text.
     Sqlite,
     OutOfMemory,
@@ -195,6 +198,7 @@ fn fromCode(rc: c_int) Error {
         c.SQLITE_BUSY, c.SQLITE_LOCKED => error.Busy,
         c.SQLITE_CANTOPEN => error.CannotOpen,
         c.SQLITE_CONSTRAINT => error.Constraint,
+        c.SQLITE_CORRUPT, c.SQLITE_NOTADB => error.Corrupt,
         c.SQLITE_NOMEM => error.OutOfMemory,
         else => error.Sqlite,
     };

@@ -8,6 +8,7 @@ test {
     _ = @import("paths.zig");
     _ = @import("opencode_db.zig");
     _ = @import("history.zig");
+    _ = @import("history_file.zig");
     _ = @import("pricing.zig");
     _ = @import("allowance_plans.zig");
     _ = @import("allowance_series.zig");

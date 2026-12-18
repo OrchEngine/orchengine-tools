@@ -16,6 +16,7 @@ const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const Io = std.Io;
+const history_file = @import("history_file.zig");
 const rows_mod = @import("rows.zig");
 const sqlite = @import("sqlite.zig");
 const types = @import("types.zig");
@@ -25,7 +26,7 @@ pub const schema_version: i64 = 1;
 pub const Error = error{
     /// The database was written by a newer orch-usage.
     UnsupportedSchemaVersion,
-} || sqlite.Error || Allocator.Error || Io.Dir.CreateDirPathError;
+} || sqlite.Error || Allocator.Error || history_file.Error;
 
 const schema_sql =
     \\CREATE TABLE IF NOT EXISTS readings (
@@ -48,7 +49,8 @@ const schema_sql =
     \\  retry_after_ms INTEGER,
     \\  strikes INTEGER NOT NULL DEFAULT 0,
     \\  last_ok_ms INTEGER,
-    \\  last_rows_json TEXT
+    \\  last_rows_json TEXT,
+    \\  last_attempt_ms INTEGER
     \\);
 ;
 
@@ -87,9 +89,47 @@ pub fn readingsFromSnapshot(arena: Allocator, snapshot: types.Snapshot) Allocato
 /// once. Does nothing (and creates nothing) for an empty slice.
 pub fn record(arena: Allocator, io: Io, db_path: []const u8, readings: []const types.Reading) Error!void {
     if (readings.len == 0) return;
+    recordOnce(arena, io, db_path, readings) catch |err| switch (err) {
+        error.Corrupt => {
+            try repair(arena, io, db_path);
+            try recordOnce(arena, io, db_path, readings);
+        },
+        else => return err,
+    };
+}
+
+fn recordOnce(arena: Allocator, io: Io, db_path: []const u8, readings: []const types.Reading) Error!void {
     var db = try openForWrite(arena, io, db_path);
     defer db.deinit();
     _ = try insertAll(&db, readings);
+}
+
+/// Call after an operation failed with `error.Corrupt`: when the database is
+/// still corrupt, move it (and its WAL companions) aside, so the next open
+/// makes a fresh one, and warn on stderr. Nothing is moved when the file now
+/// opens and passes `PRAGMA quick_check` (another process rebuilt it first).
+/// Never deletes. Other failures (locked, permissions, disk full) propagate
+/// and move nothing.
+pub fn repair(arena: Allocator, io: Io, db_path: []const u8) Error!void {
+    if (try stillCorrupt(arena, io, db_path)) {
+        const backup = try history_file.quarantine(arena, io, db_path, Io.Clock.real.now(io).toMilliseconds());
+        std.log.warn("history database was corrupt; moved it to {s} and started a new one", .{backup});
+    }
+}
+
+fn stillCorrupt(arena: Allocator, io: Io, db_path: []const u8) Error!bool {
+    var db = openForWrite(arena, io, db_path) catch |err| switch (err) {
+        error.Corrupt => return true,
+        else => return err,
+    };
+    defer db.deinit();
+    var check = try db.prepare("PRAGMA quick_check(1)");
+    defer check.deinit();
+    const has_row = check.step() catch |err| switch (err) {
+        error.Corrupt => return true,
+        else => return err,
+    };
+    return !has_row or !mem.eql(u8, check.columnText(0) orelse "", "ok");
 }
 
 /// Readings with `t_ms >= since_ms`, ordered by row, then login, then time.
@@ -369,7 +409,7 @@ fn daysFromCivil(year: i64, month: i64, day: i64) i64 {
 // --- database --------------------------------------------------------------
 
 pub fn openForWrite(arena: Allocator, io: Io, db_path: []const u8) Error!sqlite.Db {
-    if (Io.Dir.path.dirname(db_path)) |dir| try Io.Dir.cwd().createDirPath(io, dir);
+    try history_file.prepare(arena, io, db_path);
     var db = try sqlite.Db.open(try arena.dupeSentinel(u8, db_path, 0), .read_write_create);
     errdefer db.deinit();
     try db.exec("PRAGMA journal_mode=WAL");
@@ -393,6 +433,10 @@ fn ensureSchema(db: *sqlite.Db) Error!void {
     try db.exec(schema_sql);
     // Version-1 files made before account names were stored gain the column in place.
     if (!try hasAccountColumn(db)) try db.exec("ALTER TABLE readings ADD COLUMN account TEXT NOT NULL DEFAULT ''");
+    // Likewise a `provider_state` made before polls were counted gains `last_attempt_ms`.
+    if (!try hasColumn(db, "PRAGMA table_info(provider_state)", "last_attempt_ms")) {
+        try db.exec("ALTER TABLE provider_state ADD COLUMN last_attempt_ms INTEGER");
+    }
     if (current < schema_version) try db.exec("PRAGMA user_version = 1");
     try db.commit();
     try purgeStoredEmails(db);
@@ -445,10 +489,15 @@ fn purgeStoredEmails(db: *sqlite.Db) Error!void {
 }
 
 fn hasAccountColumn(db: *sqlite.Db) Error!bool {
-    var stmt = try db.prepare("PRAGMA table_info(readings)");
+    return hasColumn(db, "PRAGMA table_info(readings)", "account");
+}
+
+/// Whether a `PRAGMA table_info(...)` listing has a column called `name`.
+fn hasColumn(db: *sqlite.Db, table_info_sql: [:0]const u8, name: []const u8) Error!bool {
+    var stmt = try db.prepare(table_info_sql);
     defer stmt.deinit();
     while (try stmt.step()) {
-        if (mem.eql(u8, stmt.columnText(1) orelse "", "account")) return true;
+        if (mem.eql(u8, stmt.columnText(1) orelse "", name)) return true;
     }
     return false;
 }
@@ -1014,4 +1063,52 @@ test "a provider with one failed login still records its good rows; stale rows a
     try std.testing.expectEqual(@as(usize, 2), readings.len);
     try std.testing.expectEqualStrings("openai.a.weekly", readings[0].row_id);
     try std.testing.expectEqualStrings("anthropic.c.five_hour", readings[1].row_id);
+}
+
+test "the history database and its WAL files are private to the user" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(arena, io, &tmp, "state/orch-usage/history.sqlite");
+    const one = [_]types.Reading{.{ .t_ms = 1, .row_id = "r", .provider_id = "p", .percent_remaining = 10 }};
+
+    var db = try openForWrite(arena, io, path);
+    defer db.deinit();
+    _ = try insertAll(&db, &one);
+    // While the connection is open the -wal and -shm files exist.
+    for ([_][]const u8{ "", "-wal", "-shm" }) |suffix| {
+        const stat = try Io.Dir.cwd().statFile(io, try arena.print("{s}{s}", .{ path, suffix }), .{});
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    }
+    const dir_stat = try Io.Dir.cwd().statFile(io, Io.Dir.path.dirname(path).?, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), dir_stat.permissions.toMode() & 0o777);
+}
+
+test "record on a corrupt database moves it aside and records into a fresh one" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(arena, io, &tmp, "h.sqlite");
+    const garbage = "definitely not a sqlite database, only text that is longer than a database header would be, padded out";
+    try tmp.dir.writeFile(io, .{ .sub_path = "h.sqlite", .data = garbage });
+
+    const one = [_]types.Reading{.{ .t_ms = 1, .row_id = "r", .provider_id = "p", .percent_remaining = 10 }};
+    try record(arena, io, path, &one);
+    try std.testing.expectEqual(@as(usize, 1), (try load(arena, io, path, 0)).len);
+
+    var found = false;
+    var dir = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+    defer dir.close(io);
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| {
+        if (!mem.startsWith(u8, entry.name, "h.sqlite.corrupt-")) continue;
+        found = mem.eql(u8, try dir.readFileAlloc(io, entry.name, arena, .limited(4096)), garbage);
+    }
+    try std.testing.expect(found);
 }

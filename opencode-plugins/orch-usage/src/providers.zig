@@ -12,9 +12,11 @@
 //! A provider with several logins reports `ok = false` when any login failed,
 //! but still returns the rows of the logins that worked.
 //!
-//! Rate limits are remembered (`provider_state.zig`): a unit that was answered
-//! 429 is not asked again until its cooldown ends and meanwhile shows its last
-//! good rows, marked `stale`.
+//! Polling is remembered (`provider_state.zig`) and claimed before any request
+//! is sent: a unit is not asked again within its provider's minimum spacing
+//! (counted from the last attempt, whatever came of it), nor before a 429
+//! cooldown ends, and meanwhile shows its last good rows, marked `stale`.
+//! Without usable stored state nothing is polled.
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
@@ -89,15 +91,17 @@ const Unit = struct {
     /// Names this unit in `provider_state`: provider plus login or account.
     /// Holds no secret.
     key: []const u8,
-    /// What `provider_state` held before this run.
+    /// What `provider_state` held when this run claimed the unit (for a unit
+    /// to be polled, with this run's attempt time).
     state: provider_state.State = .{},
     arena_state: std.heap.ArenaAllocator,
     finished: std.atomic.Value(bool) = .init(false),
     outcome: rows_mod.Outcome = .{ .failure = "no answer" },
     timed_out: bool = false,
-    /// The outcome is stored rows or a cooldown message, no request was made,
-    /// and the stored state stays as it was (no new success, no strike).
-    served_cache: bool = false,
+    /// No request is made for this unit: its outcome is stored rows, a
+    /// cooldown or spacing message, or a report that state is unusable, and
+    /// nothing is stored for it afterwards (no new success, no strike).
+    not_polled: bool = false,
     /// A token this unit read itself (Claude Code's credentials file), for
     /// scrubbing error text. Lives in `arena_state`.
     secret: ?[]const u8 = null,
@@ -109,13 +113,14 @@ const Unit = struct {
 /// locates Claude Code's credentials file (`CLAUDE_CONFIG_DIR`, `HOME`).
 /// A failing provider becomes `ok = false` with `error_text`; it never fails the call.
 /// Everything returned lives in `arena`.
-/// `history_db` is the history database path, where rate-limit cooldowns and
-/// last-good rows are kept; null, or a database that cannot be used, means
-/// no cooldown (never an error).
+/// `history_db` is the history database path, where each attempt, rate-limit
+/// cooldown and last-good rows are kept. Without it, or when it cannot be
+/// used, no provider is asked: each unit reports why (a polling limit that
+/// cannot be remembered cannot be kept).
 pub fn fetchAll(arena: Allocator, io: Io, env: *const std.process.Environ.Map, creds: []const types.Credential, now_ms: i64, only: ?[]const u8, history_db: ?[]const u8) !types.Snapshot {
     const units = try buildUnits(arena, io, env, creds, only);
     defer for (units) |*unit| unit.arena_state.deinit();
-    startCooldowns(arena, io, history_db, units, now_ms);
+    try claimAttempts(arena, io, history_db, units, now_ms);
     // One client for the whole call: its connection pool and CA bundle are
     // thread safe, so the concurrent units share one TLS setup. Its allocator
     // must be thread safe too: `smp_allocator` is, and the caller's arena is
@@ -224,62 +229,85 @@ fn dispatch(arena: Allocator, client: *std.http.Client, source: Source, now_ms: 
     };
 }
 
-/// Load each unit's stored state and, for units still in cooldown or whose last
-/// success is younger than the provider's minimum spacing, set their outcome
-/// now (cached rows or a "retry in" failure) and mark them finished so
-/// `runUnit` makes no request. An unusable database means no cooldowns and no spacing.
-fn startCooldowns(arena: Allocator, io: Io, history_db: ?[]const u8, units: []Unit, now_ms: i64) void {
-    const db_path = history_db orelse return;
+/// Claim every unit's attempt in one transaction (`provider_state.claim`) before
+/// anything is sent. A unit still in cooldown, or asked less than its
+/// provider's minimum spacing ago, gets its outcome now (cached rows, or a
+/// "retry in" / "next check in" failure) and is marked finished so `runUnit`
+/// makes no request. If the state cannot be read or stored (no path, locked,
+/// permissions, disk full) every unit fails with that reason and none is
+/// polled: a polling limit that cannot be remembered cannot be kept.
+fn claimAttempts(arena: Allocator, io: Io, history_db: ?[]const u8, units: []Unit, now_ms: i64) Allocator.Error!void {
     if (units.len == 0) return;
-    const keys = arena.alloc([]const u8, units.len) catch return;
-    for (units, keys) |unit, *key| key.* = unit.key;
-    const states = provider_state.load(arena, io, db_path, keys) catch |err| {
-        std.log.warn("provider cooldowns unavailable: {t}", .{err});
-        return;
+    const db_path = history_db orelse return refuseAll(units, "no history database path");
+    const requests = try arena.alloc(provider_state.ClaimRequest, units.len);
+    for (units, requests) |unit, *request| request.* = .{ .key = unit.key, .spacing_ms = unit.provider.minSpacingMs() };
+    const claims = provider_state.claim(arena, io, db_path, requests, now_ms) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            std.log.warn("provider polling state unavailable: {t}", .{err});
+            return refuseAll(units, @errorName(err));
+        },
     };
-    for (units, states) |*unit, state| {
-        unit.state = state;
+    for (units, claims) |*unit, claimed| {
+        unit.state = claimed.state;
         const unit_arena = unit.arena_state.allocator();
-        if (state.cooling(now_ms)) {
-            unit.outcome = provider_state.cooldownOutcome(unit_arena, unit.provider.name(), state, now_ms) catch continue;
-        } else {
-            // A fresh enough success is served again instead of asking the provider.
-            const cached = provider_state.spacingOutcome(unit_arena, state, unit.provider.minSpacingMs(), now_ms) catch continue;
-            unit.outcome = cached orelse continue;
-        }
-        unit.served_cache = true;
+        unit.outcome = switch (claimed.decision) {
+            .poll => continue,
+            .cooling => try provider_state.cooldownOutcome(unit_arena, unit.provider.name(), claimed.state, now_ms),
+            .spaced => try provider_state.spacedOutcome(unit_arena, unit.provider.name(), claimed.state, unit.provider.minSpacingMs(), now_ms),
+        };
+        unit.not_polled = true;
         unit.finished.store(true, .release);
     }
 }
 
-/// After the run: turn a 429 into its cooldown outcome, and store each unit's
-/// new state (good rows, or a longer cooldown). Units that were skipped for a
-/// cooldown, timed out or failed otherwise keep their stored state.
-fn settle(arena: Allocator, io: Io, history_db: ?[]const u8, units: []Unit, now_ms: i64) Allocator.Error!void {
-    var updates: std.ArrayList(provider_state.Update) = .empty;
+/// Fail every unit without a request because the polling state is unusable.
+fn refuseAll(units: []Unit, reason: []const u8) void {
     for (units) |*unit| {
-        if (unit.timed_out or unit.served_cache or unit.state.cooling(now_ms)) continue;
         const unit_arena = unit.arena_state.allocator();
-        switch (unit.outcome) {
-            .rows => |found| {
-                const json = try provider_state.rowsToJson(unit_arena, found);
-                try updates.append(arena, .{ .key = unit.key, .state = provider_state.succeeded(try arena.dupe(u8, json), now_ms) });
-            },
-            .rate_limited => |limit| {
-                const next = provider_state.rateLimited(unit.state, limit.delay_ms, now_ms);
-                unit.outcome = if (history_db != null)
-                    try provider_state.cooldownOutcome(unit_arena, unit.provider.name(), next, now_ms)
-                else
-                    .{ .failure = try unit_arena.print("{s} is rate limiting quota checks, try again later", .{unit.provider.name()}) };
-                try updates.append(arena, .{ .key = unit.key, .state = next });
-            },
-            else => {},
-        }
+        unit.outcome = .{ .failure = unit_arena.print("{s} not checked: history database unavailable ({s})", .{ unit.provider.name(), reason }) catch "not checked: history database unavailable" };
+        unit.not_polled = true;
+        unit.finished.store(true, .release);
     }
-    const db_path = history_db orelse return;
-    provider_state.save(arena, io, db_path, updates.items) catch |err| {
-        std.log.warn("provider cooldowns not saved: {t}", .{err});
-    };
+}
+
+/// After the run: store each polled unit's answer, merged with what the
+/// database holds by then (`provider_state.commit`), and turn a 429 into its
+/// cooldown outcome. Failures and timeouts store nothing here: their attempt
+/// was claimed before the request.
+fn settle(arena: Allocator, io: Io, history_db: ?[]const u8, units: []Unit, now_ms: i64) Allocator.Error!void {
+    var settlements: std.ArrayList(provider_state.Settlement) = .empty;
+    var owners: std.ArrayList(*Unit) = .empty;
+    for (units) |*unit| {
+        if (unit.timed_out or unit.not_polled) continue;
+        const unit_arena = unit.arena_state.allocator();
+        const answer: provider_state.Answer = switch (unit.outcome) {
+            .rows => |found| .{ .rows_json = try provider_state.rowsToJson(unit_arena, found) },
+            .rate_limited => |limit| .{ .rate_limited = .{ .server_delay_ms = limit.delay_ms, .min_wait_ms = unit.provider.minSpacingMs() } },
+            else => continue,
+        };
+        try settlements.append(arena, .{ .key = unit.key, .attempt_ms = now_ms, .answer = answer });
+        try owners.append(arena, unit);
+    }
+    if (settlements.items.len == 0) return;
+
+    const stored = if (history_db) |db_path|
+        provider_state.commit(arena, io, db_path, now_ms, settlements.items) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => blk: {
+                std.log.warn("provider polling state not saved: {t}", .{err});
+                break :blk null;
+            },
+        }
+    else
+        null;
+    for (owners.items, settlements.items, 0..) |unit, settlement, index| {
+        if (settlement.answer != .rate_limited) continue;
+        const limit = settlement.answer.rate_limited;
+        // If the cooldown could not be stored, still report the one this answer asks for.
+        const state = if (stored) |states| states[index] else provider_state.rateLimited(unit.state, limit.server_delay_ms, limit.min_wait_ms, now_ms);
+        unit.outcome = try provider_state.cooldownOutcome(unit.arena_state.allocator(), unit.provider.name(), state, now_ms);
+    }
 }
 
 const Event = union(enum) { unit: void, deadline: void };
@@ -512,6 +540,12 @@ fn credential(arena: Allocator, id: []const u8, integration_id: []const u8, labe
     };
 }
 
+/// A history database path inside `tmp` (nothing is created yet).
+fn historyPath(arena: Allocator, tmp: *testing.TmpDir) ![]const u8 {
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    return Io.Dir.path.join(arena, &.{ dir, "history.sqlite" });
+}
+
 test "no credentials gives an empty snapshot without network" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -536,7 +570,10 @@ test "logins that cannot be queried become scrubbed provider errors, no network"
     };
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
-    const snapshot = try fetchAll(arena, testing.io, &env, &creds, 1_766_000_000_000, "openai", null);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const history_db = try historyPath(arena, &tmp);
+    const snapshot = try fetchAll(arena, testing.io, &env, &creds, 1_766_000_000_000, "openai", history_db);
     try testing.expectEqual(@as(usize, 1), snapshot.providers.len);
     const result = snapshot.providers[0];
     try testing.expectEqualStrings("openai", result.id);
@@ -546,7 +583,7 @@ test "logins that cannot be queried become scrubbed provider errors, no network"
     try testing.expectEqualStrings("openai.con_bbbbbbbb.status", result.rows[0].id);
     try testing.expectEqualStrings("con_bbbbbbbb", result.rows[0].credential_id.?);
 
-    const anthropic_snapshot = try fetchAll(arena, testing.io, &env, &creds, 1_766_000_000_000, "anthropic", null);
+    const anthropic_snapshot = try fetchAll(arena, testing.io, &env, &creds, 1_766_000_000_000, "anthropic", history_db);
     try testing.expectEqual(@as(usize, 1), anthropic_snapshot.providers.len);
     try testing.expectEqualStrings(http.login_expired_text, anthropic_snapshot.providers[0].error_text.?);
 }
@@ -708,9 +745,10 @@ test "claude agent credential reads Claude Code's file located by CLAUDE_CONFIG_
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
     try env.put("CLAUDE_CONFIG_DIR", try tmp.dir.realPathFileAlloc(testing.io, ".", arena));
+    const history_db = try Io.Dir.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(testing.io, ".", arena), "state", "history.sqlite" });
 
     const creds = [_]types.Credential{try credential(arena, "agent-1", "claude-agent", "", true, "{\"type\":\"external\",\"methodID\":\"claude\"}")};
-    const snapshot = try fetchAll(arena, testing.io, &env, &creds, 1_766_000_000_000, "anthropic", null);
+    const snapshot = try fetchAll(arena, testing.io, &env, &creds, 1_766_000_000_000, "anthropic", history_db);
     try testing.expectEqual(@as(usize, 1), snapshot.providers.len);
     try testing.expect(!snapshot.providers[0].ok);
     try testing.expectEqualStrings("login expired — open Claude Code to refresh it", snapshot.providers[0].error_text.?);
@@ -719,7 +757,7 @@ test "claude agent credential reads Claude Code's file located by CLAUDE_CONFIG_
     var empty_env = std.process.Environ.Map.init(testing.allocator);
     defer empty_env.deinit();
     try empty_env.put("CLAUDE_CONFIG_DIR", "/nonexistent-orch-usage-test");
-    const none = try fetchAll(arena, testing.io, &empty_env, &.{}, 1_766_000_000_000, "anthropic", null);
+    const none = try fetchAll(arena, testing.io, &empty_env, &.{}, 1_766_000_000_000, "anthropic", history_db);
     try testing.expectEqual(@as(usize, 0), none.providers.len);
 }
 
@@ -761,7 +799,7 @@ test "a unit in cooldown makes no request and shows its cached rows, stale" {
     const good = [_]types.Row{.{ .id = "anthropic.c1.five_hour", .provider_id = "anthropic", .credential_id = "c1", .label = "5h", .window = .five_hour, .percent_remaining = 64, .value_text = "64% left" }};
     const minute = std.time.ms_per_min;
     const now: i64 = 1_766_000_000_000;
-    const stored = provider_state.rateLimited(provider_state.succeeded(try provider_state.rowsToJson(arena, &good), now - 12 * minute), null, now - 2 * minute);
+    const stored = provider_state.rateLimited(provider_state.succeeded(try provider_state.rowsToJson(arena, &good), now - 12 * minute), null, 0, now - 2 * minute);
     try provider_state.save(arena, testing.io, db_path, &.{.{ .key = "anthropic.c1", .state = stored }});
 
     var env = std.process.Environ.Map.init(testing.allocator);
@@ -782,7 +820,7 @@ test "a unit in cooldown makes no request and shows its cached rows, stale" {
     try testing.expectEqual(@as(u32, 1), after[0].strikes);
 }
 
-test "a cooldown with no cache is a failure; an unusable database means no cooldown" {
+test "a cooldown with no cache is a failure; an unusable database means no polling" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -791,7 +829,7 @@ test "a cooldown with no cache is a failure; an unusable database means no coold
     const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     const db_path = try Io.Dir.path.join(arena, &.{ dir, "history.sqlite" });
     const now: i64 = 1_766_000_000_000;
-    try provider_state.save(arena, testing.io, db_path, &.{.{ .key = "anthropic.c1", .state = provider_state.rateLimited(.{}, null, now) }});
+    try provider_state.save(arena, testing.io, db_path, &.{.{ .key = "anthropic.c1", .state = provider_state.rateLimited(.{}, null, 0, now) }});
 
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
@@ -800,11 +838,14 @@ test "a cooldown with no cache is a failure; an unusable database means no coold
     try testing.expect(!snapshot.providers[0].ok);
     try testing.expectEqualStrings("Claude is rate limiting quota checks, retry in 5m", snapshot.providers[0].error_text.?);
 
-    // A path that is a directory cannot be opened as a database: checks go on
-    // without cooldown (this expired login fails on its own, offline).
-    const expired = [_]types.Credential{try credential(arena, "c1", "anthropic", "", true, "{\"type\":\"oauth\",\"access\":\"tok-expired\",\"expires\":5}")};
-    const broken = try fetchAll(arena, testing.io, &env, &expired, now, "anthropic", dir);
-    try testing.expectEqualStrings(http.login_expired_text, broken.providers[0].error_text.?);
+    // A path that is a directory cannot be opened as a database: nothing is
+    // polled (a valid token would have hit the real API), each unit says why.
+    const broken = try fetchAll(arena, testing.io, &env, &creds, now, "anthropic", dir);
+    try testing.expect(!broken.providers[0].ok);
+    try testing.expectEqualStrings("Claude not checked: history database unavailable (CannotOpen)", broken.providers[0].error_text.?);
+    // No history path at all is the same.
+    const unpathed = try fetchAll(arena, testing.io, &env, &creds, now, "anthropic", null);
+    try testing.expectEqualStrings("Claude not checked: history database unavailable (no history database path)", unpathed.providers[0].error_text.?);
 }
 
 test "settle turns a 429 into a cooldown, serves the cache and escalates; a success clears it" {
@@ -866,15 +907,19 @@ test "settle turns a 429 into a cooldown, serves the cache and escalates; a succ
     try testing.expectEqual(@as(u32, 0), stored.strikes);
 }
 
-test "without a database a 429 is a plain failure" {
+test "a 429 that cannot be stored still reports its cooldown" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A directory cannot be opened as a database.
+    const unusable = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     var unit = newUnit(.anthropic, .{ .claude = .{ .credential = null, .file_path = null } }, "Claude", "anthropic.c1");
     defer unit.arena_state.deinit();
-    unit.outcome = .{ .rate_limited = .{} };
-    try settle(arena, testing.io, null, (&unit)[0..1], 1000);
-    try testing.expectEqualStrings("Claude is rate limiting quota checks, try again later", unit.outcome.failure);
+    unit.outcome = .{ .rate_limited = .{ .delay_ms = 20 * std.time.ms_per_min } };
+    try settle(arena, testing.io, unusable, (&unit)[0..1], 1000);
+    try testing.expectEqualStrings("Claude is rate limiting quota checks, retry in 20m", unit.outcome.failure);
 }
 
 test "minimum fetch spacing: Claude 5 minutes, the others 1 minute" {
@@ -918,4 +963,98 @@ test "a recent success is served stale without a request or a strike; an older o
     const fetched = try fetchAll(arena, testing.io, &env, &creds, now, "openai", db_path);
     try testing.expect(!fetched.providers[0].ok);
     try testing.expectEqualStrings(http.login_expired_text, fetched.providers[0].error_text.?);
+}
+
+test "a failed poll counts towards the spacing: the next call within it makes no request" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try historyPath(arena, &tmp);
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    const minute = std.time.ms_per_min;
+    const now: i64 = 1_766_000_000_000;
+    // An expired login fails on its own without any request; it stands in for a
+    // 401, a 5xx or a timeout: an attempt with no success.
+    const expired = [_]types.Credential{try credential(arena, "c1", "anthropic", "", true, "{\"type\":\"oauth\",\"access\":\"tok-expired\",\"expires\":5}")};
+
+    const first = try fetchAll(arena, testing.io, &env, &expired, now, "anthropic", db_path);
+    try testing.expectEqualStrings(http.login_expired_text, first.providers[0].error_text.?);
+    // No cache: the user is told when the next check comes, not left to a retry.
+    const second = try fetchAll(arena, testing.io, &env, &expired, now + minute, "anthropic", db_path);
+    try testing.expect(!second.providers[0].ok);
+    try testing.expectEqualStrings("Claude checked 1m ago, next check in 4m", second.providers[0].error_text.?);
+    const third = try fetchAll(arena, testing.io, &env, &expired, now + 5 * minute, "anthropic", db_path);
+    try testing.expectEqualStrings(http.login_expired_text, third.providers[0].error_text.?);
+
+    // With cached rows from an earlier success, they are shown, stale.
+    const good = [_]types.Row{.{ .id = "anthropic.c1.weekly", .provider_id = "anthropic", .credential_id = "c1", .label = "Weekly", .percent_remaining = 40, .value_text = "40% left" }};
+    try provider_state.save(arena, testing.io, db_path, &.{.{ .key = "anthropic.c1", .state = .{
+        .last_ok_ms = now - 20 * minute,
+        .last_rows_json = try provider_state.rowsToJson(arena, &good),
+        .last_attempt_ms = now - 20 * minute,
+    } }});
+    const polled = try fetchAll(arena, testing.io, &env, &expired, now, "anthropic", db_path);
+    try testing.expectEqualStrings(http.login_expired_text, polled.providers[0].error_text.?);
+    const served = try fetchAll(arena, testing.io, &env, &expired, now + minute, "anthropic", db_path);
+    try testing.expect(served.providers[0].ok);
+    try testing.expect(served.providers[0].rows[0].stale);
+    try testing.expectEqualStrings("cached 21m ago", served.providers[0].rows[0].detail_text);
+}
+
+test "a poll that timed out is remembered as an attempt, with no success" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try historyPath(arena, &tmp);
+    const now: i64 = 1_766_000_000_000;
+
+    var unit = newUnit(.anthropic, .{ .claude = .{ .credential = null, .file_path = null } }, "Claude", "anthropic.c1");
+    defer unit.arena_state.deinit();
+    try claimAttempts(arena, testing.io, db_path, (&unit)[0..1], now);
+    try testing.expect(!unit.not_polled);
+    // The request hung and was cancelled at the deadline.
+    unit.timed_out = true;
+    try settle(arena, testing.io, db_path, (&unit)[0..1], now);
+
+    const stored = (try provider_state.load(arena, testing.io, db_path, &.{"anthropic.c1"}))[0];
+    try testing.expectEqual(@as(?i64, now), stored.last_attempt_ms);
+    try testing.expectEqual(@as(?i64, null), stored.last_ok_ms);
+    var again = newUnit(.anthropic, .{ .claude = .{ .credential = null, .file_path = null } }, "Claude", "anthropic.c1");
+    defer again.arena_state.deinit();
+    try claimAttempts(arena, testing.io, db_path, (&again)[0..1], now + 2 * std.time.ms_per_min);
+    try testing.expect(again.not_polled);
+    try testing.expectEqualStrings("Claude checked 2m ago, next check in 3m", again.outcome.failure);
+}
+
+test "a Retry-After shorter than Claude's spacing still waits the full 5 minutes" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try historyPath(arena, &tmp);
+    const now: i64 = 1_766_000_000_000;
+
+    var unit = newUnit(.anthropic, .{ .claude = .{ .credential = null, .file_path = null } }, "Claude", "anthropic.c1");
+    defer unit.arena_state.deinit();
+    try claimAttempts(arena, testing.io, db_path, (&unit)[0..1], now);
+    unit.outcome = .{ .rate_limited = .{ .delay_ms = 10_000 } };
+    try settle(arena, testing.io, db_path, (&unit)[0..1], now);
+    try testing.expectEqualStrings("Claude is rate limiting quota checks, retry in 5m", unit.outcome.failure);
+    const stored = (try provider_state.load(arena, testing.io, db_path, &.{"anthropic.c1"}))[0];
+    try testing.expectEqual(@as(?i64, now + 5 * std.time.ms_per_min), stored.retry_after_ms);
+
+    // The others only wait their own minute.
+    var other = newUnit(.openai, .{ .login = .{ .id = "x", .integration_id = "openai" } }, "x", "openai.x");
+    defer other.arena_state.deinit();
+    try claimAttempts(arena, testing.io, db_path, (&other)[0..1], now);
+    other.outcome = .{ .rate_limited = .{ .delay_ms = 10_000 } };
+    try settle(arena, testing.io, db_path, (&other)[0..1], now);
+    const quick = (try provider_state.load(arena, testing.io, db_path, &.{"openai.x"}))[0];
+    try testing.expectEqual(@as(?i64, now + std.time.ms_per_min), quick.retry_after_ms);
 }
