@@ -47,16 +47,31 @@ pub const Scope = struct {
 const antigravity_pools = [_][]const u8{ "gemini", "claude_gpt" };
 const anthropic_pools = [_][]const u8{"weekly_fable"};
 
-/// The subscription pool a message burns from, by its provider and model.
+const antigravity_providers = [_][]const u8{ "antigravity", "antigravity-acp", "opencode-agy-auth", "google-agy" };
+const anthropic_providers = [_][]const u8{ "anthropic", "claude-agent", "claude-code" };
+const openai_providers = [_][]const u8{ "openai", "codex", "chatgpt" };
+
+fn isOneOf(provider_id: []const u8, names: []const []const u8) bool {
+    for (names) |name| {
+        if (eql(provider_id, name)) return true;
+    }
+    return false;
+}
+
+/// The subscription pool a message burns from, by its provider and model. `claude-agent` and
+/// `claude-code` are the Claude subscription (models `opus`, `sonnet`, `haiku`, `fable`), so they
+/// burn the Anthropic quota; `antigravity-acp` is Antigravity. A Fable model additionally burns
+/// the Fable-only pool, named here; the general pool sees every message of the provider.
 pub fn poolOfModel(provider_id: []const u8, model_id: []const u8) Route {
-    if (eql(provider_id, "antigravity") or eql(provider_id, "opencode-agy-auth") or eql(provider_id, "google-agy")) {
+    if (isOneOf(provider_id, &antigravity_providers)) {
         const pool = if (mem.startsWith(u8, model_id, "gemini")) "gemini" else "claude_gpt";
         return .{ .provider_id = "google-agy", .pool = pool };
     }
     if (eql(provider_id, "github-copilot")) return .{ .provider_id = "copilot", .pool = "" };
-    if (eql(provider_id, "codex") or eql(provider_id, "chatgpt")) return .{ .provider_id = "openai", .pool = "" };
-    if (eql(provider_id, "anthropic") and mem.find(u8, model_id, "fable") != null) {
-        return .{ .provider_id = provider_id, .pool = "weekly_fable" };
+    if (isOneOf(provider_id, &openai_providers)) return .{ .provider_id = "openai", .pool = "" };
+    if (isOneOf(provider_id, &anthropic_providers)) {
+        const pool = if (mem.find(u8, model_id, "fable") != null) "weekly_fable" else "";
+        return .{ .provider_id = "anthropic", .pool = pool };
     }
     return .{ .provider_id = provider_id, .pool = "" };
 }
@@ -145,4 +160,20 @@ test "antigravity models route by pool and unknown providers pass through" {
     try std.testing.expectEqualStrings("copilot", poolOfModel("github-copilot", "gpt-5").provider_id);
     try std.testing.expectEqualStrings("openai", poolOfModel("codex", "gpt-5").provider_id);
     try std.testing.expectEqualStrings("weekly_fable", poolOfModel("anthropic", "claude-fable-5-2").pool);
+}
+
+test "Claude and Antigravity client providers route to their quota providers" {
+    const sonnet = poolOfModel("claude-agent", "sonnet");
+    try std.testing.expectEqualStrings("anthropic", sonnet.provider_id);
+    try std.testing.expectEqualStrings("", sonnet.pool);
+    try std.testing.expectEqualStrings("anthropic", poolOfModel("claude-code", "opus").provider_id);
+    try std.testing.expectEqualStrings("anthropic", poolOfModel("claude-agent", "haiku").provider_id);
+    // The bare alias and the full id both reach the Fable-only pool.
+    try std.testing.expectEqualStrings("weekly_fable", poolOfModel("claude-agent", "fable").pool);
+    try std.testing.expectEqualStrings("weekly_fable", poolOfModel("anthropic", "claude-fable-5-2").pool);
+    const acp = poolOfModel("antigravity-acp", "gemini-4-hydrogen");
+    try std.testing.expectEqualStrings("google-agy", acp.provider_id);
+    try std.testing.expectEqualStrings("gemini", acp.pool);
+    try std.testing.expectEqualStrings("claude_gpt", poolOfModel("antigravity-acp", "claude-sonnet-5-5").pool);
+    try std.testing.expectEqualStrings("openrouter", poolOfModel("openrouter", "x:free").provider_id);
 }

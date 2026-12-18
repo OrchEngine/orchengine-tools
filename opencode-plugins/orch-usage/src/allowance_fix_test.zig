@@ -228,3 +228,36 @@ test "the provider filter limits the report" {
     try std.testing.expectEqual(@as(usize, 1), report.pools.len);
     try std.testing.expectEqualStrings("anthropic", report.pools[0].id);
 }
+
+test "claude-agent messages burn the Anthropic pools through the login's credential id" {
+    var arena = arenaFor();
+    defer arena.deinit();
+    const general: t.Opts = .{ .provider = "anthropic", .row = "anthropic.cred1.weekly", .login = "cred1", .window = .weekly };
+    const fable: t.Opts = .{ .provider = "anthropic", .row = "anthropic.weekly_fable.cred1", .login = "cred1", .pool = "weekly_fable", .window = .weekly };
+    const readings = [_]types.Reading{
+        t.reading(t0, 100, general), t.reading(t0 + hour, 99, general),
+        t.reading(t0, 100, fable),   t.reading(t0 + hour, 90, fable),
+    };
+    const messages = [_]route.PricedMessage{
+        t.withLogin(t.message(t0 + 60_000, "claude-agent", "fable", 2), "cred1"),
+        // Another login's message must not count.
+        t.withLogin(t.message(t0 + 90_000, "claude-agent", "sonnet", 50), "other"),
+    };
+    const report = try t.run(arena.allocator(), &readings, &messages, t.default_plans);
+    try std.testing.expectEqual(@as(u32, 1), t.totalSamples(t.poolNamed(report, "anthropic").?));
+    try std.testing.expectEqual(@as(u32, 1), t.totalSamples(t.poolNamed(report, "anthropic.weekly_fable").?));
+}
+
+test "antigravity-acp messages burn the Antigravity pool of their model" {
+    var arena = arenaFor();
+    defer arena.deinit();
+    const opts: t.Opts = .{ .provider = "google-agy", .row = "google-agy.gemini.weekly", .pool = "gemini", .window = .weekly };
+    const readings = [_]types.Reading{ t.reading(t0, 100, opts), t.reading(t0 + hour, 99, opts) };
+    const messages = [_]route.PricedMessage{
+        t.message(t0 + 60_000, "antigravity-acp", "gemini-4-hydrogen", 2),
+        t.message(t0 + 90_000, "antigravity-acp", "claude-sonnet-5-5", 40),
+    };
+    const report = try t.run(arena.allocator(), &readings, &messages, t.default_plans);
+    try std.testing.expectEqual(@as(usize, 1), report.pools[0].models.len);
+    try std.testing.expectEqualStrings("gemini-4-hydrogen", report.pools[0].models[0].model_id);
+}
