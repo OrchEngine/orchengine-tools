@@ -96,7 +96,7 @@ pub fn accountsFromCredentials(arena: Allocator, creds: []const types.Credential
             if (containsText(seen.items, dedupe_key)) continue;
             try seen.append(arena, dedupe_key);
 
-            const expires: ?i64 = if (http.credentialNum(cred.value, "expires")) |e| @intFromFloat(e) else null;
+            const expires: ?i64 = if (http.credentialNum(cred.value, "expires")) |e| http.checkedInt(e) else null;
             try accounts.append(arena, .{
                 .key = try rows_mod.credentialKey(arena, cred.id),
                 .credential_id = cred.id,
@@ -202,7 +202,7 @@ pub fn fetchAccount(arena: Allocator, client: *std.http.Client, account: Account
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failure = http.sendFailureText(err) },
     };
-    if (!reply.ok()) return .{ .failure = try http.failureText(arena, provider_name, reply.status) };
+    if (!reply.ok()) return http.failureOutcome(arena, provider_name, reply, now_ms);
 
     const context: rows_mod.RowContext = .{
         .id_prefix = provider_id,
@@ -513,4 +513,16 @@ test "expired and unusable accounts make no request" {
     try testing.expect(mem.find(u8, (try fetchAccount(arena, &client, cli, test_now_ms)).failure, "agy") != null);
     const no_project: Account = .{ .key = "c", .credential_id = "c", .label = null, .access = "tok", .expires_ms = null, .project_id = null, .is_cli = false };
     try testing.expectEqualStrings("Antigravity login has no project id", (try fetchAccount(arena, &client, no_project, test_now_ms)).failure);
+}
+
+test "absurd expiry numbers never panic" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const creds = [_]types.Credential{
+        .{ .id = "c1", .integration_id = "google-agy", .value = (try http.parseJson(arena, "{\"type\":\"oauth\",\"access\":\"a1\",\"refresh\":\"r1|p\",\"expires\":1e300}")).? },
+    };
+    const accounts = try accountsFromCredentials(arena, &creds);
+    try testing.expectEqual(@as(?i64, null), accounts[0].expires_ms);
 }

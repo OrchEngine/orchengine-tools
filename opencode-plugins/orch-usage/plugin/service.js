@@ -12,7 +12,12 @@ import { runBinary, scrub, secretStrings } from "./binary.js";
 /** @typedef {import("./types.js").AllowanceOutput} AllowanceOutput */
 /** @typedef {import("./types.js").Credential} Credential */
 
-export const DEFAULT_INTERVAL_MS = 5 * 60_000;
+/**
+ * Ten minutes: dense enough to give the allowance estimator short intervals, sparse enough for
+ * Anthropic's quota endpoint, which rate-limits faster polling. The binary also enforces a
+ * per-provider minimum spacing, so a shorter `ORCH_USAGE_INTERVAL_MS` cannot hammer it.
+ */
+export const DEFAULT_INTERVAL_MS = 10 * 60_000;
 export const DEFAULT_QUOTA_TIMEOUT_MS = 60_000;
 export const DEFAULT_ALLOWANCE_TIMEOUT_MS = 30_000;
 const MIN_INTERVAL_MS = 1_000;
@@ -114,6 +119,10 @@ export function createUsageService(options) {
   let error = null;
   /** @type {Promise<UsageState> | undefined} */
   let inFlight;
+  /** Whether the running pass resolves logins afresh. */
+  let inFlightForced = false;
+  /** @type {Promise<UsageState> | undefined} A forced pass queued behind an unforced one. */
+  let queuedForced;
   /** @type {ReturnType<typeof setInterval> | undefined} */
   let timer;
 
@@ -160,10 +169,24 @@ export function createUsageService(options) {
    * and gets its result, so two runs never `--record` at once. `force`: resolve the logins
    * again, as a manual refresh does.
    * @param {{ force?: boolean }} [refreshOptions]
+   * @returns {Promise<UsageState>}
    */
   function refresh(refreshOptions = {}) {
+    const force = refreshOptions.force === true;
+    if (inFlight && force && !inFlightForced) {
+      // A forced refresh (new logins) must not reuse the running pass's resolved logins: queue
+      // one forced pass after it. Further forced callers join that queued pass.
+      if (!queuedForced) {
+        queuedForced = inFlight.then(/** @returns {Promise<UsageState>} */ () => {
+          queuedForced = undefined;
+          return refresh({ force: true });
+        });
+      }
+      return queuedForced;
+    }
     if (!inFlight) {
-      const run = refreshOnce(refreshOptions.force === true).then(async () => {
+      inFlightForced = force;
+      const run = refreshOnce(force).then(async () => {
         inFlight = undefined;
         const result = state();
         try {

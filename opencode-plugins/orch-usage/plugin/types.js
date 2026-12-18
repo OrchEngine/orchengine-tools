@@ -22,6 +22,7 @@
  * @property {number | null} [resets_at_ms]
  * @property {string} value_text
  * @property {string} [detail_text]
+ * @property {boolean} [stale] Last good value served during a provider cooldown (detail_text says so).
  */
 
 /**

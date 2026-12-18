@@ -23,9 +23,12 @@
 //! Row ids: `anthropic.<credential key>.<key>` (the credential key is the whole
 //! `Credential.id` made id-safe, `rows.credentialKey`; `claude-code` for the
 //! standalone file login) with `<key>` one of `five_hour`, `weekly`,
-//! `extra_usage` (Usage Credits, monthly) and `weekly_fable`. A plan without a
+//! `extra_usage` (Usage Credits, monthly), `weekly_fable`, and, when the reply
+//! has them non-null, `weekly_opus` and `weekly_sonnet`. A plan without a
 //! 5-hour limit (Ultra) or weekly limit (Enterprise) has no such row. `pool` is
-//! `weekly_fable` for the Fable-only limit and empty otherwise. The account is
+//! the model bucket (`weekly_fable`, `weekly_opus`, `weekly_sonnet`) for those
+//! rows and empty otherwise. Percentages use `utilization_precise` (and
+//! `percent_precise` in `limits`) when the reply has it, else the rounded one. The account is
 //! the login's alias, else the capitalised `subscriptionType` (`Max`); `plan` is
 //! `subscriptionType` lower-cased (`pro`, `max`), refined by `rateLimitTier`
 //! to `max_5x` / `max_20x` for Max, empty when the credential does not say.
@@ -148,7 +151,7 @@ pub fn parseCredentialsFile(text: []const u8, arena: Allocator) Allocator.Error!
             const expires = http.num(candidate, "expiresAt") orelse http.num(candidate, "expires_at");
             return .{
                 .access = access,
-                .expires_ms = if (expires) |e| @intFromFloat(e) else null,
+                .expires_ms = if (expires) |e| http.checkedInt(e) else null,
                 .subscription = http.str(candidate, "subscriptionType"),
                 .tier = http.str(candidate, "rateLimitTier"),
             };
@@ -173,6 +176,17 @@ fn readCredentialsFile(arena: Allocator, io: std.Io, path: []const u8) Allocator
     const token = try parseCredentialsFile(text, arena) orelse
         return .{ .unusable = "Claude Code credentials file has no access token" };
     return .{ .token = token };
+}
+
+/// The access token in Claude Code's credentials file for `login`, if it uses
+/// one and the file is readable. Only for the caller's scrub list.
+pub fn fileToken(arena: Allocator, io: std.Io, login: Login) ?[]const u8 {
+    const path = login.file_path orelse return null;
+    const found = readCredentialsFile(arena, io, path) catch return null;
+    return switch (found) {
+        .token => |token| token.access,
+        else => null,
+    };
 }
 
 fn subscriptionLabel(arena: Allocator, subscription: ?[]const u8) Allocator.Error!?[]const u8 {
@@ -201,7 +215,7 @@ pub fn fetchLogin(arena: Allocator, client: *std.http.Client, login: Login, now_
         token = .{
             .access = http.credentialStr(cred.value, "access") orelse
                 return .{ .failure = "login has no access token, sign in again" },
-            .expires_ms = if (http.credentialNum(cred.value, "expires")) |e| @intFromFloat(e) else null,
+            .expires_ms = if (http.credentialNum(cred.value, "expires")) |e| http.checkedInt(e) else null,
             .subscription = http.credentialStr(cred.value, "subscriptionType"),
             .tier = http.credentialStr(cred.value, "rateLimitTier"),
         };
@@ -221,7 +235,7 @@ pub fn fetchLogin(arena: Allocator, client: *std.http.Client, login: Login, now_
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failure = http.sendFailureText(err) },
     };
-    if (!reply.ok()) return .{ .failure = try http.failureText(arena, "Anthropic", reply.status) };
+    if (!reply.ok()) return http.failureOutcome(arena, "Anthropic", reply, now_ms);
 
     const key = if (login.credential) |cred| try rows_mod.credentialKey(arena, cred.id) else standalone_key;
     const alias = if (login.credential) |cred| rows_mod.aliasOf(cred.label, provider_name) else null;
@@ -246,9 +260,12 @@ const QuotaWindow = struct {
     resets_at_ms: ?i64,
 };
 
+/// `utilization_precise` carries the decimals `utilization` rounds away, so it
+/// wins when present (the allowance estimator's error is mostly that rounding).
 const used_percent_keys = [_][]const u8{
-    "utilization", "used_percentage", "usedPercentage", "used_percent",
-    "usedPercent", "percent_used",    "percentUsed",
+    "utilization_precise", "utilizationPrecise", "percent_precise", "percentPrecise",
+    "utilization",         "used_percentage",    "usedPercentage",  "used_percent",
+    "usedPercent",         "percent_used",       "percentUsed",
 };
 const nested_usage_keys = [_][]const u8{ "quota", "usage", "rate_limits", "rateLimits", "oauth_usage", "oauthUsage" };
 const reset_keys = [_][]const u8{ "resets_at", "resetsAt", "reset_at", "resetAt" };
@@ -332,7 +349,7 @@ fn extraUsagePercentRemaining(extra: std.json.Value) ?f64 {
     if (http.asObject(extra) == null) return null;
     const enabled = http.get(extra, "is_enabled") orelse return null;
     if (enabled != .bool or !enabled.bool) return null;
-    const used = http.num(extra, "utilization") orelse blk: {
+    const used = http.num(extra, "utilization_precise") orelse http.num(extra, "utilization") orelse blk: {
         const credits = http.num(extra, "used_credits") orelse return null;
         const limit = http.num(extra, "monthly_limit") orelse return null;
         if (limit <= 0) return null;
@@ -344,6 +361,10 @@ fn extraUsagePercentRemaining(extra: std.json.Value) ?f64 {
 
 /// The `weekly_scoped` limit for the Fable model in the `limits` list.
 fn fableWeekly(root: std.json.Value) ?QuotaWindow {
+    return scopedWeekly(root, "Fable");
+}
+
+fn scopedWeekly(root: std.json.Value, model_name: []const u8) ?QuotaWindow {
     const limits = http.array(root, "limits") orelse return null;
     for (limits) |limit| {
         const kind = http.str(limit, "kind") orelse continue;
@@ -351,13 +372,16 @@ fn fableWeekly(root: std.json.Value) ?QuotaWindow {
         const scope = http.get(limit, "scope") orelse continue;
         const model = http.get(scope, "model") orelse continue;
         const name = http.str(model, "display_name") orelse continue;
-        if (!mem.eql(u8, name, "Fable")) continue;
-        const percent = http.num(limit, "percent") orelse continue;
+        if (!mem.eql(u8, name, model_name)) continue;
+        const percent = http.num(limit, "percent_precise") orelse http.num(limit, "percentPrecise") orelse
+            http.num(limit, "percent") orelse continue;
         const reset = if (http.str(limit, "resets_at")) |text| rows_mod.parseIsoMs(text) else null;
         return .{ .percent_remaining = 100 - percent, .resets_at_ms = reset };
     }
     return null;
 }
+
+const ModelBucket = struct { snake: []const u8, camel: []const u8, key: []const u8, label: []const u8 };
 
 pub const ParseError = error{ InvalidJson, UnexpectedShape, OutOfMemory };
 
@@ -403,6 +427,23 @@ pub fn parseUsage(arena: Allocator, body: []const u8, context: rows_mod.RowConte
             .pool = "weekly_fable",
             .percent_remaining = w.percent_remaining,
             .resets_at_ms = w.resets_at_ms,
+        }));
+    }
+    // Model-specific weekly buckets, sent as `null` when the plan has none. A
+    // message to such a model burns this pool and the general weekly one.
+    for ([_]ModelBucket{
+        .{ .snake = "seven_day_opus", .camel = "sevenDayOpus", .key = "weekly_opus", .label = "Opus" },
+        .{ .snake = "seven_day_sonnet", .camel = "sevenDaySonnet", .key = "weekly_sonnet", .label = "Sonnet" },
+    }) |bucket| {
+        const state = readWindow(windows.root, bucket.snake, bucket.camel);
+        if (state != .window) continue;
+        try out.append(arena, try rows_mod.percentRow(arena, context, .{
+            .key = bucket.key,
+            .label = bucket.label,
+            .window = .weekly,
+            .pool = bucket.key,
+            .percent_remaining = state.window.percent_remaining,
+            .resets_at_ms = state.window.resets_at_ms,
         }));
     }
     return out.toOwnedSlice(arena);
@@ -578,4 +619,65 @@ test "logins that cannot be queried make no request" {
     try testing.expect(mem.find(u8, missing.failure, "not found") != null);
     const standalone = try fetchLogin(arena, &client, .{ .credential = null, .file_path = missing_path }, test_now_ms);
     try testing.expect(standalone == .skip);
+}
+
+test "absurd expiry numbers never panic" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const token = (try parseCredentialsFile("{\"claudeAiOauth\":{\"accessToken\":\"tok\",\"expiresAt\":1e300}}", arena)).?;
+    try testing.expectEqual(@as(?i64, null), token.expires_ms);
+}
+
+test "precise utilization wins over the rounded one, in every bucket" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const rows = try parseUsage(arena,
+        \\{"five_hour":{"utilization":35,"utilization_precise":34.62,"resets_at":"2025-12-17T20:00:00Z"},
+        \\ "seven_day":{"utilization":11,"utilization_precise":10.5,"resets_at":"2025-12-20T08:00:00Z"},
+        \\ "extra_usage":{"is_enabled":true,"utilization":3,"utilization_precise":2.25},
+        \\ "limits":[{"kind":"weekly_scoped","scope":{"model":{"display_name":"Fable"}},"percent":80,"percent_precise":79.5}]}
+    , testContext());
+    try testing.expectEqual(@as(usize, 4), rows.len);
+    try testing.expectApproxEqAbs(@as(f64, 65.38), rows[0].percent_remaining.?, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 89.5), rows[1].percent_remaining.?, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 97.75), rows[2].percent_remaining.?, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 20.5), rows[3].percent_remaining.?, 1e-9);
+    // The text still rounds for display.
+    try testing.expectEqualStrings("65% left", rows[0].value_text);
+
+    // Without a precise field the rounded one is used.
+    const plain = try parseUsage(arena, "{\"five_hour\":{\"utilization\":35},\"seven_day\":{\"utilization\":11}}", testContext());
+    try testing.expectEqual(@as(f64, 65), plain[0].percent_remaining.?);
+}
+
+test "seven_day_opus and seven_day_sonnet become their own weekly pools" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const rows = try parseUsage(arena,
+        \\{"five_hour":{"utilization":10,"resets_at":"2025-12-17T20:00:00Z"},
+        \\ "seven_day":{"utilization":20,"resets_at":"2025-12-20T08:00:00Z"},
+        \\ "seven_day_opus":{"utilization":40,"utilization_precise":39.5,"resets_at":"2025-12-20T08:00:00Z"},
+        \\ "seven_day_sonnet":{"utilization":5,"resets_at":"2025-12-20T08:00:00Z"}}
+    , testContext());
+    try testing.expectEqual(@as(usize, 4), rows.len);
+    try testing.expectEqualStrings("anthropic.k1.weekly_opus", rows[2].id);
+    try testing.expectEqualStrings("weekly_opus", rows[2].pool);
+    try testing.expectEqualStrings("Opus", rows[2].label);
+    try testing.expectEqual(types.Window.weekly, rows[2].window.?);
+    try testing.expectApproxEqAbs(@as(f64, 60.5), rows[2].percent_remaining.?, 1e-9);
+    try testing.expectEqualStrings("anthropic.k1.weekly_sonnet", rows[3].id);
+    try testing.expectEqualStrings("weekly_sonnet", rows[3].pool);
+    try testing.expectEqualStrings("Sonnet", rows[3].label);
+    // The general weekly row keeps its own pool.
+    try testing.expectEqualStrings("", rows[1].pool);
+
+    // Null buckets (today's reply for most plans) add nothing.
+    const none = try parseUsage(arena, "{\"five_hour\":{\"utilization\":10},\"seven_day\":{\"utilization\":20},\"seven_day_opus\":null,\"seven_day_sonnet\":null}", testContext());
+    try testing.expectEqual(@as(usize, 2), none.len);
 }

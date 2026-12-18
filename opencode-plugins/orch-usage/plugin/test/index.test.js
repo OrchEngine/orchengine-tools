@@ -58,9 +58,10 @@ test("setup registers the RPC, the slash commands and the report hooks; samples 
     assert.deepEqual(Object.keys(seen.commands).sort(), ["allowance", "quota"]);
     assert.deepEqual(seen.hooks.sort(), ["compaction", "context", "generate", "title"]);
 
-    // setup started the first sample; a manual refresh joins it instead of spawning a second one.
+    // setup started the first (unforced) sample; a manual refresh is forced, so it runs once
+    // more after it with freshly resolved logins, never concurrently.
     const state = await seen.handlers.refresh({});
-    assert.equal(calls().filter((call) => call.args[0] === "quota").length, 1, "one binary, one --record");
+    assert.equal(calls().filter((call) => call.args[0] === "quota").length, 2, "startup sample, then the forced one");
     assert.equal(state.snapshot.providers[0].id, "openai");
     assert.ok(seen.events.some((/** @type {any} */ e) => e.name === "changed"));
     assert.equal((await seen.handlers.snapshot({})).error, null);

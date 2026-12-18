@@ -41,8 +41,8 @@ pub const Row = struct {
     /// provider has a single shared quota.
     credential_id: ?[]const u8 = null,
     /// The quota pool inside the provider this row meters, set by the provider:
-    /// `gemini` / `claude_gpt` (Antigravity), `weekly_fable` (Anthropic's
-    /// Fable-only limit), or "" when the row meters the provider's whole quota.
+    /// `gemini` / `claude_gpt` (Antigravity), `weekly_fable`, `weekly_opus`,
+    /// `weekly_sonnet` (Anthropic's per-model weekly limits), or "" when the row meters the provider's whole quota.
     /// The allowance estimator routes messages by this, never by parsing `id`.
     pool: []const u8 = "",
     /// The subscription plan behind this row, lower-case as the provider
@@ -59,6 +59,10 @@ pub const Row = struct {
     value_text: []const u8,
     /// Ready to show: "resets in 3h 12m" (relative to `generated_at_ms`), or "".
     detail_text: []const u8 = "",
+    /// True when this is the last good reading served from the cache because
+    /// the provider is rate limiting (`detail_text` says how old it is). A
+    /// stale row is shown but never recorded as a new reading.
+    stale: bool = false,
 };
 
 pub const ProviderResult = struct {

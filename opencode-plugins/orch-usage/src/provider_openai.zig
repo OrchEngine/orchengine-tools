@@ -64,7 +64,7 @@ pub fn classify(arena: Allocator, cred: types.Credential) Allocator.Error!Login 
     const access = http.credentialStr(cred.value, "access") orelse
         return .{ .unusable = "login has no access token, sign in again" };
     const account_id = try jwtAccountId(arena, access) orelse http.credentialStr(cred.value, "accountId");
-    const expires_ms: ?i64 = if (http.credentialNum(cred.value, "expires")) |expires| @intFromFloat(expires) else null;
+    const expires_ms: ?i64 = if (http.credentialNum(cred.value, "expires")) |expires| http.checkedInt(expires) else null;
     return .{ .oauth = .{ .access = access, .account_id = account_id, .expires_ms = expires_ms } };
 }
 
@@ -106,7 +106,7 @@ pub fn fetchLogin(arena: Allocator, client: *std.http.Client, cred: types.Creden
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return .{ .failure = http.sendFailureText(err) },
             };
-            if (!reply.ok()) return .{ .failure = try http.failureText(arena, provider_name, reply.status) };
+            if (!reply.ok()) return http.failureOutcome(arena, provider_name, reply, now_ms);
             const alias = rows_mod.aliasOf(cred.label, provider_name);
             const rows = parseUsage(arena, reply.body, context, alias) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -161,8 +161,11 @@ fn positiveSeconds(window: std.json.Value, key: []const u8) ?f64 {
 
 /// `reset_at` (epoch seconds) when set, else `reset_after_seconds` from now.
 fn resetsAtMs(window: std.json.Value, now_ms: i64) ?i64 {
-    if (positiveSeconds(window, "reset_at")) |at| return @intFromFloat(@round(at * 1000));
-    if (positiveSeconds(window, "reset_after_seconds")) |after| return now_ms + @as(i64, @intFromFloat(@round(after * 1000)));
+    if (positiveSeconds(window, "reset_at")) |at| return http.checkedInt(at * 1000);
+    if (positiveSeconds(window, "reset_after_seconds")) |after| {
+        const after_ms = http.checkedInt(after * 1000) orelse return null;
+        return now_ms +| after_ms;
+    }
     return null;
 }
 
@@ -202,7 +205,11 @@ fn planLabel(arena: Allocator, plan_type: ?[]const u8) Allocator.Error!?[]const 
 
 fn accountLabel(arena: Allocator, alias: ?[]const u8, plan: ?[]const u8) Allocator.Error!?[]const u8 {
     if (alias) |name| {
-        if (plan) |label| return try arena.print("{s} ({s})", .{ name, label });
+        // "Plus" for a login the user named after its plan, not "Plus (Plus)".
+        if (plan) |label| {
+            if (std.ascii.eqlIgnoreCase(name, label)) return name;
+            return try arena.print("{s} ({s})", .{ name, label });
+        }
         return name;
     }
     return plan;
@@ -457,4 +464,34 @@ test "status and expired logins make no request" {
     const expired_cred: types.Credential = .{ .id = "con_old", .integration_id = "openai", .value = (try http.parseJson(arena, "{\"type\":\"oauth\",\"access\":\"tok\",\"expires\":1000}")).? };
     const expired = try fetchLogin(arena, &client, expired_cred, test_now_ms);
     try testing.expectEqualStrings(http.login_expired_text, expired.failure);
+}
+
+test "absurd numbers in a reply or a credential never panic" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const body =
+        \\{"plan_type":"plus","rate_limit":{"primary_window":{"used_percent":12,"limit_window_seconds":18000,"reset_at":1e300},
+        \\ "secondary_window":{"used_percent":40,"limit_window_seconds":604800,"reset_after_seconds":1e300}}}
+    ;
+    const rows = try parseUsage(arena, body, testContext(), null);
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    try testing.expectEqual(@as(?i64, null), rows[0].resets_at_ms);
+    try testing.expectEqual(@as(?i64, null), rows[1].resets_at_ms);
+
+    const login = try classify(arena, .{ .id = "c1", .integration_id = "openai", .value = (try http.parseJson(arena, "{\"type\":\"oauth\",\"access\":\"tok\",\"expires\":1e300}")).? });
+    try testing.expectEqual(@as(?i64, null), login.oauth.expires_ms);
+}
+
+test "an alias that repeats the plan is shown once" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqualStrings("Plus", (try accountLabel(arena, "Plus", "Plus")).?);
+    try testing.expectEqualStrings("plus", (try accountLabel(arena, "plus", "Plus")).?);
+    try testing.expectEqualStrings("Work (Plus)", (try accountLabel(arena, "Work", "Plus")).?);
+    try testing.expectEqualStrings("Work", (try accountLabel(arena, "Work", null)).?);
+    try testing.expectEqualStrings("Plus", (try accountLabel(arena, null, "Plus")).?);
 }

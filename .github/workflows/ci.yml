@@ -10,6 +10,22 @@ permissions:
   contents: read
 
 jobs:
+  orch-usage-js:
+    name: orch-usage plugins
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: opencode-plugins/orch-usage/plugin
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "26.15.0"
+      - run: npm ci
+      - run: npm audit --audit-level=high
+      - run: npm run typecheck
+      - run: npm test
+
   zig:
     name: Zig
     runs-on: ubuntu-latest
@@ -31,6 +47,7 @@ jobs:
       - name: orch-usage
         working-directory: opencode-plugins/orch-usage
         run: |
+          sudo apt-get update
           sudo apt-get install -y --no-install-recommends libsqlite3-dev
           zig fmt --check build.zig src/*.zig
           zig build -Doptimize=ReleaseSafe

@@ -63,7 +63,7 @@ test("a refresh during a refresh joins it: one process, one event", async () => 
   });
 });
 
-test("a manual refresh while the timer's run is in flight joins it and records once", async () => {
+test("an unforced refresh while a run is in flight joins it and records once", async () => {
   await withFake({ FAKE_MODE: "slow" }, async (calls) => {
     /** @type {boolean[]} */
     const forced = [];
@@ -75,11 +75,32 @@ test("a manual refresh while the timer's run is in flight joins it and records o
       },
     });
     service.start(); // the timer's first run
-    const manual = service.refresh({ force: true });
-    await manual;
+    await service.refresh();
     await service.stop();
     assert.equal(calls().length, 1);
     assert.deepEqual(forced, [false], "the joined run is the timer's");
+  });
+});
+
+test("a forced refresh during an unforced run queues one forced run after it", async () => {
+  await withFake({ FAKE_MODE: "slow" }, async (calls) => {
+    /** @type {boolean[]} */
+    const forced = [];
+    const { service } = makeService({
+      intervalMs: 60_000,
+      readCredentials: async ({ force }) => {
+        forced.push(force);
+        return CREDENTIALS;
+      },
+    });
+    service.start(); // the timer's first run, unforced
+    const first = service.refresh({ force: true });
+    const second = service.refresh({ force: true });
+    assert.equal(first, second, "forced callers share the queued run");
+    await first;
+    await service.stop();
+    assert.equal(calls().length, 2, "never two binaries at once, one extra forced pass");
+    assert.deepEqual(forced, [false, true]);
   });
 });
 
