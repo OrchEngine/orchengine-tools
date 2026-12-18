@@ -11,6 +11,7 @@
 import { Plugin } from "@opencode/plugin";
 import { scrub } from "./binary.js";
 import { createCredentialReader } from "./credentials.js";
+import { createIntegrationIdSource } from "./integrations.js";
 import {
   containsReport,
   formatReportMessage,
@@ -43,13 +44,17 @@ export function parseAllowanceArguments(text) {
 export default Plugin.define({
   id: "orchengine.usage.server",
   async setup(ctx) {
-    const credentials = createCredentialReader(ctx.integration);
+    const log = (/** @type {string} */ message) => console.warn(`[orch-usage] ${message}`);
+    // Which logins to read is the binary's call (`orch-usage integrations --json`).
+    const credentials = createCredentialReader(ctx.integration, {
+      integrationIds: createIntegrationIdSource({ log }),
+    });
     /** @type {Awaited<ReturnType<typeof ctx.rpc.register<typeof UsageRpc>>> | undefined} */
     let registration;
     const service = createUsageService({
-      readCredentials: () => credentials.read(),
+      readCredentials: (readOptions) => credentials.read(readOptions),
       intervalMs: intervalFromEnv(),
-      log: (message) => console.warn(`[orch-usage] ${message}`),
+      log,
       emit: async (state) => {
         await registration?.events.emit("changed", state);
       },
@@ -59,7 +64,8 @@ export default Plugin.define({
     // activation before it routes an RPC call.
     registration = await ctx.rpc.register(UsageRpc, {
       snapshot: async () => service.snapshot(),
-      refresh: async () => service.refresh(),
+      // A manual refresh joins the timer's run when one is in flight.
+      refresh: async () => service.refresh({ force: true }),
       allowance: async (input) => service.allowance(input ?? {}),
     });
 
@@ -128,8 +134,27 @@ export default Plugin.define({
       if (!textLeft) event.result = "";
     });
 
+    // A login added, changed or switched in OpenCode drops the resolved logins, so the next
+    // sample resolves them again. OpenCode before 2.2 ignores `types`, so check each event.
+    const credentialEvents = new AbortController();
+    void (async () => {
+      for await (const event of ctx.event.subscribe({
+        types: ["credential.updated", "credential.switched"],
+        signal: credentialEvents.signal,
+      })) {
+        if (event.type === "credential.updated" || event.type === "credential.switched") {
+          credentials.invalidate();
+        }
+      }
+    })().catch((error) => {
+      if (!credentialEvents.signal.aborted) {
+        log(`credential event subscription stopped: ${scrub(messageOf(error))}`);
+      }
+    });
+
     service.start();
     return async () => {
+      credentialEvents.abort();
       await service.stop();
     };
   },

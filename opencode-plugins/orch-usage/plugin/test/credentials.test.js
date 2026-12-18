@@ -77,8 +77,65 @@ test("a failing list() falls back to each id's active login", async () => {
       resolve: async () => ({ type: "oauth", access: "A" }),
     },
   });
-  const rows = await createCredentialReader(integration, { integrationIds: ["openai", "anthropic"] }).read();
+  const rows = await createCredentialReader(integration, { integrationIds: () => ["openai", "anthropic"] }).read();
   assert.equal(rows.length, 1);
   assert.equal(rows[0]?.integration_id, "openai");
   assert.equal(rows[0]?.active, true);
+});
+
+/** A reader over one OAuth login whose resolved value carries `expires`. */
+function cachedSetup(expiresOf = () => 10_000_000_000_000) {
+  let now = 1_000_000;
+  const fake = fakeIntegration({
+    connections: { openai: [oauth] },
+    resolve: async () => ({ type: "oauth", access: "A", expires: expiresOf() }),
+  });
+  const reader = createCredentialReader(fake.integration, { now: () => now });
+  return { reader, resolves: fake.resolves, advance: (/** @type {number} */ ms) => (now += ms) };
+}
+
+test("a resolved login is reused until forced, invalidated or 30 minutes old", async () => {
+  const { reader, resolves, advance } = cachedSetup();
+  await reader.read();
+  await reader.read();
+  assert.equal(resolves(), 1, "the second sample reuses the login");
+  await reader.read({ force: true });
+  assert.equal(resolves(), 2, "a manual refresh resolves again");
+  reader.invalidate();
+  await reader.read();
+  assert.equal(resolves(), 3, "a credential event drops the cache");
+  advance(29 * 60_000);
+  await reader.read();
+  assert.equal(resolves(), 3);
+  advance(2 * 60_000);
+  await reader.read();
+  assert.equal(resolves(), 4, "after 30 minutes it resolves again");
+});
+
+test("a login is resolved again 5 minutes before its expiry", async () => {
+  const { reader, resolves, advance } = cachedSetup(() => 1_000_000 + 20 * 60_000);
+  await reader.read();
+  advance(14 * 60_000);
+  await reader.read();
+  assert.equal(resolves(), 1);
+  advance(2 * 60_000);
+  await reader.read();
+  assert.equal(resolves(), 2, "inside the margin before `expires`");
+});
+
+test("only the wanted integration ids are listed, asked about and resolved", async () => {
+  const asked = /** @type {string[]} */ ([]);
+  const fake = fakeIntegration({
+    connections: { openai: [oauth], anthropic: [{ id: "c9", type: "credential", method: "oauth", label: "x" }] },
+    resolve: async () => ({ type: "oauth", access: "A" }),
+  });
+  const original = fake.integration.connection.active;
+  fake.integration.connection.active = async (/** @type {string} */ id) => {
+    asked.push(id);
+    return original(id);
+  };
+  const rows = await createCredentialReader(fake.integration, { integrationIds: async () => ["openai"] }).read();
+  assert.deepEqual(rows.map((row) => row.id), ["c1"]);
+  assert.deepEqual(asked, ["openai"]);
+  assert.equal(fake.resolves(), 1, "anthropic was never resolved");
 });

@@ -15,6 +15,7 @@
  * @property {string} provider_id
  * @property {string | null} [account]
  * @property {string | null} [credential_id]
+ * @property {string} [pool] Quota pool inside the provider (`gemini`, `claude_gpt`, ...), "" for the whole quota.
  * @property {string} label
  * @property {Window | null} [window]
  * @property {number | null} [percent_remaining] Percent left, 0..100 (may be below 0).

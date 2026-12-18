@@ -34,6 +34,13 @@ function fakeContext() {
     command: {
       transform: async (/** @type {any} */ fn) => fn({ add: (/** @type {any} */ c) => (seen.commands[c.name] = c) }),
     },
+    event: {
+      subscribe: (/** @type {any} */ options) =>
+        (async function* () {
+          seen.subscribed = options;
+          await new Promise((resolve) => options.signal.addEventListener("abort", resolve));
+        })(),
+    },
     session: {
       wait: async () => {},
       prompt: async (/** @type {any} */ input) => void seen.prompts.push(input),
@@ -51,12 +58,16 @@ test("setup registers the RPC, the slash commands and the report hooks; samples 
     assert.deepEqual(Object.keys(seen.commands).sort(), ["allowance", "quota"]);
     assert.deepEqual(seen.hooks.sort(), ["compaction", "context", "generate", "title"]);
 
-    // setup started the first sample; refresh joins or follows it and the event is emitted.
+    // setup started the first sample; a manual refresh joins it instead of spawning a second one.
     const state = await seen.handlers.refresh({});
+    assert.equal(calls().filter((call) => call.args[0] === "quota").length, 1, "one binary, one --record");
     assert.equal(state.snapshot.providers[0].id, "openai");
     assert.ok(seen.events.some((/** @type {any} */ e) => e.name === "changed"));
     assert.equal((await seen.handlers.snapshot({})).error, null);
     assert.equal((await seen.handlers.allowance({ days: 7 })).report.pools.length, 1);
+
+    assert.deepEqual(seen.subscribed.types, ["credential.updated", "credential.switched"]);
+    assert.ok(calls().some((call) => call.args.join(" ") === "integrations --json"), "asks the binary which logins it wants");
 
     // The logins went to the binary on stdin.
     const quotaCall = calls().find((call) => call.args[0] === "quota");

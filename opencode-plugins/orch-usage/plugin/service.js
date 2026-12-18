@@ -91,7 +91,8 @@ export function allowanceArgs(input) {
 
 /**
  * @typedef {object} ServiceOptions
- * @property {() => Promise<Credential[]>} readCredentials OpenCode's resolved logins.
+ * @property {(options: { force: boolean }) => Promise<Credential[]>} readCredentials OpenCode's
+ *   resolved logins; `force` skips the reader's cache (a manual refresh).
  * @property {(state: UsageState) => void | Promise<void>} [emit] Called after each refresh.
  * @property {(message: string) => void} [log] Warnings; never receives credentials.
  * @property {string} [bin] Binary path; default `locateBinary()`.
@@ -122,12 +123,13 @@ export function createUsageService(options) {
   /**
    * Runs `quota` with the logins on stdin.
    * @param {string[]} args
+   * @param {boolean} force Resolve the logins again instead of reusing resolved ones.
    */
-  async function runQuota(args) {
+  async function runQuota(args, force) {
     /** @type {Credential[]} */
     let credentials;
     try {
-      credentials = await options.readCredentials();
+      credentials = await options.readCredentials({ force });
     } catch (cause) {
       throw new Error(`could not read OpenCode logins: ${scrub(messageOf(cause))}`);
     }
@@ -140,9 +142,10 @@ export function createUsageService(options) {
     });
   }
 
-  async function refreshOnce() {
+  /** @param {boolean} force */
+  async function refreshOnce(force) {
     try {
-      const stdout = await runQuota(["--record", "--json"]);
+      const stdout = await runQuota(["--record", "--json"], force);
       snapshot = parseSnapshot(stdout);
       error = null;
     } catch (cause) {
@@ -152,10 +155,15 @@ export function createUsageService(options) {
     }
   }
 
-  /** Runs one refresh; a call while one is running joins it. */
-  function refresh() {
+  /**
+   * Runs one refresh. A call while one is running (the timer's or another caller's) joins it
+   * and gets its result, so two runs never `--record` at once. `force`: resolve the logins
+   * again, as a manual refresh does.
+   * @param {{ force?: boolean }} [refreshOptions]
+   */
+  function refresh(refreshOptions = {}) {
     if (!inFlight) {
-      const run = refreshOnce().then(async () => {
+      const run = refreshOnce(refreshOptions.force === true).then(async () => {
         inFlight = undefined;
         const result = state();
         try {
@@ -193,7 +201,7 @@ export function createUsageService(options) {
    * @param {AllowanceInput} [input]
    */
   async function text(command, input = {}) {
-    if (command === "quota") return (await runQuota([])).trimEnd();
+    if (command === "quota") return (await runQuota([], true)).trimEnd();
     return (
       await runBinary({
         bin: options.bin,

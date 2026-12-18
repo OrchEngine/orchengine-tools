@@ -11,7 +11,7 @@ const ui = require("@opencode/ui");
 
 /**
  * @typedef {{ id: string, provider_id: string, account?: string | null, credential_id?: string | null,
- *   label: string, window?: string | null, percent_remaining?: number | null,
+ *   pool?: string, label: string, window?: string | null, percent_remaining?: number | null,
  *   resets_at_ms?: number | null, value_text: string, detail_text?: string }} Row
  * @typedef {{ id: string, name: string, ok: boolean, error_text?: string | null, rows: Row[] }} ProviderResult
  * @typedef {{ version: number, generated_at_ms: number, providers: ProviderResult[] }} Snapshot
@@ -361,8 +361,10 @@ module.exports = plugin.defineWindow((ctx) => {
         if (!report.pools.length) {
             kids.push(ui.text("No allowance data yet: it needs a few quota samples.", { size: 12 }));
         }
+        // Every figure and sentence below is the server's, drawn as given.
         report.pools.forEach((pool) => {
             const groupKids = [ui.text(pool.label, { size: 13, weight: "semibold" })];
+            if (pool.baseline_model) groupKids.push(ui.text("Baseline model: " + pool.baseline_model, { color: "text-weak", size: 12 }));
             if (pool.note) groupKids.push(ui.text(pool.note, { color: "text-weak", size: 12 }));
             (pool.models || []).forEach((m) => {
                 groupKids.push(ui.row({ gap: 8, w: "full" }, [
@@ -371,6 +373,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     ui.text(m.confidence + " confidence · " + m.samples + " samples", { color: "text-weak", size: 12 }),
                 ]));
             });
+            groupKids.push(ui.text("Unattributed share: " + pool.unattributed_share, { color: "text-weak", size: 12 }));
             kids.push(ui.col({ gap: 4, w: "full" }, groupKids));
         });
         return kids;

@@ -63,6 +63,42 @@ test("a refresh during a refresh joins it: one process, one event", async () => 
   });
 });
 
+test("a manual refresh while the timer's run is in flight joins it and records once", async () => {
+  await withFake({ FAKE_MODE: "slow" }, async (calls) => {
+    /** @type {boolean[]} */
+    const forced = [];
+    const { service } = makeService({
+      intervalMs: 60_000,
+      readCredentials: async ({ force }) => {
+        forced.push(force);
+        return CREDENTIALS;
+      },
+    });
+    service.start(); // the timer's first run
+    const manual = service.refresh({ force: true });
+    await manual;
+    await service.stop();
+    assert.equal(calls().length, 1);
+    assert.deepEqual(forced, [false], "the joined run is the timer's");
+  });
+});
+
+test("a manual refresh asks for fresh logins, the timer does not", async () => {
+  await withFake({}, async () => {
+    /** @type {boolean[]} */
+    const forced = [];
+    const { service } = makeService({
+      readCredentials: async ({ force }) => {
+        forced.push(force);
+        return CREDENTIALS;
+      },
+    });
+    await service.refresh();
+    await service.refresh({ force: true });
+    assert.deepEqual(forced, [false, true]);
+  });
+});
+
 test("a failed refresh keeps the last good snapshot, shows a short error and never leaks a login", async () => {
   await withFake({}, async () => {
     const { service, events, logs } = makeService();

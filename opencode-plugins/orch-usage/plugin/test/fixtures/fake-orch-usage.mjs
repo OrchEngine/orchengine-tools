@@ -15,6 +15,11 @@ if (args.includes("--credentials-stdin")) {
 if (process.env.FAKE_LOG) {
   appendFileSync(process.env.FAKE_LOG, `${JSON.stringify({ args, stdin })}\n`);
 }
+const command = args[0];
+if (command === "integrations" && process.env.FAKE_INTEGRATIONS !== "none") {
+  process.stdout.write('{"integration_ids":["openai","opencode-go"]}\n');
+  process.exit(0);
+}
 const mode = process.env.FAKE_MODE ?? "ok";
 if (mode === "fail") {
   // Echo the stdin secret on purpose: the plugin must scrub it from the error it shows.
@@ -27,7 +32,6 @@ if (mode === "badjson") {
   process.stdout.write("not json\n");
   process.exit(0);
 }
-const command = args[0];
 if (command === "quota" || command === "allowance") {
   const file = join(here, command === "quota" ? "snapshot.json" : "allowance.json");
   if (args.includes("--json")) process.stdout.write(`${JSON.stringify(JSON.parse(readFileSync(file, "utf8")))}\n`);
