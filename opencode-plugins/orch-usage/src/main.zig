@@ -5,16 +5,17 @@
 //! is stateless apart from the history database; the server plugin calls it
 //! per request. See `DESIGN.md`.
 const std = @import("std");
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const Io = std.Io;
 
-const types = @import("types.zig");
+const allowance = @import("allowance.zig");
+const history = @import("history.zig");
+const opencode_db = @import("opencode_db.zig");
 const paths = @import("paths.zig");
 const providers = @import("providers.zig");
-const opencode_db = @import("opencode_db.zig");
-const history = @import("history.zig");
-const allowance = @import("allowance.zig");
 const text = @import("text.zig");
+const types = @import("types.zig");
 comptime {
     _ = @import("pricing.zig");
 }
@@ -80,15 +81,15 @@ fn parseOptions(args: *std.process.Args.Iterator) !Options {
         .command = std.meta.stringToEnum(Command, name) orelse return error.UnknownCommand,
     };
     while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--json")) {
+        if (mem.eql(u8, arg, "--json")) {
             options.json = true;
-        } else if (std.mem.eql(u8, arg, "--record")) {
+        } else if (mem.eql(u8, arg, "--record")) {
             options.record = true;
-        } else if (std.mem.eql(u8, arg, "--credentials-stdin")) {
+        } else if (mem.eql(u8, arg, "--credentials-stdin")) {
             options.credentials_stdin = true;
-        } else if (std.mem.eql(u8, arg, "--provider")) {
+        } else if (mem.eql(u8, arg, "--provider")) {
             options.provider = args.next() orelse return error.MissingFlagValue;
-        } else if (std.mem.eql(u8, arg, "--days")) {
+        } else if (mem.eql(u8, arg, "--days")) {
             const value = args.next() orelse return error.MissingFlagValue;
             options.days = try std.fmt.parseInt(u32, value, 10);
         } else {
