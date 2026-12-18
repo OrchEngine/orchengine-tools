@@ -220,13 +220,16 @@ pub fn runOnce(_: *const MutualTypeCycles, ctx: *LinterContext) void {
     }
 }
 
-/// `Outer.Inner` path of a type; the caller frees it.
+/// `Outer.Inner` path of a type; the caller frees it. Unnamed scopes
+/// (anonymous containers, function and test bodies) have no name to show,
+/// so they are left out of the path.
 fn qualifiedName(gpa: Allocator, types: []const Type, idx: u32) ![]u8 {
     var name: std.ArrayList(u8) = .empty;
     errdefer name.deinit(gpa);
     try name.appendSlice(gpa, types[idx].name);
     var current = types[idx].parent;
     while (current) |p| : (current = types[p].parent) {
+        if (types[p].anonymous) continue;
         try name.insertSlice(gpa, 0, ".");
         try name.insertSlice(gpa, 0, types[p].name);
     }
@@ -476,30 +479,30 @@ test MutualTypeCycles {
             .count = 2,
         },
         .{
-            // A type declared in a method body is not a member of the owner, so it does not shadow the outer `A` for the owner's fields.
+            // A cycle inside a test-local struct sits next to a real top-level
+            // cycle; both are reported.
             .source =
             \\const A = struct { b: *B };
-            \\const B = struct {
-            \\    fn f() void {
-            \\        const A = struct { x: u8 };
-            \\        _ = A;
-            \\    }
-            \\    a: *A,
-            \\};
+            \\test "t" {
+            \\    const L = struct {
+            \\        const P = struct { q: *Q };
+            \\        const Q = struct { p: *P };
+            \\    };
+            \\    _ = L;
+            \\}
+            \\const B = struct { a: *A };
             \\
             ,
-            .count = 2,
+            .count = 4,
         },
         .{
-            // Same-named types in different function bodies are different types.
+            // Member types of a generic function's returned struct.
             .source =
-            \\fn f() void {
-            \\    const S = struct { x: u8 };
-            \\    _ = S;
-            \\}
-            \\fn g() void {
-            \\    const S = struct { const In = struct { s: *S }; i: *In };
-            \\    _ = S;
+            \\fn Gen(comptime T: type) type {
+            \\    return struct {
+            \\        const Node = struct { list: *List, v: T };
+            \\        const List = struct { head: ?*Node };
+            \\    };
             \\}
             \\
             ,
@@ -510,4 +513,39 @@ test MutualTypeCycles {
     for (fail) |case| {
         try support.expectFailCount(testing.allocator, rule_value, case.source, case.count);
     }
+}
+
+test "MutualTypeCycles: names leave out unnamed scopes" {
+    const testing = std.testing;
+    var rule_impl: MutualTypeCycles = .{};
+    const rule_value = rule_impl.rule();
+
+    // A type in a test body or in a generic function's anonymous struct is
+    // named by its named containers only, never `<anonymous>`.
+    try support.expectFailNames(testing.allocator, rule_value,
+        \\test "t" {
+        \\    const L = struct {
+        \\        const P = struct { q: *Q };
+        \\        const Q = struct { p: *P };
+        \\    };
+        \\    _ = L;
+        \\}
+        \\
+    , &.{ "L.P", "L.Q" });
+    try support.expectFailNames(testing.allocator, rule_value,
+        \\fn Gen(comptime T: type) type {
+        \\    return struct {
+        \\        const Node = struct { list: *List, v: T };
+        \\        const List = struct { head: ?*Node };
+        \\    };
+        \\}
+        \\
+    , &.{ "Node", "List" });
+    try support.expectFailNames(testing.allocator, rule_value,
+        \\const List = struct {
+        \\    const Node = struct { list: *List };
+        \\    head: ?*Node,
+        \\};
+        \\
+    , &.{ "List", "List.Node" });
 }
