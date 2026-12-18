@@ -96,13 +96,15 @@ fn priceText(arena: Allocator, usd: f64) ![]const u8 {
 pub fn summaryText(
     arena: Allocator,
     price: ?plans_mod.Price,
+    plan: []const u8,
     baseline_model: ?[]const u8,
     calibration: ?calibrate.Calibration,
 ) ![]const u8 {
     var aw: Writer.Allocating = .init(arena);
     const out = &aw.writer;
-    const plan = if (price) |known| try priceText(arena, known.usd) else "no plan price";
-    try out.writeAll(plan);
+    if (plan.len > 0) try out.print("{c}{s} · ", .{ std.ascii.toUpper(plan[0]), plan[1..] });
+    const cost = if (price) |known| try priceText(arena, known.usd) else "no plan price";
+    try out.writeAll(cost);
     if (baseline_model) |model| try out.print(" · baseline {s}", .{model});
     if (calibration) |c| try out.print(" · observed on the {s} window", .{windowName(c.observe)});
     return aw.toOwnedSlice();
@@ -113,6 +115,9 @@ pub const NoteFacts = struct {
     calibration: ?calibrate.Calibration,
     price: ?plans_mod.Price,
     login: ?[]const u8,
+    provider_id: []const u8,
+    /// The pool's reported plan ("" when unknown).
+    plan: []const u8,
     unattributed: ?f64,
     /// Messages of unknown login in a multi-login provider, and the share of the burn that
     /// fell in intervals holding one.
@@ -133,7 +138,7 @@ fn writeNote(out: *Writer, arena: Allocator, facts: NoteFacts) Writer.Error!void
         return;
     };
     try writeWindows(out, calibration);
-    try writePrice(out, facts.price, facts.login);
+    try writePrice(out, facts);
     if (facts.unattributed) |share| {
         if (share >= 0.05) try out.print(" {d:.0}% of the burn is not explained by local messages (other clients?).", .{share * 100});
     }
@@ -158,16 +163,31 @@ fn writeWindows(out: *Writer, calibration: calibrate.Calibration) Writer.Error!v
     }
 }
 
-fn writePrice(out: *Writer, price: ?plans_mod.Price, login: ?[]const u8) Writer.Error!void {
-    const known = price orelse {
+fn brand(provider_id: []const u8) []const u8 {
+    if (mem.eql(u8, provider_id, "openai")) return "ChatGPT";
+    if (mem.eql(u8, provider_id, "anthropic")) return "Claude";
+    return providerName(provider_id);
+}
+
+fn writePrice(out: *Writer, facts: NoteFacts) Writer.Error!void {
+    const known = facts.price orelse {
         try out.writeAll(" No plan price on file, so values are a share of a month, not dollars.");
         return;
     };
-    if (known.source != .provider) return;
-    try out.print(" Plan price ${d:.0}/month is the provider default", .{known.usd});
-    if (login) |id| {
-        try out.print("; set credentials.{s} in plans.json for this login", .{id});
+    switch (known.source) {
+        .plan => try out.print(" Priced as {s} {s} at ${d:.0}/mo.", .{ brand(facts.provider_id), facts.plan, known.usd }),
+        .provider => try writeDefault(out, facts, known.usd),
+        .credential, .pool => {},
     }
+}
+
+fn writeDefault(out: *Writer, facts: NoteFacts, usd: f64) Writer.Error!void {
+    if (facts.plan.len > 0) {
+        try out.print(" No price for {s} {s}; using the provider default ${d:.0}/mo (set plans.{s}.{s} in plans.json).", .{ brand(facts.provider_id), facts.plan, usd, facts.provider_id, facts.plan });
+        return;
+    }
+    try out.print(" Plan price ${d:.0}/month is the provider default", .{usd});
+    if (facts.login) |id| try out.print("; set credentials.{s} in plans.json for this login", .{id});
     try out.writeByte('.');
 }
 

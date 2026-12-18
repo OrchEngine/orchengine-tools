@@ -92,7 +92,7 @@ fn buildPool(arena: Allocator, context: Context, pool: series.Pool) !types.Allow
     };
     const messages = try route.poolMessages(arena, scope, context.messages);
     const base = try baseId(arena, key);
-    const price = context.plans.lookup(key.provider_id, base, key.credential_id);
+    const price = context.plans.lookup(.{ .provider_id = key.provider_id, .pool_base = base, .credential_id = key.credential_id, .plan = pool.plan });
     const calibration = calibrate.calibrate(pool.windows);
     const intervals = if (calibration) |c| calibrate.intervalsOf(pool.windows, c.observe) else &[_]calibrate.Interval{};
     const share = if (calibration) |c| c.share else 0;
@@ -106,11 +106,13 @@ fn buildPool(arena: Allocator, context: Context, pool: series.Pool) !types.Allow
         .models = try modelRows(arena, stats, if (price) |p| p.usd else null),
         .unattributed_share = if (residual) |r| r.unattributed else 0,
         .unattributed_text = try format.unattributedText(arena, if (residual) |r| r.unattributed else 0),
-        .summary_text = try format.summaryText(arena, price, if (models.baseline(stats)) |b| b.model_id else null, calibration),
+        .summary_text = try format.summaryText(arena, price, pool.plan, if (models.baseline(stats)) |b| b.model_id else null, calibration),
         .note = try format.poolNote(arena, .{
             .calibration = calibration,
             .price = price,
             .login = key.credential_id,
+            .provider_id = key.provider_id,
+            .plan = pool.plan,
             .unattributed = if (residual) |r| r.unattributed else null,
             .unassigned_messages = countUnassigned(messages),
             .unassigned_burn = if (residual) |r| r.unassigned else 0,

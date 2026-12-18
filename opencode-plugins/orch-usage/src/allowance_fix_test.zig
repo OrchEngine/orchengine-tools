@@ -261,3 +261,47 @@ test "antigravity-acp messages burn the Antigravity pool of their model" {
     try std.testing.expectEqual(@as(usize, 1), report.pools[0].models.len);
     try std.testing.expectEqualStrings("gemini-4-hydrogen", report.pools[0].models[0].model_id);
 }
+
+fn loginTicks(login: []const u8, plan: []const u8, late_plan: []const u8) [3]types.Reading {
+    return .{
+        t.reading(t0, 100, .{ .login = login, .plan = plan }),
+        t.reading(t0 + hour, 99, .{ .login = login, .plan = plan }),
+        t.reading(t0 + 2 * hour, 99, .{ .login = login, .plan = late_plan, .resets = t.reset_far + 30_000 }),
+    };
+}
+
+test "Plus and Go logins of one provider are priced by their plan" {
+    var arena = arenaFor();
+    defer arena.deinit();
+    const readings = loginTicks("a", "plus", "plus") ++ loginTicks("b", "go", "go");
+    const messages = [_]route.PricedMessage{
+        t.withLogin(t.message(t0 + 60_000, "openai", "model-a", 2), "a"),
+        t.withLogin(t.message(t0 + 90_000, "openai", "model-a", 2), "b"),
+    };
+    const report = try t.run(arena.allocator(), &readings, &messages, "{\"plans\":{\"openai\":{\"go\":8}}}");
+    const plus = t.poolNamed(report, "openai:a").?;
+    const go = t.poolNamed(report, "openai:b").?;
+    try std.testing.expectEqual(@as(f64, 20), plus.plan_usd_month.?);
+    try std.testing.expectEqual(@as(f64, 8), go.plan_usd_month.?);
+    try expectApprox(0.1, plus.models[0].multiplier.?, 1e-9);
+    try expectApprox(0.04, go.models[0].multiplier.?, 1e-9);
+    try std.testing.expect(contains(go.note, "Priced as ChatGPT go at $8/mo."));
+    try std.testing.expect(mem.startsWith(u8, go.summary_text, "Go · $8/mo"));
+}
+
+test "an unpriced plan falls back to the provider default and says so" {
+    var arena = arenaFor();
+    defer arena.deinit();
+    const readings = loginTicks("a", "go", "go");
+    const report = try t.run(arena.allocator(), &readings, &.{}, t.default_plans);
+    try std.testing.expectEqual(@as(f64, 20), report.pools[0].plan_usd_month.?);
+    try std.testing.expect(contains(report.pools[0].note, "No price for ChatGPT go; using the provider default $20/mo (set plans.openai.go in plans.json)."));
+}
+
+test "the latest non-empty plan of a pool wins" {
+    var arena = arenaFor();
+    defer arena.deinit();
+    const readings = loginTicks("a", "plus", "pro") ++ [_]types.Reading{t.reading(t0 + 3 * hour, 98, .{ .login = "a" })};
+    const report = try t.run(arena.allocator(), &readings, &.{}, t.default_plans);
+    try std.testing.expectEqual(@as(f64, 200), report.pools[0].plan_usd_month.?);
+}

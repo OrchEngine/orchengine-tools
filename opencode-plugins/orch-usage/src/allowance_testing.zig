@@ -17,6 +17,7 @@ pub const Opts = struct {
     window: types.Window = .monthly,
     login: ?[]const u8 = null,
     pool: []const u8 = "",
+    plan: []const u8 = "",
     resets: ?i64 = reset_far,
 };
 
@@ -37,6 +38,7 @@ pub fn reading(at: i64, percent: f64, opts: Opts) types.Reading {
         .provider_id = opts.provider,
         .credential_id = opts.login,
         .pool = opts.pool,
+        .plan = opts.plan,
         .window = opts.window,
         .percent_remaining = percent,
         .resets_at_ms = opts.resets,

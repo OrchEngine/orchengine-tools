@@ -53,9 +53,9 @@ row's latest stored reading → skipped).
 - History: `$XDG_STATE_HOME/orch-usage/history.sqlite` (default `~/.local/state`).
 - Plan prices: embedded `src/data/plans.json`, overridable by
   `$XDG_CONFIG_HOME/orch-usage/plans.json`. Shape:
-  `{"providers": {"<provider_id>": USD}, "pools": {"<provider_id>[.<pool>]": USD},
+  `{"plans": {"<provider_id>": {"<plan>": USD}}, "providers": {"<provider_id>": USD}, "pools": {"<provider_id>[.<pool>]": USD},
   "credentials": {"<credential_id>": USD}}`; a credential price beats a pool price,
-  which beats the provider default. Override entries replace embedded ones key by key.
+  which beats the price of the pool's plan (latest non-empty `Reading.plan`), which beats the provider default. Override entries replace embedded ones key by key.
 
 ## Providers (phase 1)
 

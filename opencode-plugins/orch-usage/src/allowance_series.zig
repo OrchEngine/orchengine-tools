@@ -27,11 +27,15 @@ pub const WindowIntervals = calibrate.WindowIntervals;
 
 pub const Pool = struct {
     key: PoolKey,
+    /// The latest non-empty `Reading.plan` among the pool's readings, or "".
+    plan: []const u8,
     windows: []const WindowIntervals,
 };
 
 const SeriesEntry = struct {
     key: PoolKey,
+    plan: []const u8,
+    plan_ms: i64,
     window: types.Window,
     intervals: []const Interval,
 };
@@ -129,7 +133,10 @@ fn entryFor(arena: Allocator, run: []const types.Reading) !?SeriesEntry {
     const last = run[run.len - 1];
     const window = last.window orelse return null;
     const kept = try reduce(arena, run);
+    const latest = latestPlan(run);
     return .{
+        .plan = latest.plan,
+        .plan_ms = latest.t_ms,
         .key = .{
             .provider_id = last.provider_id,
             .pool = last.pool,
@@ -138,6 +145,16 @@ fn entryFor(arena: Allocator, run: []const types.Reading) !?SeriesEntry {
         .window = window,
         .intervals = try pairIntervals(arena, kept),
     };
+}
+
+const LatestPlan = struct { plan: []const u8 = "", t_ms: i64 = std.math.minInt(i64) };
+
+fn latestPlan(run: []const types.Reading) LatestPlan {
+    var latest: LatestPlan = .{};
+    for (run) |reading| {
+        if (reading.plan.len > 0 and reading.t_ms >= latest.t_ms) latest = .{ .plan = reading.plan, .t_ms = reading.t_ms };
+    }
+    return latest;
 }
 
 fn keyOrder(a: PoolKey, b: PoolKey) std.math.Order {
@@ -184,11 +201,20 @@ pub fn buildPools(arena: Allocator, readings: []const types.Reading, only: ?[]co
         while (end < entries.len and keyOrder(entries[start].key, entries[end].key) == .eq) end += 1;
         try pools.append(arena, .{
             .key = entries[start].key,
+            .plan = poolPlan(entries[start..end]),
             .windows = try windowsOf(arena, entries[start..end]),
         });
         start = end;
     }
     return pools.items;
+}
+
+fn poolPlan(group: []const SeriesEntry) []const u8 {
+    var latest: LatestPlan = .{};
+    for (group) |entry| {
+        if (entry.plan.len > 0 and entry.plan_ms >= latest.t_ms) latest = .{ .plan = entry.plan, .t_ms = entry.plan_ms };
+    }
+    return latest.plan;
 }
 
 fn windowsOf(arena: Allocator, group: []const SeriesEntry) ![]WindowIntervals {
