@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Exercise the zigdepends wrappers on a scratch copy of the sources.
+set -euo pipefail
+
+src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+mkdir -p "$src/.tmp"
+work="$(mktemp -d "$src/.tmp/zigdepends-test.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+
+fail() {
+  echo "zigdepends-test: $*" >&2
+  exit 1
+}
+
+tree="$work/zig"
+mkdir "$tree"
+cp -R "$src/build.zig" "$src/build.zig.zon" "$src/src" \
+  "$src/zigdepends" "$src/zigdepends-build" "$tree"
+# A broken worker must not block zigdepends.
+echo 'not zig' >>"$tree/src/worker.zig"
+
+# First use with a relative TOOLS_BIN, from a directory other than the sources.
+cd "$work"
+export TOOLS_BIN=tools
+bin="$work/tools/zigdepends"
+"$tree/zigdepends" --help >/dev/null 2>&1 || fail "first run failed"
+[ -x "$bin" ] || fail "binary not installed into TOOLS_BIN"
+
+# A binary newer than every source is reused.
+touch -t 203001010000 "$bin" "$work/marker"
+"$tree/zigdepends" --help >/dev/null 2>&1 || fail "second run failed"
+if [ "$bin" -ot "$work/marker" ]; then
+  fail "fresh binary was replaced"
+fi
+
+# A binary older than any source input is rebuilt.
+for input in src/main.zig build.zig build.zig.zon; do
+  touch -t 200001010000 "$bin"
+  find "$tree/src" "$tree/build.zig" "$tree/build.zig.zon" \
+    -exec touch -t 199901010000 {} +
+  touch -t 200101010000 "$tree/$input"
+  "$tree/zigdepends" --help >/dev/null 2>&1 || fail "run after touching $input failed"
+  [ -n "$(find "$bin" -newer "$tree/$input")" ] || fail "stale after touching $input"
+done
+
+echo "zigdepends-test: ok"

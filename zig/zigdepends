@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Run zigdepends, building it first if needed.
+# Run zigdepends, building it first if it is missing or older than its sources.
 set -euo pipefail
 
 src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-bin="$src/bin/zigdepends"
-if [ ! -x "$bin" ]; then
+bin="${TOOLS_BIN:-$src/bin}/zigdepends"
+if [ ! -x "$bin" ] ||
+  [ -n "$(find "$src/src" "$src/build.zig" "$src/build.zig.zon" -newer "$bin" -print -quit)" ]; then
   "$src/zigdepends-build" >/dev/null
 fi
 exec "$bin" "$@"

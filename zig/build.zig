@@ -13,7 +13,10 @@ pub fn build(b: *std.Build) void {
         .name = "zigdepends",
         .root_module = mod,
     });
-    b.installArtifact(exe);
+    const install_exe = b.addInstallArtifact(exe, .{});
+    b.getInstallStep().dependOn(&install_exe.step);
+    // The wrapper builds only this, so a broken worker cannot block zigdepends.
+    b.step("zigdepends", "Build and install only zigdepends").dependOn(&install_exe.step);
 
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();

@@ -29,10 +29,11 @@ jobs:
       - run: cd zig && ./zlint-rules-golden
       - run: cd zig && ./bin/zlint-orche -q -c zlint.json src zlint_rules
       - run: cd zig && ./zig-out/bin/orche --help
+      - run: cd zig && ./zigdepends-test
       - name: ShellCheck
         run: |
           command -v shellcheck >/dev/null || { sudo apt-get update; sudo apt-get install -y shellcheck; }
-          shellcheck zig/zlint-download zig/zlint-src zig/zlint-release zig/zlint-rules-build zig/zlint-rules-golden zig/zlint-rules-test zig/zigdepends-diff-test
+          shellcheck zig/zlint-download zig/zlint-src zig/zlint-release zig/zlint-rules-build zig/zlint-rules-golden zig/zlint-rules-test zig/zlint-scripts-test zig/zigdepends zig/zigdepends-build zig/zigdepends-test zig/zigdepends-diff-test
 
   zigdepends-preview:
     name: Dependency preview
