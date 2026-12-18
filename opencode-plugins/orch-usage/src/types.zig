@@ -1,0 +1,136 @@
+//! Shared data types for orch-usage. Every module produces or consumes these;
+//! the JSON the CLI prints is exactly `std.json.Stringify` of them, so field
+//! names are the wire contract (snake_case). Change a field here only together
+//! with `DESIGN.md` and the JS consumers in `plugin/` and `rune/`.
+//!
+//! These are plain data: no allocator, `Io` or other capability is stored
+//! (allocation rule 1). Slices are owned by whoever built the value, normally
+//! a per-command arena.
+const std = @import("std");
+
+/// One OpenCode login, as the server plugin's integration API returns it, or
+/// as the standalone CLI reads it from `opencode.db`. `id` is the credential
+/// row id; messages carry the same id in `Message.credential_id`, which is how
+/// burn is attributed to an account.
+pub const Credential = struct {
+    id: []const u8,
+    integration_id: []const u8,
+    label: []const u8 = "",
+    active: bool = false,
+    /// Provider-specific secret payload (OAuth tokens, API key, ...), passed
+    /// through untouched. Never print it.
+    value: std.json.Value = .null,
+};
+
+/// Quota window length. `other` covers balances and unknown cadences.
+pub const Window = enum { five_hour, daily, weekly, monthly, other };
+
+/// One quota line, display-ready: UIs draw `label`, `value_text` and
+/// `detail_text` as they are and use the raw numbers only for meters/sorting.
+pub const Row = struct {
+    /// `<provider_id>.<key>`, for example `openai.weekly`. Stable across runs.
+    id: []const u8,
+    provider_id: []const u8,
+    /// Account name shown to the user, for example "Plus".
+    account: ?[]const u8 = null,
+    /// `Credential.id` of the login this row belongs to; null when the
+    /// provider has a single shared quota.
+    credential_id: ?[]const u8 = null,
+    /// Short label: "5h", "Weekly", "Monthly", "Balance".
+    label: []const u8,
+    window: ?Window = null,
+    /// Percent left, 0..100 (may be below 0 when over quota).
+    percent_remaining: ?f64 = null,
+    resets_at_ms: ?i64 = null,
+    /// Ready to show: "42% left", "$3.10 left", "Unlimited".
+    value_text: []const u8,
+    /// Ready to show: "resets in 3h 12m" (relative to `generated_at_ms`), or "".
+    detail_text: []const u8 = "",
+};
+
+pub const ProviderResult = struct {
+    /// `openai`, `anthropic`, `google-agy`, `opencode-go`.
+    id: []const u8,
+    name: []const u8,
+    ok: bool,
+    /// Scrubbed, user-facing reason when `ok` is false. Never contains secrets.
+    error_text: ?[]const u8 = null,
+    rows: []const Row = &.{},
+};
+
+/// Answer of `orch-usage quota`.
+pub const Snapshot = struct {
+    version: u32 = 1,
+    generated_at_ms: i64,
+    providers: []const ProviderResult,
+};
+
+/// One sampled quota reading, stored in the history database.
+pub const Reading = struct {
+    t_ms: i64,
+    row_id: []const u8,
+    provider_id: []const u8,
+    credential_id: ?[]const u8 = null,
+    window: ?Window = null,
+    percent_remaining: f64,
+    resets_at_ms: ?i64 = null,
+};
+
+pub const Tokens = struct {
+    input: u64 = 0,
+    output: u64 = 0,
+    reasoning: u64 = 0,
+    cache_read: u64 = 0,
+    cache_write: u64 = 0,
+};
+
+/// One assistant message from `opencode.db`.
+pub const Message = struct {
+    id: []const u8,
+    session_id: []const u8,
+    time_ms: i64,
+    provider_id: []const u8,
+    model_id: []const u8,
+    /// The login that served the message; null for old rows without one.
+    credential_id: ?[]const u8 = null,
+    tokens: Tokens = .{},
+    /// What OpenCode recorded (0 for subscription providers).
+    cost_usd: f64 = 0,
+};
+
+pub const Confidence = enum { low, medium, high };
+
+/// One model's observed multiplier inside a quota pool.
+pub const ModelMultiplier = struct {
+    provider_id: []const u8,
+    model_id: []const u8,
+    /// Plan dollars consumed per real-API dollar; null until observed.
+    multiplier: ?f64 = null,
+    /// Relative to the pool's baseline model (baseline = 1.0).
+    relative: ?f64 = null,
+    samples: u32 = 0,
+    confidence: Confidence = .low,
+    /// API-priced spend in the report range.
+    api_usd: f64 = 0,
+    value_text: []const u8,
+};
+
+/// One subscription pool (a provider account, or a shared model family pool).
+pub const AllowancePool = struct {
+    /// For example `openai:<credential_id>`, `google-agy.claude_gpt`, `opencode-go`.
+    id: []const u8,
+    label: []const u8,
+    plan_usd_month: ?f64 = null,
+    baseline_model: ?[]const u8 = null,
+    models: []const ModelMultiplier = &.{},
+    /// Share of observed burn no clean interval could attribute, 0..1.
+    unattributed_share: f64 = 0,
+    note: []const u8 = "",
+};
+
+/// Answer of `orch-usage allowance`.
+pub const AllowanceReport = struct {
+    version: u32 = 1,
+    generated_at_ms: i64,
+    pools: []const AllowancePool,
+};

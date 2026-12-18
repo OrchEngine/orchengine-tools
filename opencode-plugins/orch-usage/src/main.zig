@@ -1,0 +1,148 @@
+//! orch-usage: quota, allowance and usage-review backend for OpenCode.
+//!
+//! Every command prints display-ready JSON with `--json` (the contract the JS
+//! server plugin and the Rune plugin read) or plain text otherwise. The process
+//! is stateless apart from the history database; the server plugin calls it
+//! per request. See `DESIGN.md`.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+const types = @import("types.zig");
+const paths = @import("paths.zig");
+const providers = @import("providers.zig");
+const opencode_db = @import("opencode_db.zig");
+const history = @import("history.zig");
+const allowance = @import("allowance.zig");
+const text = @import("text.zig");
+
+const usage =
+    \\usage: orch-usage <command> [options]
+    \\
+    \\commands:
+    \\  quota       check provider quotas
+    \\              --json  --provider ID  --record (append readings to history)
+    \\              --credentials-stdin (read {"credentials":[...]} from stdin
+    \\              instead of opencode.db; how the server plugin passes logins)
+    \\  allowance   per-model subscription multipliers from quota history
+    \\              --json  --provider ID  --days N (default 30)
+    \\  review      daily usage review (not implemented yet)
+    \\
+;
+
+pub const Options = struct {
+    command: Command,
+    json: bool = false,
+    record: bool = false,
+    credentials_stdin: bool = false,
+    provider: ?[]const u8 = null,
+    days: u32 = 30,
+};
+
+pub const Command = enum { quota, allowance, review, help };
+
+pub fn main(init: std.process.Init) !void {
+    var arena_state = std.heap.ArenaAllocator.init(init.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = init.io;
+
+    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, arena);
+    defer args.deinit();
+    _ = args.next();
+    const options = parseOptions(&args) catch |err| {
+        std.log.err("{t}\n{s}", .{ err, usage });
+        std.process.exit(2);
+    };
+
+    var out_buf: [16 * 1024]u8 = undefined;
+    var stdout = Io.File.stdout().writer(io, &out_buf);
+    const out = &stdout.interface;
+
+    switch (options.command) {
+        .help => try out.writeAll(usage),
+        .quota => try runQuota(arena, io, init.environ_map, options, out),
+        .allowance => try runAllowance(arena, io, init.environ_map, options, out),
+        .review => {
+            std.log.err("review is not implemented yet", .{});
+            std.process.exit(2);
+        },
+    }
+    try out.flush();
+}
+
+fn parseOptions(args: *std.process.Args.Iterator) !Options {
+    const name = args.next() orelse return .{ .command = .help };
+    var options: Options = .{
+        .command = std.meta.stringToEnum(Command, name) orelse return error.UnknownCommand,
+    };
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--json")) {
+            options.json = true;
+        } else if (std.mem.eql(u8, arg, "--record")) {
+            options.record = true;
+        } else if (std.mem.eql(u8, arg, "--credentials-stdin")) {
+            options.credentials_stdin = true;
+        } else if (std.mem.eql(u8, arg, "--provider")) {
+            options.provider = args.next() orelse return error.MissingFlagValue;
+        } else if (std.mem.eql(u8, arg, "--days")) {
+            const value = args.next() orelse return error.MissingFlagValue;
+            options.days = try std.fmt.parseInt(u32, value, 10);
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return options;
+}
+
+fn nowMs(io: Io) i64 {
+    return @intCast(@divTrunc(Io.Clock.real.now(io).toMicroseconds(), 1000));
+}
+
+fn runQuota(arena: Allocator, io: Io, env: *const std.process.Environ.Map, options: Options, out: *Io.Writer) !void {
+    const now_ms = nowMs(io);
+    const creds = if (options.credentials_stdin)
+        try readStdinCredentials(arena, io)
+    else
+        try opencode_db.readCredentials(arena, io, try paths.opencodeDb(arena, env));
+
+    const snapshot = try providers.fetchAll(arena, io, creds, now_ms, options.provider);
+    if (options.record) {
+        const readings = try history.readingsFromSnapshot(arena, snapshot);
+        try history.record(arena, io, try paths.historyDb(arena, env), readings);
+    }
+    if (options.json) {
+        try std.json.Stringify.value(snapshot, .{}, out);
+        try out.writeByte('\n');
+    } else {
+        try text.snapshot(out, snapshot);
+    }
+}
+
+fn runAllowance(arena: Allocator, io: Io, env: *const std.process.Environ.Map, options: Options, out: *Io.Writer) !void {
+    const now_ms = nowMs(io);
+    const since_ms = now_ms - @as(i64, options.days) * std.time.ms_per_day;
+    const readings = try history.load(arena, io, try paths.historyDb(arena, env), since_ms);
+    const messages = try opencode_db.readMessages(arena, io, try paths.opencodeDb(arena, env), since_ms, now_ms);
+    const report = try allowance.estimate(arena, readings, messages, now_ms, options.provider);
+    if (options.json) {
+        try std.json.Stringify.value(report, .{}, out);
+        try out.writeByte('\n');
+    } else {
+        try text.allowance(out, report);
+    }
+}
+
+const StdinCredentials = struct { credentials: []types.Credential };
+
+fn readStdinCredentials(arena: Allocator, io: Io) ![]types.Credential {
+    var in_buf: [16 * 1024]u8 = undefined;
+    var stdin = Io.File.stdin().reader(io, &in_buf);
+    const data = try stdin.interface.allocRemaining(arena, .limited(8 * 1024 * 1024));
+    const parsed = try std.json.parseFromSliceLeaky(StdinCredentials, arena, data, .{ .ignore_unknown_fields = true });
+    return parsed.credentials;
+}
+
+test "parse quota options" {
+    _ = Options{ .command = .quota, .json = true };
+}

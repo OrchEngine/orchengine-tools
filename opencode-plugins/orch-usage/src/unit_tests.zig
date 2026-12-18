@@ -1,0 +1,37 @@
+const std = @import("std");
+const mem = std.mem;
+
+test {
+    _ = @import("main.zig");
+    _ = @import("types.zig");
+}
+
+test "every source file with tests is imported by the test root" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const test_root = @embedFile("unit_tests.zig");
+
+    var dir = try std.Io.Dir.cwd().openDir(io, "src", .{ .iterate = true });
+    defer dir.close(io);
+
+    var missing: usize = 0;
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| {
+        if (!mem.endsWith(u8, entry.name, ".zig")) continue;
+        if (mem.eql(u8, entry.name, "unit_tests.zig")) continue;
+
+        const source = try dir.readFileAlloc(io, entry.name, gpa, .limited(4 * 1024 * 1024));
+        defer gpa.free(source);
+        const has_tests = mem.startsWith(u8, source, "test ") or
+            mem.find(u8, source, "\ntest ") != null;
+        if (!has_tests) continue;
+
+        const import = try gpa.print("@import(\"{s}\")", .{entry.name});
+        defer gpa.free(import);
+        if (mem.find(u8, test_root, import) == null) {
+            std.log.warn("src/{s} has tests but unit_tests.zig does not import it", .{entry.name});
+            missing += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), missing);
+}
