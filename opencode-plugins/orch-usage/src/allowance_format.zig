@@ -85,15 +85,51 @@ fn windowName(window: types.Window) []const u8 {
     };
 }
 
-/// "Antigravity · gemini", with the login's first characters when the provider has several.
-pub fn poolLabel(arena: Allocator, provider_id: []const u8, pool: []const u8, login: ?[]const u8) ![]u8 {
-    const name = providerName(provider_id);
-    const head = if (pool.len > 0)
-        try arena.print("{s} · {s}", .{ name, pool })
-    else
-        try arena.dupe(u8, name);
-    const id = login orelse return head;
-    return arena.print("{s} (login {s})", .{ head, id[0..@min(id.len, 8)] });
+const plan_names = [_][2][]const u8{
+    .{ "plus", "Plus" },
+    .{ "pro", "Pro" },
+    .{ "go", "Go" },
+    .{ "free", "Free" },
+    .{ "team", "Team" },
+    .{ "business", "Business" },
+    .{ "enterprise", "Enterprise" },
+    .{ "max_5x", "Max 5x" },
+    .{ "max_20x", "Max 20x" },
+    .{ "max", "Max" },
+};
+
+/// A plan as a person writes it: `max_5x` is "Max 5x", `plus` is "Plus". An unknown plan has
+/// its underscores spaced and its first letter raised.
+pub fn planName(arena: Allocator, plan: []const u8) ![]const u8 {
+    for (plan_names) |entry| {
+        if (mem.eql(u8, entry[0], plan)) return entry[1];
+    }
+    const spaced = try arena.dupe(u8, plan);
+    mem.replaceScalar(u8, spaced, '_', ' ');
+    if (spaced.len > 0) spaced[0] = std.ascii.toUpper(spaced[0]);
+    return spaced;
+}
+
+/// The name a pool label gives the provider ("Claude" for the Anthropic subscription).
+fn labelName(provider_id: []const u8) []const u8 {
+    if (mem.eql(u8, provider_id, "anthropic")) return "Claude";
+    return providerName(provider_id);
+}
+
+/// "OpenAI · Plus", "Claude · Max 5x · weekly_fable", "Antigravity · gemini": the account name
+/// (or the plan when the login has none; an e-mail address is not shown) and the pool. A
+/// credential id is never printed.
+pub fn poolLabel(arena: Allocator, provider_id: []const u8, pool: []const u8, account: []const u8, plan: []const u8) ![]u8 {
+    var aw: Writer.Allocating = .init(arena);
+    const out = &aw.writer;
+    try out.writeAll(labelName(provider_id));
+    if (account.len > 0 and mem.findScalar(u8, account, '@') == null) {
+        try out.print(" · {s}", .{account});
+    } else if (plan.len > 0) {
+        try out.print(" · {s}", .{try planName(arena, plan)});
+    }
+    if (pool.len > 0) try out.print(" · {s}", .{pool});
+    return aw.toOwnedSlice();
 }
 
 /// "12% of burn unattributed", or "" when nothing is unexplained.
@@ -118,7 +154,7 @@ pub fn summaryText(
 ) ![]const u8 {
     var aw: Writer.Allocating = .init(arena);
     const out = &aw.writer;
-    if (plan.len > 0) try out.print("{c}{s} · ", .{ std.ascii.toUpper(plan[0]), plan[1..] });
+    if (plan.len > 0) try out.print("{s} · ", .{try planName(arena, plan)});
     const cost = if (price) |known| try priceText(arena, known.usd) else "no plan price";
     try out.writeAll(cost);
     if (cap_multiplier) |cap| try out.print(" · ≈{s}× list blended", .{try number(arena, cap)});
@@ -155,7 +191,7 @@ fn writeNote(out: *Writer, arena: Allocator, facts: NoteFacts) Writer.Error!void
         return;
     };
     try writeWindows(out, calibration);
-    try writePrice(out, facts);
+    try writePrice(out, arena, facts);
     if (facts.unattributed) |share| {
         if (share >= 0.05) try out.print(" {d:.0}% of the burn is not explained by local messages (other clients?).", .{share * 100});
     }
@@ -186,21 +222,29 @@ fn brand(provider_id: []const u8) []const u8 {
     return providerName(provider_id);
 }
 
-fn writePrice(out: *Writer, facts: NoteFacts) Writer.Error!void {
+/// "ChatGPT Plus", "Claude Max 5x"; "OpenCode Go" when the plan name is already the brand's last word.
+fn brandedPlan(arena: Allocator, facts: NoteFacts) Writer.Error![]const u8 {
+    const name = brand(facts.provider_id);
+    const plan = planName(arena, facts.plan) catch return error.WriteFailed;
+    if (mem.endsWith(u8, name, plan)) return name;
+    return arena.print("{s} {s}", .{ name, plan }) catch error.WriteFailed;
+}
+
+fn writePrice(out: *Writer, arena: Allocator, facts: NoteFacts) Writer.Error!void {
     const known = facts.price orelse {
         try out.writeAll(" No plan price on file, so values are a share of a month, not dollars.");
         return;
     };
     switch (known.source) {
-        .plan => try out.print(" Priced as {s} {s} at ${d:.0}/mo.", .{ brand(facts.provider_id), facts.plan, known.usd }),
-        .provider => try writeDefault(out, facts, known.usd),
+        .plan => try out.print(" Priced as {s} at ${d:.0}/mo.", .{ try brandedPlan(arena, facts), known.usd }),
+        .provider => try writeDefault(out, arena, facts, known.usd),
         .credential, .pool => {},
     }
 }
 
-fn writeDefault(out: *Writer, facts: NoteFacts, usd: f64) Writer.Error!void {
+fn writeDefault(out: *Writer, arena: Allocator, facts: NoteFacts, usd: f64) Writer.Error!void {
     if (facts.plan.len > 0) {
-        try out.print(" No price for {s} {s}; using the provider default ${d:.0}/mo (set plans.{s}.{s} in plans.json).", .{ brand(facts.provider_id), facts.plan, usd, facts.provider_id, facts.plan });
+        try out.print(" No price for {s}; using the provider default ${d:.0}/mo (set plans.{s}.{s} in plans.json).", .{ try brandedPlan(arena, facts), usd, facts.provider_id, facts.plan });
         return;
     }
     try out.print(" Plan price ${d:.0}/month is the provider default", .{usd});

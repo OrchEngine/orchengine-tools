@@ -35,6 +35,7 @@ const schema_sql =
     \\  credential_id TEXT NOT NULL DEFAULT '',
     \\  pool TEXT NOT NULL DEFAULT '',
     \\  plan TEXT NOT NULL DEFAULT '',
+    \\  account TEXT NOT NULL DEFAULT '',
     \\  window TEXT,
     \\  percent_remaining REAL NOT NULL,
     \\  resets_at_ms INTEGER
@@ -69,6 +70,7 @@ pub fn readingsFromSnapshot(arena: Allocator, snapshot: types.Snapshot) Allocato
                 .credential_id = row.credential_id,
                 .pool = row.pool,
                 .plan = row.plan,
+                .account = row.account orelse "",
                 .window = row.window,
                 .percent_remaining = percent,
                 .resets_at_ms = row.resets_at_ms,
@@ -100,10 +102,13 @@ pub fn load(arena: Allocator, io: Io, db_path: []const u8, since_ms: i64) Error!
     if (!try version.step() or version.columnInt(0) == 0) return &.{};
     if (version.columnInt(0) > schema_version) return error.UnsupportedSchemaVersion;
 
-    var stmt = try db.prepare(
-        "SELECT t_ms, row_id, provider_id, credential_id, pool, plan, window, percent_remaining, resets_at_ms" ++
-            " FROM readings WHERE t_ms >= ?1 ORDER BY row_id, credential_id, t_ms",
-    );
+    // A file made before the account column existed reads as having no account names.
+    var stmt = try db.prepare(if (try hasAccountColumn(&db))
+        "SELECT t_ms, row_id, provider_id, credential_id, pool, plan, window, percent_remaining, resets_at_ms, account" ++
+            " FROM readings WHERE t_ms >= ?1 ORDER BY row_id, credential_id, t_ms"
+    else
+        "SELECT t_ms, row_id, provider_id, credential_id, pool, plan, window, percent_remaining, resets_at_ms, '' AS account" ++
+            " FROM readings WHERE t_ms >= ?1 ORDER BY row_id, credential_id, t_ms");
     defer stmt.deinit();
     try stmt.bindInt(1, since_ms);
     var list: std.ArrayList(types.Reading) = .empty;
@@ -116,6 +121,7 @@ pub fn load(arena: Allocator, io: Io, db_path: []const u8, since_ms: i64) Error!
             .credential_id = if (credential.len == 0) null else try arena.dupe(u8, credential),
             .pool = try arena.dupe(u8, stmt.columnText(4) orelse ""),
             .plan = try arena.dupe(u8, stmt.columnText(5) orelse ""),
+            .account = try arena.dupe(u8, stmt.columnText(9) orelse ""),
             .window = if (stmt.columnText(6)) |name| std.meta.stringToEnum(types.Window, name) else null,
             .percent_remaining = stmt.columnDouble(7),
             .resets_at_ms = stmt.columnOptionalInt(8),
@@ -196,6 +202,7 @@ fn fromLegacy(arena: Allocator, line: LegacyLine) Allocator.Error!types.Reading 
         .provider_id = line.providerId,
         .pool = line.family orelse legacyPool(line.providerId, row_id, window),
         .plan = try legacyPlan(arena, line.account orelse ""),
+        .account = try legacyAccount(arena, line.account orelse ""),
         .window = window,
         .percent_remaining = line.percentRemaining,
         .resets_at_ms = if (line.resetsAt) |text| parseIso8601Ms(text) else null,
@@ -210,6 +217,18 @@ fn legacyPlan(arena: Allocator, account: []const u8) Allocator.Error![]const u8 
     const open = mem.findLast(u8, trimmed, "(") orelse return "";
     const plan = mem.trim(u8, trimmed[open + 1 .. trimmed.len - 1], " ");
     return std.ascii.allocLowerString(arena, plan);
+}
+
+/// The display name without a trailing `(plan)` that only repeats it: `"Plus (Plus)"` →
+/// `Plus`, `"Nubank (go)"` stays.
+fn legacyAccount(arena: Allocator, account: []const u8) Allocator.Error![]const u8 {
+    const trimmed = mem.trim(u8, account, " ");
+    const open = mem.findLast(u8, trimmed, "(") orelse return arena.dupe(u8, trimmed);
+    if (trimmed.len < 3 or trimmed[trimmed.len - 1] != ')') return arena.dupe(u8, trimmed);
+    const name = mem.trim(u8, trimmed[0..open], " ");
+    const plan = mem.trim(u8, trimmed[open + 1 .. trimmed.len - 1], " ");
+    if (name.len > 0 and std.ascii.eqlIgnoreCase(name, plan)) return arena.dupe(u8, name);
+    return arena.dupe(u8, trimmed);
 }
 
 /// Row-id segments that name a window rather than a pool (`opencode-go.five_hour`).
@@ -309,8 +328,19 @@ fn ensureSchema(db: *sqlite.Db) Error!void {
     // Every statement is IF NOT EXISTS, so a version-1 file made before
     // `provider_state` existed gains the table without a version bump.
     try db.exec(schema_sql);
+    // Version-1 files made before account names were stored gain the column in place.
+    if (!try hasAccountColumn(db)) try db.exec("ALTER TABLE readings ADD COLUMN account TEXT NOT NULL DEFAULT ''");
     if (current < schema_version) try db.exec("PRAGMA user_version = 1");
     try db.commit();
+}
+
+fn hasAccountColumn(db: *sqlite.Db) Error!bool {
+    var stmt = try db.prepare("PRAGMA table_info(readings)");
+    defer stmt.deinit();
+    while (try stmt.step()) {
+        if (mem.eql(u8, stmt.columnText(1) orelse "", "account")) return true;
+    }
+    return false;
 }
 
 /// Insert in one write transaction; returns how many readings were added.
@@ -324,8 +354,8 @@ fn insertAll(db: *sqlite.Db, readings: []const types.Reading) Error!usize {
     );
     defer latest.deinit();
     var insert = try db.prepare(
-        "INSERT OR IGNORE INTO readings(t_ms, row_id, provider_id, credential_id, pool, plan, window, percent_remaining, resets_at_ms)" ++
-            " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT OR IGNORE INTO readings(t_ms, row_id, provider_id, credential_id, pool, plan, window, percent_remaining, resets_at_ms, account)" ++
+            " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
     );
     defer insert.deinit();
 
@@ -350,6 +380,7 @@ fn insertAll(db: *sqlite.Db, readings: []const types.Reading) Error!usize {
         try insert.bindOptionalText(7, if (reading.window) |window| @tagName(window) else null);
         try insert.bindDouble(8, reading.percent_remaining);
         try insert.bindOptionalInt(9, reading.resets_at_ms);
+        try insert.bindText(10, reading.account);
         _ = try insert.step();
         try insert.reset();
         added += db.changes();
@@ -499,6 +530,66 @@ test "pool is stored and loaded" {
     try std.testing.expectEqualStrings("", all[2].pool);
     try std.testing.expectEqualStrings("", all[0].plan);
     try std.testing.expectEqualStrings("go", all[2].plan);
+}
+
+test "account names are stored and loaded; snapshot rows carry theirs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(arena, io, &tmp, "h.sqlite");
+    const snapshot: types.Snapshot = .{ .generated_at_ms = 5, .providers = &.{.{
+        .id = "anthropic",
+        .name = "Anthropic",
+        .ok = true,
+        .rows = &.{.{ .id = "anthropic.c.weekly", .provider_id = "anthropic", .account = "Max 5x", .credential_id = "c", .label = "Weekly", .percent_remaining = 40, .value_text = "40% left" }},
+    }} };
+    const readings = try readingsFromSnapshot(arena, snapshot);
+    try std.testing.expectEqualStrings("Max 5x", readings[0].account);
+    try record(arena, io, path, readings);
+    const all = try load(arena, io, path, 0);
+    try std.testing.expectEqualStrings("Max 5x", all[0].account);
+}
+
+test "a version-1 file without the account column is upgraded in place and still loads" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(arena, io, &tmp, "old.sqlite");
+    {
+        var db = try sqlite.Db.open(try arena.dupeSentinel(u8, path, 0), .read_write_create);
+        defer db.deinit();
+        try db.exec("CREATE TABLE readings (id INTEGER PRIMARY KEY, t_ms INTEGER NOT NULL, row_id TEXT NOT NULL, provider_id TEXT NOT NULL," ++
+            " credential_id TEXT NOT NULL DEFAULT '', pool TEXT NOT NULL DEFAULT '', plan TEXT NOT NULL DEFAULT ''," ++
+            " window TEXT, percent_remaining REAL NOT NULL, resets_at_ms INTEGER)");
+        try db.exec("CREATE UNIQUE INDEX readings_series_time ON readings(row_id, credential_id, t_ms)");
+        try db.exec("INSERT INTO readings(t_ms, row_id, provider_id, percent_remaining) VALUES (1, 'openai.weekly', 'openai', 50)");
+        try db.exec("PRAGMA user_version = 1");
+    }
+    // A reader that cannot write still sees the old rows, without account names.
+    const before = try load(arena, io, path, 0);
+    try std.testing.expectEqual(@as(usize, 1), before.len);
+    try std.testing.expectEqualStrings("", before[0].account);
+    try record(arena, io, path, &.{.{ .t_ms = 2, .row_id = "openai.weekly", .provider_id = "openai", .account = "Plus", .percent_remaining = 40 }});
+    const after = try load(arena, io, path, 0);
+    try std.testing.expectEqual(@as(usize, 2), after.len);
+    try std.testing.expectEqualStrings("", after[0].account);
+    try std.testing.expectEqualStrings("Plus", after[1].account);
+}
+
+test "legacy account names drop a repeated plan" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("Plus", try legacyAccount(arena, "Plus (Plus)"));
+    try std.testing.expectEqualStrings("Nubank (go)", try legacyAccount(arena, "Nubank (go)"));
+    try std.testing.expectEqualStrings("me@example.com", try legacyAccount(arena, "me@example.com"));
+    try std.testing.expectEqualStrings("", try legacyAccount(arena, ""));
 }
 
 test "identical readings recorded twice at the same time add nothing" {

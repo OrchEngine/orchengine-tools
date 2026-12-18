@@ -29,6 +29,8 @@ pub const Pool = struct {
     key: PoolKey,
     /// The latest non-empty `Reading.plan` among the pool's readings, or "".
     plan: []const u8,
+    /// The latest non-empty `Reading.account` among the pool's readings, or "".
+    account: []const u8,
     /// Distinct logins the pool's provider has series for (a missing credential id counts as one).
     accounts: usize,
     windows: []const WindowIntervals,
@@ -38,6 +40,8 @@ const SeriesEntry = struct {
     key: PoolKey,
     plan: []const u8,
     plan_ms: i64,
+    account: []const u8,
+    account_ms: i64,
     window: types.Window,
     intervals: []const Interval,
     tracked: []const Interval,
@@ -157,10 +161,13 @@ fn entryFor(arena: Allocator, run: []const types.Reading) !?SeriesEntry {
     const last = run[run.len - 1];
     const window = last.window orelse return null;
     const timed = try dedupeTimes(arena, run);
-    const latest = latestPlan(run);
+    const latest_plan = latestNonEmpty(run, "plan");
+    const latest_account = latestNonEmpty(run, "account");
     return .{
-        .plan = latest.plan,
-        .plan_ms = latest.t_ms,
+        .plan = latest_plan.text,
+        .plan_ms = latest_plan.t_ms,
+        .account = latest_account.text,
+        .account_ms = latest_account.t_ms,
         .key = .{
             .provider_id = last.provider_id,
             .pool = last.pool,
@@ -172,12 +179,14 @@ fn entryFor(arena: Allocator, run: []const types.Reading) !?SeriesEntry {
     };
 }
 
-const LatestPlan = struct { plan: []const u8 = "", t_ms: i64 = std.math.minInt(i64) };
+const Latest = struct { text: []const u8 = "", t_ms: i64 = std.math.minInt(i64) };
 
-fn latestPlan(run: []const types.Reading) LatestPlan {
-    var latest: LatestPlan = .{};
+/// The newest non-empty value of a text field (`plan`, `account`) among the readings.
+fn latestNonEmpty(run: []const types.Reading, comptime field: []const u8) Latest {
+    var latest: Latest = .{};
     for (run) |reading| {
-        if (reading.plan.len > 0 and reading.t_ms >= latest.t_ms) latest = .{ .plan = reading.plan, .t_ms = reading.t_ms };
+        const text = @field(reading, field);
+        if (text.len > 0 and reading.t_ms >= latest.t_ms) latest = .{ .text = text, .t_ms = reading.t_ms };
     }
     return latest;
 }
@@ -196,12 +205,77 @@ fn entryLess(_: void, a: SeriesEntry, b: SeriesEntry) bool {
     return calibrate.windowRank(a.window).? < calibrate.windowRank(b.window).?;
 }
 
+/// A login's series: where its readings are, and under which plan.
+const Target = struct {
+    provider_id: []const u8,
+    pool: []const u8,
+    window: types.Window,
+    credential_id: []const u8,
+    plan: []const u8,
+    row_id: []const u8,
+};
+
+fn isTarget(target: Target, reading: types.Reading, credential: []const u8) bool {
+    return mem.eql(u8, target.provider_id, reading.provider_id) and mem.eql(u8, target.pool, reading.pool) and
+        target.window == reading.window.? and mem.eql(u8, target.credential_id, credential) and mem.eql(u8, target.plan, reading.plan);
+}
+
+fn loginTargets(arena: Allocator, readings: []const types.Reading) ![]Target {
+    var targets: std.ArrayList(Target) = .empty;
+    for (readings) |reading| {
+        const credential = reading.credential_id orelse continue;
+        for (targets.items) |known| {
+            if (isTarget(known, reading, credential)) break;
+        } else try targets.append(arena, .{
+            .provider_id = reading.provider_id,
+            .pool = reading.pool,
+            .window = reading.window.?,
+            .credential_id = credential,
+            .plan = reading.plan,
+            .row_id = reading.row_id,
+        });
+    }
+    return targets.items;
+}
+
+/// The only login a reading of unknown login can belong to: the one login of its provider that
+/// has readings of the same pool and window (and of the same plan, when the reading names one).
+/// Null when none or several do.
+fn soleLogin(targets: []const Target, reading: types.Reading) ?Target {
+    var found: ?Target = null;
+    for (targets) |target| {
+        if (!mem.eql(u8, target.provider_id, reading.provider_id) or !mem.eql(u8, target.pool, reading.pool)) continue;
+        if (target.window != reading.window.?) continue;
+        if (reading.plan.len > 0 and !mem.eql(u8, target.plan, reading.plan)) continue;
+        if (found) |other| {
+            if (!mem.eql(u8, other.credential_id, target.credential_id)) return null;
+        } else found = target;
+    }
+    return found;
+}
+
+/// Readings stored without a login (the legacy history, single-login providers before logins
+/// were recorded) join the login that unambiguously owns their pool and window, so one account
+/// is one pool; ambiguous ones stay a separate pool. They also take the login's row id, so both
+/// halves of the history form one series.
+fn absorbLegacy(arena: Allocator, readings: []types.Reading) !void {
+    const targets = try loginTargets(arena, readings);
+    if (targets.len == 0) return;
+    for (readings) |*reading| {
+        if (reading.credential_id != null) continue;
+        const login = soleLogin(targets, reading.*) orelse continue;
+        reading.credential_id = login.credential_id;
+        reading.row_id = login.row_id;
+    }
+}
+
 /// Every series of the readings (filtered to `only` provider), as one entry per series.
 fn seriesEntries(arena: Allocator, readings: []const types.Reading, only: ?[]const u8) ![]SeriesEntry {
     var sorted: std.ArrayList(types.Reading) = .empty;
     for (readings) |reading| {
         if (usable(reading, only)) try sorted.append(arena, reading);
     }
+    try absorbLegacy(arena, sorted.items);
     mem.sort(types.Reading, sorted.items, {}, seriesOrder);
     var entries: std.ArrayList(SeriesEntry) = .empty;
     var start: usize = 0;
@@ -227,7 +301,8 @@ pub fn buildPools(arena: Allocator, readings: []const types.Reading, only: ?[]co
         while (end < entries.len and keyOrder(entries[start].key, entries[end].key) == .eq) end += 1;
         try pools.append(arena, .{
             .key = entries[start].key,
-            .plan = poolPlan(entries[start..end]),
+            .plan = poolLatest(entries[start..end], "plan"),
+            .account = poolLatest(entries[start..end], "account"),
             .accounts = logins[start],
             .windows = try windowsOf(arena, entries[start..end]),
         });
@@ -236,12 +311,15 @@ pub fn buildPools(arena: Allocator, readings: []const types.Reading, only: ?[]co
     return pools.items;
 }
 
-fn poolPlan(group: []const SeriesEntry) []const u8 {
-    var latest: LatestPlan = .{};
+/// The newest non-empty `plan` or `account` among a pool's series.
+fn poolLatest(group: []const SeriesEntry, comptime field: []const u8) []const u8 {
+    var latest: Latest = .{};
     for (group) |entry| {
-        if (entry.plan.len > 0 and entry.plan_ms >= latest.t_ms) latest = .{ .plan = entry.plan, .t_ms = entry.plan_ms };
+        const text = @field(entry, field);
+        const at = @field(entry, field ++ "_ms");
+        if (text.len > 0 and at >= latest.t_ms) latest = .{ .text = text, .t_ms = at };
     }
-    return latest.plan;
+    return latest.text;
 }
 
 fn windowsOf(arena: Allocator, group: []const SeriesEntry) ![]WindowIntervals {

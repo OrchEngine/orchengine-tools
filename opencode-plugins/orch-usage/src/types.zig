@@ -92,6 +92,9 @@ pub const Reading = struct {
     pool: []const u8 = "",
     /// `Row.plan` of the row this reading came from.
     plan: []const u8 = "",
+    /// `Row.account` of the row this reading came from: the name the user knows the login by
+    /// ("Plus", "Work", "Max 5x"), or "" when the row had none.
+    account: []const u8 = "",
     window: ?Window = null,
     percent_remaining: f64,
     resets_at_ms: ?i64 = null,

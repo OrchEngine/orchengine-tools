@@ -18,6 +18,7 @@ pub const Opts = struct {
     login: ?[]const u8 = null,
     pool: []const u8 = "",
     plan: []const u8 = "",
+    account: []const u8 = "",
     resets: ?i64 = reset_far,
 };
 
@@ -39,6 +40,7 @@ pub fn reading(at: i64, percent: f64, opts: Opts) types.Reading {
         .credential_id = opts.login,
         .pool = opts.pool,
         .plan = opts.plan,
+        .account = opts.account,
         .window = opts.window,
         .percent_remaining = percent,
         .resets_at_ms = opts.resets,
