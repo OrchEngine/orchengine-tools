@@ -168,7 +168,7 @@ pub fn shortTail(key: []const u8, max: usize) []const u8 {
 pub fn aliasOf(label: []const u8, provider_name: []const u8) ?[]const u8 {
     const alias = mem.trim(u8, label, " \t\r\n");
     if (alias.len == 0) return null;
-    if (containsEmail(alias)) return null;
+    if (safeAccount(alias) == null) return null;
     const generic = [_][]const u8{ "default", "oauth", "api key", "openai", "anthropic", "claude" };
     for (generic) |name| if (std.ascii.eqlIgnoreCase(alias, name)) return null;
     if (std.ascii.eqlIgnoreCase(alias, provider_name)) return null;
@@ -230,11 +230,13 @@ pub fn redactEmails(arena: Allocator, text: []const u8) Allocator.Error![]const 
     return out.toOwnedSlice(arena);
 }
 
-/// The central safeguard for account labels: a label that holds an email is
-/// dropped (null), whoever produced it.
+/// The central safeguard for account labels: a label that holds an `@` is
+/// dropped (null), whoever produced it. Any `@`, not just a whole address, so
+/// that this is exactly what `history.purgeStoredEmails` looks for: a stored
+/// label it would match again would make every open clean and rewrite the file.
 pub fn safeAccount(account: ?[]const u8) ?[]const u8 {
     const text = account orelse return null;
-    return if (containsEmail(text)) null else text;
+    return if (mem.findScalar(u8, text, '@') != null) null else text;
 }
 
 // ---------------------------------------------------------------------------
@@ -376,7 +378,9 @@ test "aliasOf never returns an email, alone or inside a longer label" {
     try testing.expect(aliasOf("me@example.com", "OpenAI") == null);
     try testing.expect(aliasOf("me@example.com (Pro)", "OpenAI") == null);
     try testing.expect(aliasOf("Work: first.last+tag@sub.example.com", "OpenAI") == null);
-    try testing.expectEqualStrings("Team @ home", aliasOf("Team @ home", "OpenAI").?);
+    // Any `@` counts, the same rule as the stored-email purge.
+    try testing.expect(aliasOf("Team @ home", "OpenAI") == null);
+    try testing.expect(safeAccount("Team @ home") == null);
 }
 
 test "emails are found and redacted wherever they sit in the text" {
