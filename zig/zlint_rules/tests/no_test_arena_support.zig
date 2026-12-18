@@ -10,7 +10,16 @@ pub fn expectPass(
     rule: zlint.lint.Rule,
     source_text: [:0]const u8,
 ) !void {
-    const diagnostics = try run(allocator, rule, source_text);
+    return expectPassAt(allocator, rule, source_text, "test.zig");
+}
+
+pub fn expectPassAt(
+    allocator: std.mem.Allocator,
+    rule: zlint.lint.Rule,
+    source_text: [:0]const u8,
+    pathname: []const u8,
+) !void {
+    const diagnostics = try runAt(allocator, rule, source_text, pathname);
     if (diagnostics) |list| {
         deinit(allocator, list);
         return error.ExpectedPass;
@@ -23,7 +32,17 @@ pub fn expectFailCount(
     source_text: [:0]const u8,
     expected: usize,
 ) !void {
-    const diagnostics = try run(allocator, rule, source_text);
+    return expectFailCountAt(allocator, rule, source_text, expected, "test.zig");
+}
+
+pub fn expectFailCountAt(
+    allocator: std.mem.Allocator,
+    rule: zlint.lint.Rule,
+    source_text: [:0]const u8,
+    expected: usize,
+    pathname: []const u8,
+) !void {
+    const diagnostics = try runAt(allocator, rule, source_text, pathname);
     if (diagnostics == null) return error.ExpectedFailure;
     const list = diagnostics.?;
     defer deinit(allocator, list);
@@ -37,15 +56,16 @@ pub fn expectFailCount(
     }
 }
 
-fn run(
+fn runAt(
     allocator: std.mem.Allocator,
     rule: zlint.lint.Rule,
     source_text: [:0]const u8,
+    pathname: []const u8,
 ) !?Diagnostic.List {
     var source = try zlint.Source.fromString(
         allocator,
         try allocator.dupeSentinel(u8, source_text, 0),
-        try allocator.dupe(u8, "test.zig"),
+        try allocator.dupe(u8, pathname),
     );
     defer source.deinit();
 

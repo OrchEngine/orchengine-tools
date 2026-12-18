@@ -42,10 +42,20 @@ pub fn run(
     rule: zlint.lint.Rule,
     source_text: [:0]const u8,
 ) !?Diagnostic.List {
+    return runAt(allocator, rule, source_text, "test.zig");
+}
+
+/// Lint `source_text` as if it were read from `pathname`.
+pub fn runAt(
+    allocator: std.mem.Allocator,
+    rule: zlint.lint.Rule,
+    source_text: [:0]const u8,
+    pathname: []const u8,
+) !?Diagnostic.List {
     var source = try zlint.Source.fromString(
         allocator,
         try allocator.dupeSentinel(u8, source_text, 0),
-        try allocator.dupe(u8, "test.zig"),
+        try allocator.dupe(u8, pathname),
     );
     defer source.deinit();
 

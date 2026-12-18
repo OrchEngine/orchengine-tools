@@ -48,6 +48,10 @@
 //! function invalidates the entry and the finding becomes an error again. The
 //! diagnostic message carries the fingerprint for the baseline generator.
 //!
+//! `file` is repo-relative and matches the linted path on whole components, so
+//! `src/foo.zig` also matches `./src/foo.zig` and `/abs/repo/src/foo.zig`. That
+//! keeps the baseline valid from a subdirectory or with absolute paths.
+//!
 //! ## Suppression
 //!
 //! Use zlint's disable directives for one-off exceptions, with a reason:
@@ -63,6 +67,7 @@
 
 const std = @import("std");
 const mem = std.mem;
+const Allocator = mem.Allocator;
 const zlint = @import("zlint");
 
 const Ast = zlint.Semantic.Ast;
@@ -142,7 +147,7 @@ pub fn runOnce(self: *const AssertDensity, ctx: *LinterContext) void {
             .{ctx.spanN(idx)},
         );
 
-        if (isBaselined(self.baseline, path, name, fingerprint_text)) {
+        if (isBaselined(ctx, self.baseline, path, name, fingerprint_text)) {
             reportAt(ctx, diag, .warning);
         } else {
             ctx.report(diag);
@@ -163,18 +168,59 @@ pub fn runOnce(self: *const AssertDensity, ctx: *LinterContext) void {
 }
 
 fn isBaselined(
+    ctx: *LinterContext,
     entries: []const BaselineEntry,
     path: []const u8,
     function: []const u8,
     hash: []const u8,
 ) bool {
+    var real: ?[:0]u8 = null;
+    defer if (real) |resolved| ctx.gpa.free(resolved);
+    var resolved_once = false;
+
     for (entries) |entry| {
         if (!mem.eql(u8, entry.hash, hash)) continue;
-        if (!mem.eql(u8, entry.file, path)) continue;
         if (!mem.eql(u8, entry.function, function)) continue;
-        return true;
+        if (pathMatches(path, entry.file)) return true;
+        // Resolve lazily, only for an entry whose function and hash already match.
+        if (!resolved_once) {
+            resolved_once = true;
+            real = realSourcePath(ctx);
+        }
+        if (real) |resolved| {
+            if (pathMatches(resolved, entry.file)) return true;
+        }
     }
     return false;
+}
+
+/// Absolute real path of the linted file, or null when it cannot be resolved
+/// (an in-memory source, or a file that no longer exists). This is what makes a
+/// repo-relative entry match when zlint runs from a subdirectory. The caller
+/// frees the result with `ctx.gpa`.
+fn realSourcePath(ctx: *LinterContext) ?[:0]u8 {
+    const pathname = ctx.source.pathname orelse return null;
+    if (pathname.len == 0) return null;
+    return std.Io.Dir.cwd().realPathFileAlloc(ctx.io, pathname, ctx.gpa) catch null;
+}
+
+/// True when `pathname` names the file `allowed`: both are equal, or `allowed`
+/// is a trailing run of whole path components. A leading `./` is ignored on
+/// both sides, so `ok.zig` matches `src/ok.zig` but not `src/notok.zig`.
+fn pathMatches(pathname: []const u8, allowed: []const u8) bool {
+    const path = trimDotSlash(pathname);
+    const want = trimDotSlash(allowed);
+    if (want.len == 0) return false;
+    if (mem.eql(u8, path, want)) return true;
+    if (path.len <= want.len) return false;
+    if (!mem.endsWith(u8, path, want)) return false;
+    return path[path.len - want.len - 1] == '/';
+}
+
+fn trimDotSlash(path: []const u8) []const u8 {
+    var rest = path;
+    while (mem.startsWith(u8, rest, "./")) rest = rest["./".len..];
+    return rest;
 }
 
 const capture_max = 16;
@@ -681,6 +727,59 @@ test AssertDensity {
         if (diagnostic.err.severity == .err) errors += 1;
     }
     try t.expect(errors >= 1);
+
+    // The baseline is repo-relative; it must match however the file is named.
+    const baseline_paths = [_][]const u8{
+        "test.zig",
+        "./test.zig",
+        "src/test.zig",
+        "./src/test.zig",
+        "/abs/repo/src/test.zig",
+        "sub/../test.zig",
+    };
+    for (baseline_paths) |path| {
+        try expectSeverityAt(t.allocator, baselined_rule, failing, path, .warning);
+    }
+
+    // Matching is by whole path components, not by string suffix.
+    const other_paths = [_][]const u8{ "nottest.zig", "src/nottest.zig", "test.zig.bak", "" };
+    for (other_paths) |path| {
+        try expectSeverityAt(t.allocator, baselined_rule, failing, path, .err);
+    }
+
+    const nested_entries = [_]AssertDensity.BaselineEntry{
+        .{ .file = "src/test.zig", .function = "parse", .hash = hash },
+    };
+    var nested_impl = AssertDensity{ .baseline = &nested_entries };
+    try expectSeverityAt(t.allocator, nested_impl.rule(), failing, "/abs/repo/src/test.zig", .warning);
+    try expectSeverityAt(t.allocator, nested_impl.rule(), failing, "test.zig", .err);
+    try expectSeverityAt(t.allocator, nested_impl.rule(), failing, "other/test.zig", .err);
+
+    // From a subdirectory the given path lacks the repo prefix; the real path of
+    // a file that exists restores it. `build.zig` is in the test cwd.
+    const cwd = try std.process.currentPathAlloc(std.testing.io, t.allocator);
+    defer t.allocator.free(cwd);
+    const via_cwd = try t.allocator.print("{s}/build.zig", .{std.Io.Dir.path.basename(cwd)});
+    defer t.allocator.free(via_cwd);
+    const cwd_entries = [_]AssertDensity.BaselineEntry{
+        .{ .file = via_cwd, .function = "parse", .hash = hash },
+    };
+    var cwd_impl = AssertDensity{ .baseline = &cwd_entries };
+    try expectSeverityAt(t.allocator, cwd_impl.rule(), failing, "build.zig", .warning);
+    try expectSeverityAt(t.allocator, cwd_impl.rule(), failing, "missing.zig", .err);
+}
+
+fn expectSeverityAt(
+    allocator: Allocator,
+    rule_value: zlint.lint.Rule,
+    source: [:0]const u8,
+    path: []const u8,
+    expected: Severity,
+) !void {
+    const list = (try support.runAt(allocator, rule_value, source, path)) orelse return error.ExpectedFailure;
+    defer support.deinit(allocator, list);
+    try std.testing.expectEqual(@as(usize, 1), list.items.len);
+    try std.testing.expectEqual(expected, list.items[0].err.severity);
 }
 
 fn fingerprintFromDiagnostics(diagnostics: zlint.linter.lint_context.Diagnostic.List) []const u8 {

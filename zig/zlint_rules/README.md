@@ -38,6 +38,18 @@ compatibility fork. Custom rules and project policy live here.
   with no allowlist.
 - `no_deprecated.zig` — deprecated Zig 0.17.1 std APIs, with replacements
 
+## Path options
+
+`forbid-casts` and `no-test-arena` take `allow_paths`, and `assert-density`
+baseline entries take a `file`. All three are repo-relative paths matched on
+whole path components against the path zlint was given, after dropping a
+leading `./`. `src/ok.zig` matches `src/ok.zig`, `./src/ok.zig` and
+`/abs/repo/src/ok.zig`. When the given path does not match, the rule also
+tries the file's real path (resolved from the working directory), so results
+do not depend on where zlint runs. It
+does not match `src/notok.zig`; `ok.zig` matches `src/ok.zig` but not
+`src/notok.zig`.
+
 ## Build
 
 Builds on macOS (aarch64 and x86_64) and Linux.
