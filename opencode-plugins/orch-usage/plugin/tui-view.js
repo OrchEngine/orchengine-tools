@@ -70,7 +70,8 @@ export function poolOptions(pools) {
   return pools.map((pool) => ({
     title: pool.label,
     value: pool.id,
-    description: pool.note || undefined,
+    description:
+      [pool.summary_text, pool.unattributed_text, pool.note].filter((part) => part).join(" · ") || undefined,
     footer: `${pool.models.length} model${pool.models.length === 1 ? "" : "s"}`,
   }));
 }

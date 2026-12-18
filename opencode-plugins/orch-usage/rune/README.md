@@ -7,7 +7,7 @@ plugin's RPC `orchengine.usage` returns and computes nothing:
   (`label`, `value_text`, `detail_text`, a meter from `percent_remaining`), "Summary only" fold,
   the server's last refresh error, a **Refresh from providers** button.
 - **Allowance view** (`/allowance-panel`, or the panel's *Allowance* button): pools, baseline
-  model, `note`, each model's `value_text`, confidence and samples, `unattributed_share`.
+  `summary_text`, `note`, each model's `value_text`, confidence and samples, `summary_text` and `unattributed_text`.
 - **Composer pill**: the lowest row's `value_text` (the session provider's when the host says
   which), with a warning tone under 25% and danger under 10%.
 - **Model picker meter**: `Models.SetGoUsage` from the `opencode-go` rows, when all three windows exist.

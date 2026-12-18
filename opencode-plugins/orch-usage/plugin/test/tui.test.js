@@ -37,7 +37,7 @@ test("allowance pools and models are drawn from the report", () => {
   assert.deepEqual(pool, {
     title: "OpenAI Plus",
     value: "openai:cred_1",
-    description: "10% of burn could not be attributed",
+    description: "Plus · $20/mo · baseline gpt-5 · 10% of burn unattributed · 10% of burn could not be attributed",
     footer: "2 models",
   });
   const models = modelOptions(pools[0]);

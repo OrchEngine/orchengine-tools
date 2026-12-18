@@ -221,7 +221,7 @@ async function main() {
         assert.strictEqual(pill.tone, "danger");
     });
 
-    await scenario("the allowance view shows value_text, note, confidence and unattributed_share as given", {
+    await scenario("the allowance view shows value_text, note, confidence, summary_text and unattributed_text as given", {
         rpc: (method) => (method === "allowance" ? ok(allowance) : ok(stateOf(snapshot))),
     }, async (a) => {
         await a.press("Allowance");
@@ -235,7 +235,9 @@ async function main() {
         assert(text.includes("not enough data"), "value_text without a multiplier");
         assert(text.includes("high confidence · 14 samples"), text);
         assert(text.includes("10% of burn could not be attributed"), "note");
-        assert(text.includes("Unattributed share: 0.1"), text);
+        assert(text.includes("Plus · $20/mo · baseline gpt-5"), "summary_text");
+        assert(text.includes("10% of burn unattributed"), "unattributed_text");
+        assert(!/hare/.test(text), "no raw share line");
         await a.press("Quota");
         assert(a.text().includes("42% left"), "back to the limits view");
     });

@@ -60,7 +60,9 @@
  * @property {number | null} [plan_usd_month]
  * @property {string | null} [baseline_model]
  * @property {ModelMultiplier[]} models
- * @property {number} unattributed_share 0..1
+ * @property {number} unattributed_share 0..1, for sorting and meters only
+ * @property {string} [unattributed_text] Ready to show, "" when none.
+ * @property {string} [summary_text] Ready to show, for example "Plus · $20/mo · baseline gpt-5".
  * @property {string} note
  */
 

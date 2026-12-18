@@ -19,7 +19,7 @@ const ui = require("@opencode/ui");
  * @typedef {{ provider_id: string, model_id: string, multiplier?: number | null, relative?: number | null,
  *   samples: number, confidence: string, api_usd: number, value_text: string }} ModelMultiplier
  * @typedef {{ id: string, label: string, plan_usd_month?: number | null, baseline_model?: string | null,
- *   models: ModelMultiplier[], unattributed_share: number, note: string }} AllowancePool
+ *   models: ModelMultiplier[], unattributed_share: number, unattributed_text?: string, summary_text?: string, note: string }} AllowancePool
  * @typedef {{ version: number, generated_at_ms: number, pools: AllowancePool[] }} AllowanceReport
  * @typedef {{ report: AllowanceReport | null, error: string | null }} AllowanceState
  */
@@ -364,7 +364,7 @@ module.exports = plugin.defineWindow((ctx) => {
         // Every figure and sentence below is the server's, drawn as given.
         report.pools.forEach((pool) => {
             const groupKids = [ui.text(pool.label, { size: 13, weight: "semibold" })];
-            if (pool.baseline_model) groupKids.push(ui.text("Baseline model: " + pool.baseline_model, { color: "text-weak", size: 12 }));
+            if (pool.summary_text) groupKids.push(ui.text(pool.summary_text, { color: "text-weak", size: 12 }));
             if (pool.note) groupKids.push(ui.text(pool.note, { color: "text-weak", size: 12 }));
             (pool.models || []).forEach((m) => {
                 groupKids.push(ui.row({ gap: 8, w: "full" }, [
@@ -373,7 +373,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     ui.text(m.confidence + " confidence · " + m.samples + " samples", { color: "text-weak", size: 12 }),
                 ]));
             });
-            groupKids.push(ui.text("Unattributed share: " + pool.unattributed_share, { color: "text-weak", size: 12 }));
+            if (pool.unattributed_text) groupKids.push(ui.text(pool.unattributed_text, { color: "text-weak", size: 12 }));
             kids.push(ui.col({ gap: 4, w: "full" }, groupKids));
         });
         return kids;

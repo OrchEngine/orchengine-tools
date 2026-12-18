@@ -1,4 +1,3 @@
-#:schema ../plugin.schema.json
 id = "orch-usage"
 name = "Usage"
 version = "0.1.0"
