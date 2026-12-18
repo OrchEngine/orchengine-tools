@@ -126,7 +126,7 @@ test "pool labels use the account or the plan, never an id or an e-mail address"
     const a = arena.allocator();
     try std.testing.expectEqualStrings("OpenAI · Plus", try format.poolLabel(a, "openai", "", "Plus", "plus"));
     try std.testing.expectEqualStrings("Claude · Max 5x", try format.poolLabel(a, "anthropic", "", "", "max_5x"));
-    try std.testing.expectEqualStrings("Claude · Work · weekly_opus", try format.poolLabel(a, "anthropic", "weekly_opus", "Work", "max_20x"));
+    try std.testing.expectEqualStrings("Claude · Work · Opus weekly", try format.poolLabel(a, "anthropic", "weekly_opus", "Work", "max_20x"));
     try std.testing.expectEqualStrings("Antigravity · Gemini", try format.poolLabel(a, "google-agy", "gemini", "me@example.com", ""));
     try std.testing.expectEqualStrings("OpenCode Go · Go", try format.poolLabel(a, "opencode-go", "", "", "go"));
     try std.testing.expectEqualStrings("OpenAI", try format.poolLabel(a, "openai", "", "", ""));
