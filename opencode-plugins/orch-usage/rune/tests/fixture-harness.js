@@ -270,10 +270,51 @@ async function main() {
         });
     });
 
-    await scenario("commands: toggle, allowance and refresh", {
+    await scenario("the Review view shows the server's texts and a day picker (today, yesterday, 7 days)", {
+        rpc: (method, input) => {
+            if (method === "review") {
+                const report = readFixture("review.json");
+                if (input.days === 7) report.day = "last 7 days";
+                return ok({ report: report, error: null });
+            }
+            return ok(stateOf(snapshot));
+        },
+    }, async (a) => {
+        await a.press("Review");
+        const first = a.state.rpcCalls.find((c) => c.method === "review");
+        assert(first, "review RPC called");
+        assert.deepStrictEqual(first.input, { day: "today" });
+        assert.strictEqual(first.opts.timeout, 60);
+        let text = a.text();
+        assert(text.includes("[● Review]") || text.includes("[Review]"), text);
+        assert(text.includes("2025-12-17 (Europe/Lisbon)"), text);
+        assert(text.includes("Plus Weekly") && text.includes("18% left ⚠") && text.includes("resets Dec 19, 15:04"), "quota lines");
+        assert(text.includes("3 sessions (+1 subagents) · $12.50"), "at a glance");
+        assert(text.includes("Active 1.5h · inactive 1h"), text);
+        assert(text.includes("Refactor the parser") && text.includes("$9.10") && text.includes("1.1h · 3 redundant reads"), "top sessions");
+        assert(text.includes("Fix CI") && text.includes("0.4h · useful"), "outcome on a session");
+        assert(!text.includes("Free chat"), "sessions without value are not top sessions");
+        assert(text.includes("openai/gpt-5#high") && text.includes("useful: 1 sessions · $3.40") && text.includes("unlabeled: 1 sessions"), text);
+        assert(text.includes("Try range reads before full-file reads"), "experiments");
+        await a.press("Yesterday");
+        assert.deepStrictEqual(a.state.rpcCalls.filter((c) => c.method === "review").pop().input, { day: "yesterday" });
+        await a.press("7 days");
+        assert.deepStrictEqual(a.state.rpcCalls.filter((c) => c.method === "review").pop().input, { days: 7 });
+        assert(a.text().includes("last 7 days"));
+        assert(!a.state.services.includes("Process"), "no process spawning");
+    });
+
+    await scenario("a review failure keeps the error visible", {
+        rpc: (method) => (method === "review" ? ok({ report: null, error: "orch-usage review timed out after 30s" }) : ok(stateOf(snapshot))),
+    }, async (a) => {
+        await a.press("Review");
+        assert(a.text().includes("orch-usage review timed out after 30s"));
+    });
+
+    await scenario("commands: toggle, allowance, review and refresh", {
         rpc: () => ok(stateOf(snapshot)),
     }, async (a) => {
-        assert.deepStrictEqual(Object.keys(a.state.commands).sort(), ["allowance", "refresh", "toggle"]);
+        assert.deepStrictEqual(Object.keys(a.state.commands).sort(), ["allowance", "refresh", "review", "toggle"]);
         assert.strictEqual(a.state.commands.toggle.slash.name, "quota-panel", "no clash with the server's /quota");
         a.state.commands.refresh.run();
         await flush();

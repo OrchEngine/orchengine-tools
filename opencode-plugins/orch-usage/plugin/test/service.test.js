@@ -224,3 +224,60 @@ test("locateBinary prefers ORCH_USAGE_BIN, else zig-out next to the plugin", () 
   assert.equal(locateBinary({ ORCH_USAGE_BIN: "/opt/orch-usage" }), "/opt/orch-usage");
   assert.match(locateBinary({}), /orch-usage\/zig-out\/bin\/orch-usage$/);
 });
+
+test("review runs review report --json --no-save with a day or a day count", async () => {
+  await withFake({}, async (calls) => {
+    const { service } = makeService();
+    const today = await service.review({});
+    assert.equal(today.error, null);
+    assert.equal(today.report?.totals.list_text, "$12.50");
+    await service.review({ day: "yesterday" });
+    await service.review({ day: "2025-12-17" });
+    await service.review({ days: 7 });
+    assert.deepEqual(
+      calls().map((call) => call.args.join(" ")),
+      [
+        "review report --json --no-save --day today",
+        "review report --json --no-save --day yesterday",
+        "review report --json --no-save --day 2025-12-17",
+        "review report --json --no-save --days 7",
+      ],
+    );
+    assert.ok(calls().every((call) => call.stdin === ""), "no logins for the review");
+  });
+});
+
+test("review refuses bad arguments before spawning", async () => {
+  await withFake({}, async (calls) => {
+    const { service } = makeService();
+    for (const input of [{ day: "--out" }, { day: "2025-13-01" }, { days: 0 }, { days: 1000 }, { day: "today", days: 3 }]) {
+      const out = await service.review(input);
+      assert.equal(out.report, null);
+      assert.ok(out.error, JSON.stringify(input));
+    }
+    assert.equal(calls().length, 0);
+  });
+});
+
+test("review failures and timeouts come back as short errors", async () => {
+  await withFake({ FAKE_MODE: "fail" }, async () => {
+    const { service } = makeService();
+    assert.match((await service.review({})).error ?? "", /orch-usage review exited with code 3/);
+  });
+  await withFake({ FAKE_MODE: "hang" }, async () => {
+    const { service } = makeService({ reviewTimeoutMs: 200 });
+    assert.match((await service.review({})).error ?? "", /orch-usage review timed out/);
+  });
+  await withFake({ FAKE_MODE: "badjson" }, async () => {
+    const { service } = makeService();
+    assert.match((await service.review({})).error ?? "", /invalid JSON/);
+  });
+});
+
+test("the review text is the Markdown report, without --json", async () => {
+  await withFake({}, async (calls) => {
+    const { service } = makeService();
+    assert.equal(await service.text("review", { days: 7 }), "# AI usage review\n\nreview markdown");
+    assert.deepEqual(calls()[0]?.args, ["review", "report", "--no-save", "--days", "7"]);
+  });
+});

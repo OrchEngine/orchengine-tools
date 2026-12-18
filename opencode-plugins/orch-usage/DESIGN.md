@@ -129,6 +129,9 @@ JS with `// @ts-check` + JSDoc, checked by `tsc --noEmit` (`allowJs`,
 - `snapshot` → last `Snapshot` (cached in memory), `refresh` → run `quota --record --json`.
 - `allowance` → `allowance --json`.
 - event `changed` → every new snapshot.
+- `review` `{day?, days?}` → `review report --json --no-save` (`{report, error}`); the `/usage-review`
+  slash command posts the Markdown report. The TUI "Usage review" dialog and the Rune Review tab draw
+  its `*_text` fields; the labels flow of the old TypeScript TUI is not wired yet.
 
 A timer (default 10 min, `ORCH_USAGE_INTERVAL_MS`) runs `refresh`; the binary
 also enforces a per-provider minimum spacing (Anthropic 5 min). `/quota` and `/allowance` slash

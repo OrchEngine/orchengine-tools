@@ -41,6 +41,18 @@ export function parseAllowanceArguments(text) {
   return input;
 }
 
+/**
+ * The `/usage-review` arguments: `today`, `yesterday`, `YYYY-MM-DD`, `N days` (or `N`, `Nd`).
+ * @param {string} text
+ * @returns {import("./types.js").ReviewInput}
+ */
+export function parseReviewArguments(text) {
+  const word = text.trim().toLowerCase();
+  if (word === "") return { day: "today" };
+  const count = /^(\d+)\s*(d|days?)?$/.exec(word);
+  return count ? { days: Number(count[1]) } : { day: word };
+}
+
 export default Plugin.define({
   id: "orchengine.usage.server",
   async setup(ctx) {
@@ -67,6 +79,7 @@ export default Plugin.define({
       // A manual refresh joins the timer's run when one is in flight.
       refresh: async () => service.refresh({ force: true }),
       allowance: async (input) => service.allowance(input ?? {}),
+      review: async (input) => service.review(input ?? {}),
     });
 
     /**
@@ -114,6 +127,20 @@ export default Plugin.define({
             report = `Couldn't read the allowance: ${scrub(messageOf(error))}`;
           }
           await postReport(invocation.sessionID, "allowance", report);
+        },
+      });
+      editor.add({
+        name: "usage-review",
+        description: "AI usage review: today (default), yesterday, YYYY-MM-DD or N days.",
+        async execute(invocation) {
+          let report;
+          try {
+            const input = parseReviewArguments(invocation.prompt.text);
+            report = (await service.text("review", input)) || "No usage in that range.";
+          } catch (error) {
+            report = `Couldn't build the usage review: ${scrub(messageOf(error))}`;
+          }
+          await postReport(invocation.sessionID, "usage-review", report);
         },
       });
     });

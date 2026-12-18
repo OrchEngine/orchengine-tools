@@ -109,4 +109,72 @@
  * @property {string | null} error
  */
 
+/**
+ * One stored quota reading in the review (`QuotaLine` in review_types.zig).
+ * @typedef {object} ReviewQuotaLine
+ * @property {string} provider_id
+ * @property {string} row_id
+ * @property {string} label
+ * @property {number} percent_remaining
+ * @property {string} value_text
+ * @property {string} [detail_text]
+ * @property {boolean} [low]
+ */
+
+/**
+ * @typedef {object} ReviewSession
+ * @property {string} session_id
+ * @property {string} title
+ * @property {boolean} is_subagent
+ * @property {number} list_usd Only for ordering; the report lists sessions highest first.
+ * @property {string} active_text
+ * @property {string} list_text
+ * @property {string[]} flags
+ * @property {string | null} [outcome]
+ */
+
+/**
+ * @typedef {object} ReviewModel
+ * @property {string} key
+ * @property {string} list_text
+ */
+
+/**
+ * @typedef {object} ReviewLabelSummary
+ * @property {string} outcome
+ * @property {number} sessions
+ * @property {string} list_text
+ */
+
+/**
+ * `ReviewReport` of review_types.zig, only the fields the UIs draw.
+ * @typedef {object} ReviewReport
+ * @property {number} version
+ * @property {string} day `YYYY-MM-DD` or `last N days`.
+ * @property {string} timezone
+ * @property {number} generated_at_ms
+ * @property {ReviewQuotaLine[]} quota
+ * @property {{ sessions: number, subagent_sessions: number, active_text: string, idle_text: string, list_text: string }} totals
+ * @property {ReviewSession[]} sessions
+ * @property {ReviewModel[]} models
+ * @property {ReviewLabelSummary[]} label_summary
+ * @property {number} unlabeled_sessions
+ * @property {Array<{ id: string, text: string }>} done
+ * @property {string[]} experiments
+ */
+
+/**
+ * The range of a review: a day (`today`, `yesterday`, `YYYY-MM-DD`) or the last N days.
+ * Neither means today.
+ * @typedef {object} ReviewInput
+ * @property {string} [day]
+ * @property {number} [days]
+ */
+
+/**
+ * @typedef {object} ReviewOutput
+ * @property {ReviewReport | null} report
+ * @property {string | null} error
+ */
+
 export {};

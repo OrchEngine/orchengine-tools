@@ -22,6 +22,16 @@ const ui = require("@opencode/ui");
  *   models: ModelMultiplier[], unattributed_share: number, unattributed_text?: string, summary_text?: string, note: string }} AllowancePool
  * @typedef {{ version: number, generated_at_ms: number, pools: AllowancePool[] }} AllowanceReport
  * @typedef {{ report: AllowanceReport | null, error: string | null }} AllowanceState
+ * @typedef {{ provider_id: string, row_id: string, label: string, percent_remaining: number,
+ *   value_text: string, detail_text?: string, low?: boolean }} ReviewQuotaLine
+ * @typedef {{ session_id: string, title: string, is_subagent: boolean, list_usd: number, active_text: string,
+ *   list_text: string, flags: string[], outcome?: string | null }} ReviewSession
+ * @typedef {{ version: number, day: string, timezone: string, generated_at_ms: number, quota: ReviewQuotaLine[],
+ *   totals: { sessions: number, subagent_sessions: number, active_text: string, idle_text: string, list_text: string },
+ *   sessions: ReviewSession[], models: Array<{ key: string, list_text: string }>,
+ *   label_summary: Array<{ outcome: string, sessions: number, list_text: string }>, unlabeled_sessions: number,
+ *   experiments: string[] }} ReviewReport
+ * @typedef {{ report: ReviewReport | null, error: string | null }} ReviewState
  */
 
 const RPC_ID = "orchengine.usage";
@@ -32,6 +42,15 @@ const AUTO_MIN_MS = 60000;
 const SNAPSHOT_TIMEOUT_S = 30;
 const REFRESH_TIMEOUT_S = 120;
 const ALLOWANCE_TIMEOUT_S = 60;
+const REVIEW_TIMEOUT_S = 60;
+const TOP_SESSIONS = 5;
+const TOP_MODELS = 3;
+// The review's day picker: the RPC input of each range.
+const REVIEW_RANGES = [
+    { key: "today", title: "Today", input: { day: "today" } },
+    { key: "yesterday", title: "Yesterday", input: { day: "yesterday" } },
+    { key: "7", title: "7 days", input: { days: 7 } },
+];
 
 module.exports = plugin.defineWindow((ctx) => {
     const Layout = ctx.GetService("Layout");
@@ -55,7 +74,11 @@ module.exports = plugin.defineWindow((ctx) => {
     let state = null;
     /** @type {AllowanceState | null} */
     let allowance = null;
-    let mode = "limits"; // "limits" | "allowance"
+    let mode = "limits"; // "limits" | "allowance" | "review"
+    let reviewRange = "today";
+    /** @type {Record<string, ReviewState & { atMs: number }>} */
+    const reviews = {};
+    let reviewFetching = false;
     let folded = false;
     let fetching = false;
     let allowanceFetching = false;
@@ -66,7 +89,7 @@ module.exports = plugin.defineWindow((ctx) => {
     let knownDirectory = "";
 
     function panelVersion() {
-        return changed.Version() + ":" + mode + ":" + (folded ? "f" : "a");
+        return changed.Version() + ":" + mode + ":" + reviewRange + ":" + (folded ? "f" : "a");
     }
 
     /** @param {unknown} v */
@@ -200,6 +223,31 @@ module.exports = plugin.defineWindow((ctx) => {
             })
             .catch((err) => { allowance = { report: allowance ? allowance.report : null, error: errorText(err) }; })
             .then(() => { allowanceFetching = false; changed.Fire(); });
+    }
+
+    /** @param {boolean} manual */
+    function loadReview(manual) {
+        const key = reviewRange;
+        const range = REVIEW_RANGES.find((r) => r.key === key) || REVIEW_RANGES[0];
+        const have = reviews[key];
+        const now = Date.now();
+        if (reviewFetching) return;
+        if (!manual && have && now - have.atMs < AUTO_MIN_MS) return;
+        reviewFetching = true;
+        changed.Fire();
+        call("review", range.input, REVIEW_TIMEOUT_S)
+            .then((out) => {
+                if (!out || typeof out !== "object" || !("report" in out)) throw new Error("Usage server plugin sent an unexpected answer");
+                reviews[key] = {
+                    report: out.report && Array.isArray(out.report.sessions) ? out.report : null,
+                    error: typeof out.error === "string" ? out.error : null,
+                    atMs: Date.now(),
+                };
+            })
+            .catch((err) => {
+                reviews[key] = { report: have ? have.report : null, error: errorText(err), atMs: Date.now() };
+            })
+            .then(() => { reviewFetching = false; changed.Fire(); });
     }
 
     // ---- views of the server's rows ---------------------------------------------------
@@ -379,22 +427,97 @@ module.exports = plugin.defineWindow((ctx) => {
         return kids;
     }
 
+    /** @param {any} view */
+    function reviewKids(view) {
+        const kids = [];
+        const picker = REVIEW_RANGES.map((r) => ui.button({
+            text: (r.key === reviewRange ? "● " : "") + r.title,
+            size: "small",
+            onPress: view.Handler(() => { reviewRange = r.key; changed.Fire(); }),
+        }));
+        kids.push(ui.row({ gap: 8, w: "full" }, picker));
+        const have = reviews[reviewRange];
+        if (!have) {
+            kids.push(ui.text(reviewFetching ? "Building the review…" : "No review loaded yet.", { size: 12 }));
+            return kids;
+        }
+        if (reviewFetching) kids.push(ui.text("Building the review…", { color: "text-weak", size: 12 }));
+        if (have.error) kids.push(ui.text(have.error, { color: "status-danger", size: 12 }));
+        const report = have.report;
+        if (!report) return kids;
+        /** @type {UiTextProps} */
+        const weak = { color: "text-weak", size: 12 };
+        kids.push(ui.text(report.day + " (" + report.timezone + ")", { size: 13, weight: "semibold" }));
+        // Every text below is the server's, drawn as given.
+        if (report.quota.length) {
+            const group = [ui.text("Quota", { size: 13, weight: "semibold" })];
+            report.quota.forEach((q) => {
+                group.push(ui.row({ gap: 8, w: "full" }, [
+                    ui.text(q.label, { size: 12 }),
+                    ui.text(q.value_text + (q.low ? " ⚠" : ""), { size: 12, weight: "semibold", color: q.low ? "status-danger" : undefined }),
+                    ui.text(q.detail_text || "", weak),
+                ]));
+            });
+            kids.push(ui.col({ gap: 4, w: "full" }, group));
+        }
+        const t = report.totals;
+        kids.push(ui.col({ gap: 4, w: "full" }, [
+            ui.text("At a glance", { size: 13, weight: "semibold" }),
+            ui.text(t.sessions + " sessions" + (t.subagent_sessions > 0 ? " (+" + t.subagent_sessions + " subagents)" : "") + " · " + t.list_text, { size: 12 }),
+            ui.text("Active " + t.active_text + " · inactive " + t.idle_text, weak),
+        ]));
+        const top = report.sessions.filter((x) => x.list_usd > 0).slice(0, TOP_SESSIONS);
+        if (top.length) {
+            const group = [ui.text("Top sessions", { size: 13, weight: "semibold" })];
+            top.forEach((x) => {
+                group.push(ui.row({ gap: 8, w: "full" }, [
+                    ui.text(x.title, { size: 12 }),
+                    ui.text(x.list_text, { size: 12, weight: "semibold" }),
+                    ui.text([x.active_text].concat(x.flags, x.outcome ? [x.outcome] : []).join(" · "), weak),
+                ]));
+            });
+            kids.push(ui.col({ gap: 4, w: "full" }, group));
+        }
+        if (report.models.length) {
+            const group = [ui.text("Models", { size: 13, weight: "semibold" })];
+            report.models.slice(0, TOP_MODELS).forEach((m) => {
+                group.push(ui.row({ gap: 8, w: "full" }, [ui.text(m.key, { size: 12 }), ui.text(m.list_text, { size: 12, weight: "semibold" })]));
+            });
+            kids.push(ui.col({ gap: 4, w: "full" }, group));
+        }
+        if (report.label_summary.length || report.unlabeled_sessions > 0) {
+            const group = [ui.text("Outcomes", { size: 13, weight: "semibold" })];
+            report.label_summary.forEach((l) => {
+                group.push(ui.text(l.outcome + ": " + l.sessions + " sessions · " + l.list_text, { size: 12 }));
+            });
+            if (report.unlabeled_sessions > 0) group.push(ui.text("unlabeled: " + report.unlabeled_sessions + " sessions", weak));
+            kids.push(ui.col({ gap: 4, w: "full" }, group));
+        }
+        if (report.experiments.length) {
+            const group = [ui.text("Experiments", { size: 13, weight: "semibold" })];
+            report.experiments.forEach((e) => group.push(ui.text(e, weak)));
+            kids.push(ui.col({ gap: 4, w: "full" }, group));
+        }
+        return kids;
+    }
+
     /** @param {any} view @param {any} props */
     function buildPanel(view, props) {
         if (mode === "allowance") loadAllowance(false);
+        else if (mode === "review") loadReview(false);
         else load("auto");
         const kids = [];
+        /** @param {string} text @param {string} target @param {string} help */
+        const tab = (text, target, help) => ui.button({
+            text: mode === target ? "● " + text : text,
+            help: help,
+            size: "small",
+            onPress: view.Handler(() => { mode = target; changed.Fire(); }),
+        });
         const header = [
-            ui.text(mode === "allowance" ? "Allowance" : "Quota left", { size: 14, weight: "semibold" }),
-            ui.button({
-                text: mode === "allowance" ? "Quota" : "Allowance",
-                help: mode === "allowance" ? "Back to the quota limits" : "Per-model subscription multipliers",
-                size: "small",
-                onPress: view.Handler(() => {
-                    mode = mode === "allowance" ? "limits" : "allowance";
-                    changed.Fire();
-                }),
-            }),
+            tab("Quota", "limits", "Quota left by provider"),
+            tab("Allowance", "allowance", "Per-model subscription multipliers"),
+            tab("Review", "review", "Usage review: today, yesterday or 7 days"),
         ];
         if (mode === "limits") {
             header.push(ui.button({
@@ -405,18 +528,24 @@ module.exports = plugin.defineWindow((ctx) => {
             }));
         }
         kids.push(ui.row({ gap: 8, w: "full" }, header));
-        (mode === "allowance" ? allowanceKids(view) : limitsKids(view)).forEach((k) => kids.push(k));
+        (mode === "allowance" ? allowanceKids(view) : mode === "review" ? reviewKids(view) : limitsKids(view)).forEach((k) => kids.push(k));
 
-        const busy = mode === "allowance" ? allowanceFetching : fetching;
+        const busy = mode === "allowance" ? allowanceFetching : mode === "review" ? reviewFetching : fetching;
         kids.push(ui.button({
-            text: busy ? "Working…" : (mode === "allowance" ? "Reload allowance" : "Refresh from providers"),
+            text: busy ? "Working…" : (mode === "allowance" ? "Reload allowance" : mode === "review" ? "Reload review" : "Refresh from providers"),
             help: mode === "allowance"
                 ? "Recomputes the multipliers from the quota history"
-                : "Asks every provider for fresh quota now",
+                : mode === "review"
+                    ? "Builds the review again from OpenCode's history"
+                    : "Asks every provider for fresh quota now",
             size: "small",
             disabled: busy,
             loading: busy,
-            onPress: view.Handler(() => { if (mode === "allowance") loadAllowance(true); else load("manual"); }),
+            onPress: view.Handler(() => {
+                if (mode === "allowance") loadAllowance(true);
+                else if (mode === "review") loadReview(true);
+                else load("manual");
+            }),
         }));
         if (typeof ctx.AddWindow === "function" && Windows && typeof Windows.Open === "function") {
             kids.push(ui.button({
@@ -521,6 +650,16 @@ module.exports = plugin.defineWindow((ctx) => {
         slash: { name: "allowance-panel" },
         run: () => {
             mode = "allowance";
+            changed.Fire();
+            Layout.TogglePanel("main");
+        },
+    });
+    ctx.AddCommand({
+        id: "review",
+        title: "Usage: Show review",
+        slash: { name: "review-panel" },
+        run: () => {
+            mode = "review";
             changed.Fire();
             Layout.TogglePanel("main");
         },

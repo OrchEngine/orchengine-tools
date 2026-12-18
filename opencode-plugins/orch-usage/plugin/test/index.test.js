@@ -1,13 +1,22 @@
 // @ts-check
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import plugin, { parseAllowanceArguments } from "../index.js";
+import plugin, { parseAllowanceArguments, parseReviewArguments } from "../index.js";
 import { FAKE_BIN, SECRET, withFake } from "./helpers.js";
 
 test("/allowance arguments: a number is the days, any other word the provider", () => {
   assert.deepEqual(parseAllowanceArguments(""), {});
   assert.deepEqual(parseAllowanceArguments("openai 14"), { provider: "openai", days: 14 });
   assert.deepEqual(parseAllowanceArguments("7"), { days: 7 });
+});
+
+test("/usage-review arguments", () => {
+  assert.deepEqual(parseReviewArguments(""), { day: "today" });
+  assert.deepEqual(parseReviewArguments("Yesterday"), { day: "yesterday" });
+  assert.deepEqual(parseReviewArguments("2025-12-17"), { day: "2025-12-17" });
+  assert.deepEqual(parseReviewArguments("7 days"), { days: 7 });
+  assert.deepEqual(parseReviewArguments("30d"), { days: 30 });
+  assert.deepEqual(parseReviewArguments("3"), { days: 3 });
 });
 
 /** A fake plugin context that records what the plugin registers and posts. */
@@ -55,7 +64,7 @@ test("setup registers the RPC, the slash commands and the report hooks; samples 
     const { ctx, seen } = fakeContext();
     const cleanup = await plugin.setup(ctx);
     assert.equal(seen.definition.id, "orchengine.usage");
-    assert.deepEqual(Object.keys(seen.commands).sort(), ["allowance", "quota"]);
+    assert.deepEqual(Object.keys(seen.commands).sort(), ["allowance", "quota", "usage-review"]);
     assert.deepEqual(seen.hooks.sort(), ["compaction", "context", "generate", "title"]);
 
     // setup started the first (unforced) sample; a manual refresh is forced, so it runs once
@@ -66,6 +75,8 @@ test("setup registers the RPC, the slash commands and the report hooks; samples 
     assert.ok(seen.events.some((/** @type {any} */ e) => e.name === "changed"));
     assert.equal((await seen.handlers.snapshot({})).error, null);
     assert.equal((await seen.handlers.allowance({ days: 7 })).report.pools.length, 1);
+    assert.equal((await seen.handlers.review({ days: 7 })).report.totals.sessions, 3);
+    assert.equal((await seen.handlers.review(undefined)).error, null);
 
     assert.deepEqual(seen.subscribed.types, ["credential.updated", "credential.switched"]);
     assert.ok(calls().some((call) => call.args.join(" ") === "integrations --json"), "asks the binary which logins it wants");
@@ -76,7 +87,12 @@ test("setup registers the RPC, the slash commands and the report hooks; samples 
 
     await seen.commands.quota.execute({ sessionID: "ses_1", prompt: { text: "" } });
     await seen.commands.allowance.execute({ sessionID: "ses_1", prompt: { text: "openai 3" } });
-    assert.equal(seen.prompts.length, 2);
+    await seen.commands["usage-review"].execute({ sessionID: "ses_1", prompt: { text: "7 days" } });
+    assert.equal(seen.prompts.length, 3);
+    assert.equal(seen.prompts[2].text, "[orch-usage report]\n# AI usage review\n\nreview markdown\n[End of orch-usage report]");
+    assert.equal(seen.prompts[2].resume, false);
+    assert.ok(seen.prompts[2].metadata.orchUsage);
+    assert.ok(calls().some((call) => call.args.join(" ") === "review report --no-save --days 7"));
     assert.match(seen.prompts[0].text, /^\[orch-usage report\]\nquota text report\n\[End of orch-usage report\]$/);
     assert.equal(seen.prompts[0].resume, false);
     assert.ok(seen.prompts[0].metadata.orchUsage);

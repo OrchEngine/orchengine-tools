@@ -10,6 +10,8 @@ import { runBinary, scrub, secretStrings } from "./binary.js";
 /** @typedef {import("./types.js").UsageState} UsageState */
 /** @typedef {import("./types.js").AllowanceInput} AllowanceInput */
 /** @typedef {import("./types.js").AllowanceOutput} AllowanceOutput */
+/** @typedef {import("./types.js").ReviewInput} ReviewInput */
+/** @typedef {import("./types.js").ReviewOutput} ReviewOutput */
 /** @typedef {import("./types.js").Credential} Credential */
 
 /**
@@ -20,6 +22,7 @@ import { runBinary, scrub, secretStrings } from "./binary.js";
 export const DEFAULT_INTERVAL_MS = 10 * 60_000;
 export const DEFAULT_QUOTA_TIMEOUT_MS = 60_000;
 export const DEFAULT_ALLOWANCE_TIMEOUT_MS = 30_000;
+export const DEFAULT_REVIEW_TIMEOUT_MS = 30_000;
 const MIN_INTERVAL_MS = 1_000;
 
 /**
@@ -95,6 +98,30 @@ export function allowanceArgs(input) {
 }
 
 /**
+ * The binary arguments of a review report. Only `today`, `yesterday`, a calendar date or a day
+ * count pass: they come from the RPC or from text a user typed after a slash command.
+ * @param {ReviewInput} input
+ * @returns {string[]}
+ */
+export function reviewArgs(input) {
+  if (input.day !== undefined && input.days !== undefined) throw new Error("give a day or a number of days, not both");
+  if (input.days !== undefined) {
+    if (!Number.isInteger(input.days) || input.days < 1 || input.days > 365) {
+      throw new Error("days must be a whole number from 1 to 365");
+    }
+    return ["--days", String(input.days)];
+  }
+  const day = input.day ?? "today";
+  const date = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
+  const valid =
+    day === "today" ||
+    day === "yesterday" ||
+    (date !== null && Number(date[2]) >= 1 && Number(date[2]) <= 12 && Number(date[3]) >= 1 && Number(date[3]) <= 31);
+  if (!valid) throw new Error("day must be today, yesterday or YYYY-MM-DD");
+  return ["--day", day];
+}
+
+/**
  * @typedef {object} ServiceOptions
  * @property {(options: { force: boolean }) => Promise<Credential[]>} readCredentials OpenCode's
  *   resolved logins; `force` skips the reader's cache (a manual refresh).
@@ -104,6 +131,7 @@ export function allowanceArgs(input) {
  * @property {number} [intervalMs]
  * @property {number} [quotaTimeoutMs]
  * @property {number} [allowanceTimeoutMs]
+ * @property {number} [reviewTimeoutMs]
  */
 
 /** @param {ServiceOptions} options */
@@ -111,6 +139,7 @@ export function createUsageService(options) {
   const intervalMs = options.intervalMs ?? DEFAULT_INTERVAL_MS;
   const quotaTimeoutMs = options.quotaTimeoutMs ?? DEFAULT_QUOTA_TIMEOUT_MS;
   const allowanceTimeoutMs = options.allowanceTimeoutMs ?? DEFAULT_ALLOWANCE_TIMEOUT_MS;
+  const reviewTimeoutMs = options.reviewTimeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS;
   const log = options.log ?? (() => {});
 
   /** @type {Snapshot | null} */
@@ -219,16 +248,48 @@ export function createUsageService(options) {
   }
 
   /**
-   * The binary's plain-text report, for the slash commands. Rejects with a short error.
-   * @param {"quota" | "allowance"} command
-   * @param {AllowanceInput} [input]
+   * The usage review as JSON (no history snapshot is saved).
+   * @param {ReviewInput} input
+   * @returns {Promise<ReviewOutput>}
+   */
+  async function review(input) {
+    try {
+      const stdout = await runBinary({
+        bin: options.bin,
+        args: ["review", "report", "--json", "--no-save", ...reviewArgs(input)],
+        timeoutMs: reviewTimeoutMs,
+      });
+      const report = parseJson(stdout, "review");
+      if (!report || typeof report.day !== "string" || !Array.isArray(report.sessions)) {
+        throw new Error("orch-usage review printed an unexpected answer");
+      }
+      return { report, error: null };
+    } catch (cause) {
+      return { report: null, error: scrub(messageOf(cause)) };
+    }
+  }
+
+  /**
+   * The binary's plain-text report, for the slash commands (the review's is Markdown).
+   * Rejects with a short error.
+   * @param {"quota" | "allowance" | "review"} command
+   * @param {AllowanceInput | ReviewInput} [input]
    */
   async function text(command, input = {}) {
+    if (command === "review") {
+      return (
+        await runBinary({
+          bin: options.bin,
+          args: ["review", "report", "--no-save", ...reviewArgs(/** @type {ReviewInput} */ (input))],
+          timeoutMs: reviewTimeoutMs,
+        })
+      ).trimEnd();
+    }
     if (command === "quota") return (await runQuota([], true)).trimEnd();
     return (
       await runBinary({
         bin: options.bin,
-        args: ["allowance", ...allowanceArgs(input)],
+        args: ["allowance", ...allowanceArgs(/** @type {AllowanceInput} */ (input))],
         timeoutMs: allowanceTimeoutMs,
       })
     ).trimEnd();
@@ -249,5 +310,5 @@ export function createUsageService(options) {
     await inFlight;
   }
 
-  return { snapshot: state, refresh, allowance, text, start, stop };
+  return { snapshot: state, refresh, allowance, review, text, start, stop };
 }

@@ -8,6 +8,7 @@
  * - `snapshot`  -> `UsageState`: the last snapshot, instantly.
  * - `refresh`   -> `UsageState`: runs `orch-usage quota --record --json`, then answers.
  * - `allowance` `{ provider?, days? }` -> `{ report, error }`: `orch-usage allowance --json`.
+ * - `review`    `{ day?, days? }` -> `{ report, error }`: `orch-usage review report --json --no-save`.
  * Event `changed` carries a `UsageState` after every refresh.
  */
 
@@ -15,6 +16,8 @@
 /** @typedef {import("./types.js").UsageState} UsageState */
 /** @typedef {import("./types.js").AllowanceInput} AllowanceInput */
 /** @typedef {import("./types.js").AllowanceOutput} AllowanceOutput */
+/** @typedef {import("./types.js").ReviewInput} ReviewInput */
+/** @typedef {import("./types.js").ReviewOutput} ReviewOutput */
 
 /**
  * What a client's `client.rpc(UsageRpc)` answers, typed: the schemas carry no TypeScript types
@@ -23,6 +26,7 @@
  * @property {(input: {}, options: CallOptions) => Promise<UsageState>} snapshot
  * @property {(input: {}, options: CallOptions) => Promise<UsageState>} refresh
  * @property {(input: AllowanceInput, options: CallOptions) => Promise<AllowanceOutput>} allowance
+ * @property {(input: ReviewInput, options: CallOptions) => Promise<ReviewOutput>} review
  * @property {{ on(name: "changed", handler: (event: { location?: { directory: string }, data: UsageState }) => void, options?: { signal?: AbortSignal }): () => void }} events
  */
 
@@ -86,6 +90,23 @@ function checkAllowanceInput(value) {
 }
 
 /** @param {unknown} value */
+function checkReviewInput(value) {
+  if (!isRecord(value)) return "input must be an object";
+  if (value.day !== undefined && typeof value.day !== "string") return "day must be a string";
+  if (value.days !== undefined && (typeof value.days !== "number" || !Number.isInteger(value.days))) {
+    return "days must be a whole number";
+  }
+  return null;
+}
+
+/** @param {unknown} value */
+function checkReviewOutput(value) {
+  if (!isRecord(value)) return "output must be an object";
+  if (value.report !== null && !isRecord(value.report)) return "report must be an object or null";
+  return value.error === null || typeof value.error === "string" ? null : "error must be text or null";
+}
+
+/** @param {unknown} value */
 function checkAllowanceOutput(value) {
   if (!isRecord(value)) return "output must be an object";
   if (value.report !== null && !isRecord(value.report)) return "report must be an object or null";
@@ -110,6 +131,10 @@ export const UsageRpc = {
     allowance: {
       input: schema(checkAllowanceInput, { emptyInput: true }),
       output: schema(checkAllowanceOutput),
+    },
+    review: {
+      input: schema(checkReviewInput, { emptyInput: true }),
+      output: schema(checkReviewOutput),
     },
   },
 };
