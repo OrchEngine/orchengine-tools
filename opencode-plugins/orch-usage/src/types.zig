@@ -28,7 +28,11 @@ pub const Window = enum { five_hour, daily, weekly, monthly, other };
 /// One quota line, display-ready: UIs draw `label`, `value_text` and
 /// `detail_text` as they are and use the raw numbers only for meters/sorting.
 pub const Row = struct {
-    /// `<provider_id>.<key>`, for example `openai.weekly`. Stable across runs.
+    /// Unique within a snapshot and stable across runs and across adding or
+    /// removing other logins: `<provider_id>[.<pool>].<key>`, plus
+    /// `.<sanitized full credential id>` before `<key>` for providers with one
+    /// row set per login (`openai.<credential>.weekly`). Never derive meaning
+    /// from it; use `provider_id`, `pool`, `credential_id` and `window`.
     id: []const u8,
     provider_id: []const u8,
     /// Account name shown to the user, for example "Plus".
@@ -36,6 +40,11 @@ pub const Row = struct {
     /// `Credential.id` of the login this row belongs to; null when the
     /// provider has a single shared quota.
     credential_id: ?[]const u8 = null,
+    /// The quota pool inside the provider this row meters, set by the provider:
+    /// `gemini` / `claude_gpt` (Antigravity), `weekly_fable` (Anthropic's
+    /// Fable-only limit), or "" when the row meters the provider's whole quota.
+    /// The allowance estimator routes messages by this, never by parsing `id`.
+    pool: []const u8 = "",
     /// Short label: "5h", "Weekly", "Monthly", "Balance".
     label: []const u8,
     window: ?Window = null,
@@ -71,6 +80,8 @@ pub const Reading = struct {
     row_id: []const u8,
     provider_id: []const u8,
     credential_id: ?[]const u8 = null,
+    /// `Row.pool` of the row this reading came from.
+    pool: []const u8 = "",
     window: ?Window = null,
     percent_remaining: f64,
     resets_at_ms: ?i64 = null,
