@@ -164,6 +164,14 @@ fn isContainerDecl(tag: Node.Tag) bool {
         .container_decl_two_trailing,
         .container_decl_arg,
         .container_decl_arg_trailing,
+        // Duplicated in mutual_type_cycles.zig: each rule file is compiled
+        // standalone, so there is no shared module to import it from.
+        .tagged_union,
+        .tagged_union_trailing,
+        .tagged_union_two,
+        .tagged_union_two_trailing,
+        .tagged_union_enum_tag,
+        .tagged_union_enum_tag_trailing,
         => true,
         else => false,
     };
@@ -291,6 +299,25 @@ test TestAliasPlacement {
             \\test "adds" {
             \\    const holder = Holder{};
             \\    try testing.expect(holder.value == 0);
+            \\}
+            \\
+            ,
+            .count = 1,
+        },
+        .{
+            // Alias in the header, above a `union(enum)` declaration.
+            .source =
+            \\const std = @import("std");
+            \\const testing = std.testing;
+            \\
+            \\const Shape = union(enum) {
+            \\    circle: f32,
+            \\    square: f32,
+            \\};
+            \\
+            \\test "adds" {
+            \\    const shape: Shape = .{ .circle = 1 };
+            \\    try testing.expect(shape.circle == 1);
             \\}
             \\
             ,
