@@ -1,7 +1,7 @@
 //! The sampled quota history: orch-usage's own SQLite database (WAL mode).
 //!
 //! One table, `readings`, holds one row per sampled percent. A series is a
-//! `(row_id, credential_id)` pair. `credential_id` and `pool` are stored as `''`
+//! `(row_id, credential_id)` pair. `credential_id`, `pool` and `plan` are stored as `''`
 //! when absent (NOT NULL), because SQLite treats NULLs as distinct in a unique
 //! index and would not dedupe them; `load` maps `''` back to null / "".
 //! `(row_id, credential_id, t_ms)` is unique, so re-recording or re-importing
@@ -32,6 +32,7 @@ const schema_sql =
     \\  provider_id TEXT NOT NULL,
     \\  credential_id TEXT NOT NULL DEFAULT '',
     \\  pool TEXT NOT NULL DEFAULT '',
+    \\  plan TEXT NOT NULL DEFAULT '',
     \\  window TEXT,
     \\  percent_remaining REAL NOT NULL,
     \\  resets_at_ms INTEGER
@@ -40,7 +41,7 @@ const schema_sql =
     \\CREATE INDEX IF NOT EXISTS readings_time ON readings(t_ms);
 ;
 
-/// One reading per row that has a percent (carrying the row's `pool`), stamped
+/// One reading per row that has a percent (carrying the row's `pool` and `plan`), stamped
 /// with the snapshot's `generated_at_ms`. Providers that failed (`ok = false`) contribute nothing.
 pub fn readingsFromSnapshot(arena: Allocator, snapshot: types.Snapshot) Allocator.Error![]types.Reading {
     var list: std.ArrayList(types.Reading) = .empty;
@@ -55,6 +56,7 @@ pub fn readingsFromSnapshot(arena: Allocator, snapshot: types.Snapshot) Allocato
                 .provider_id = row.provider_id,
                 .credential_id = row.credential_id,
                 .pool = row.pool,
+                .plan = row.plan,
                 .window = row.window,
                 .percent_remaining = percent,
                 .resets_at_ms = row.resets_at_ms,
@@ -87,7 +89,7 @@ pub fn load(arena: Allocator, io: Io, db_path: []const u8, since_ms: i64) Error!
     if (version.columnInt(0) > schema_version) return error.UnsupportedSchemaVersion;
 
     var stmt = try db.prepare(
-        "SELECT t_ms, row_id, provider_id, credential_id, pool, window, percent_remaining, resets_at_ms" ++
+        "SELECT t_ms, row_id, provider_id, credential_id, pool, plan, window, percent_remaining, resets_at_ms" ++
             " FROM readings WHERE t_ms >= ?1 ORDER BY row_id, credential_id, t_ms",
     );
     defer stmt.deinit();
@@ -101,9 +103,10 @@ pub fn load(arena: Allocator, io: Io, db_path: []const u8, since_ms: i64) Error!
             .provider_id = try arena.dupe(u8, stmt.columnText(2) orelse ""),
             .credential_id = if (credential.len == 0) null else try arena.dupe(u8, credential),
             .pool = try arena.dupe(u8, stmt.columnText(4) orelse ""),
-            .window = if (stmt.columnText(5)) |name| std.meta.stringToEnum(types.Window, name) else null,
-            .percent_remaining = stmt.columnDouble(6),
-            .resets_at_ms = stmt.columnOptionalInt(7),
+            .plan = try arena.dupe(u8, stmt.columnText(5) orelse ""),
+            .window = if (stmt.columnText(6)) |name| std.meta.stringToEnum(types.Window, name) else null,
+            .percent_remaining = stmt.columnDouble(7),
+            .resets_at_ms = stmt.columnOptionalInt(8),
         });
     }
     return list.toOwnedSlice(arena);
@@ -137,6 +140,8 @@ const LegacyLine = struct {
 ///   or, when the line has no `family`, the same rule applied to `rowId`
 ///   (`google-agy.gemini.weekly` → `gemini`, `anthropic.weekly_fable` → `weekly_fable`,
 ///   `opencode-go.weekly` → "").
+/// - `plan`: the lower-cased text in the last parentheses of `account`
+///   (`"Plus (Plus)"` → `plus`, `"Nubank (go)"` → `go`), else "".
 /// - `window`: `five_hour`→`five_hour`, `day`→`daily`, `week`→`weekly`,
 ///   `month`→`monthly`, anything else (`hour`, `year`, ...) → `other`.
 /// - `resetsAt` (ISO 8601) → `resets_at_ms`; unparseable → null.
@@ -178,10 +183,21 @@ fn fromLegacy(arena: Allocator, line: LegacyLine) Allocator.Error!types.Reading 
         .row_id = row_id,
         .provider_id = line.providerId,
         .pool = line.family orelse legacyPool(line.providerId, row_id, window),
+        .plan = try legacyPlan(arena, line.account orelse ""),
         .window = window,
         .percent_remaining = line.percentRemaining,
         .resets_at_ms = if (line.resetsAt) |text| parseIso8601Ms(text) else null,
     };
+}
+
+/// The lower-cased text inside the last parentheses of a trailing `(...)` in the
+/// account name, or "" (`"Plus (Plus)"` → `plus`, `"me@example.com"` → "").
+fn legacyPlan(arena: Allocator, account: []const u8) Allocator.Error![]const u8 {
+    const trimmed = mem.trim(u8, account, " ");
+    if (trimmed.len < 3 or trimmed[trimmed.len - 1] != ')') return "";
+    const open = mem.findLast(u8, trimmed, "(") orelse return "";
+    const plan = mem.trim(u8, trimmed[open + 1 .. trimmed.len - 1], " ");
+    return std.ascii.allocLowerString(arena, plan);
 }
 
 /// Row-id segments that name a window rather than a pool (`opencode-go.five_hour`).
@@ -296,8 +312,8 @@ fn insertAll(db: *sqlite.Db, readings: []const types.Reading) Error!usize {
     );
     defer latest.deinit();
     var insert = try db.prepare(
-        "INSERT OR IGNORE INTO readings(t_ms, row_id, provider_id, credential_id, pool, window, percent_remaining, resets_at_ms)" ++
-            " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT OR IGNORE INTO readings(t_ms, row_id, provider_id, credential_id, pool, plan, window, percent_remaining, resets_at_ms)" ++
+            " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     );
     defer insert.deinit();
 
@@ -318,9 +334,10 @@ fn insertAll(db: *sqlite.Db, readings: []const types.Reading) Error!usize {
         try insert.bindText(3, reading.provider_id);
         try insert.bindText(4, credential);
         try insert.bindText(5, reading.pool);
-        try insert.bindOptionalText(6, if (reading.window) |window| @tagName(window) else null);
-        try insert.bindDouble(7, reading.percent_remaining);
-        try insert.bindOptionalInt(8, reading.resets_at_ms);
+        try insert.bindText(6, reading.plan);
+        try insert.bindOptionalText(7, if (reading.window) |window| @tagName(window) else null);
+        try insert.bindDouble(8, reading.percent_remaining);
+        try insert.bindOptionalInt(9, reading.resets_at_ms);
         _ = try insert.step();
         try insert.reset();
         added += db.changes();
@@ -344,7 +361,7 @@ test "readingsFromSnapshot keeps percent rows of providers that answered" {
         .generated_at_ms = 5000,
         .providers = &.{
             .{ .id = "openai", .name = "OpenAI", .ok = true, .rows = &.{
-                .{ .id = "openai.weekly", .provider_id = "openai", .credential_id = "cred_plus", .pool = "gemini", .label = "Weekly", .window = .weekly, .percent_remaining = 40, .resets_at_ms = 9000, .value_text = "40% left" },
+                .{ .id = "openai.weekly", .provider_id = "openai", .credential_id = "cred_plus", .pool = "gemini", .plan = "plus", .label = "Weekly", .window = .weekly, .percent_remaining = 40, .resets_at_ms = 9000, .value_text = "40% left" },
                 .{ .id = "openai.balance", .provider_id = "openai", .label = "Balance", .value_text = "$3 left" },
             } },
             .{ .id = "anthropic", .name = "Anthropic", .ok = false, .error_text = "expired", .rows = &.{
@@ -358,6 +375,7 @@ test "readingsFromSnapshot keeps percent rows of providers that answered" {
     try std.testing.expectEqualStrings("openai.weekly", readings[0].row_id);
     try std.testing.expectEqualStrings("cred_plus", readings[0].credential_id.?);
     try std.testing.expectEqualStrings("gemini", readings[0].pool);
+    try std.testing.expectEqualStrings("plus", readings[0].plan);
     try std.testing.expectEqual(types.Window.weekly, readings[0].window.?);
     try std.testing.expectEqual(@as(?i64, 9000), readings[0].resets_at_ms);
 }
@@ -457,13 +475,15 @@ test "pool is stored and loaded" {
     try record(arena, io, path, &.{
         .{ .t_ms = 1, .row_id = "google-agy.gemini.weekly", .provider_id = "google-agy", .pool = "gemini", .percent_remaining = 5 },
         .{ .t_ms = 1, .row_id = "google-agy.claude_gpt.weekly", .provider_id = "google-agy", .pool = "claude_gpt", .percent_remaining = 6 },
-        .{ .t_ms = 1, .row_id = "opencode-go.weekly", .provider_id = "opencode-go", .percent_remaining = 7 },
+        .{ .t_ms = 1, .row_id = "opencode-go.weekly", .provider_id = "opencode-go", .plan = "go", .percent_remaining = 7 },
     });
     const all = try load(arena, io, path, 0);
     try std.testing.expectEqual(@as(usize, 3), all.len);
     try std.testing.expectEqualStrings("claude_gpt", all[0].pool);
     try std.testing.expectEqualStrings("gemini", all[1].pool);
     try std.testing.expectEqualStrings("", all[2].pool);
+    try std.testing.expectEqualStrings("", all[0].plan);
+    try std.testing.expectEqualStrings("go", all[2].plan);
 }
 
 test "identical readings recorded twice at the same time add nothing" {
@@ -570,15 +590,18 @@ test "importJsonl maps legacy lines and is idempotent" {
             // Legacy lines name an account, never a credential id: no login is guessed.
             try std.testing.expectEqual(@as(?[]const u8, null), reading.credential_id);
             try std.testing.expectEqualStrings("", reading.pool);
+            try std.testing.expectEqualStrings("plus", reading.plan);
             try std.testing.expectEqual(@as(f64, 90), reading.percent_remaining);
             try std.testing.expectEqual(@as(?i64, 1_797_529_545_000), reading.resets_at_ms);
             try std.testing.expectEqual(types.Window.five_hour, reading.window.?);
         } else if (mem.eql(u8, reading.row_id, "openai.monthly")) {
             seen_nubank = true;
+            try std.testing.expectEqualStrings("go", reading.plan);
             try std.testing.expectEqual(@as(?[]const u8, null), reading.credential_id);
             try std.testing.expectEqual(types.Window.monthly, reading.window.?);
         } else if (mem.eql(u8, reading.row_id, "google-agy.gemini.weekly")) {
             seen_google = true;
+            try std.testing.expectEqualStrings("", reading.plan);
             try std.testing.expectEqualStrings("gemini", reading.pool);
             try std.testing.expectEqual(@as(?[]const u8, null), reading.credential_id);
         } else if (mem.eql(u8, reading.row_id, "opencode-go.weekly")) {
@@ -606,4 +629,17 @@ test "importJsonl on a missing file reports the read error" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try std.testing.expectError(error.FileNotFound, importJsonl(arena, std.testing.io, "/nonexistent/h.sqlite", "/nonexistent/legacy.jsonl"));
+}
+
+test "legacy plan comes from the last parenthesised text of the account" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("plus", try legacyPlan(arena, "Plus (Plus)"));
+    try std.testing.expectEqualStrings("go", try legacyPlan(arena, "Nubank (go)"));
+    try std.testing.expectEqualStrings("pro", try legacyPlan(arena, "Work (team) (PRO) "));
+    try std.testing.expectEqualStrings("", try legacyPlan(arena, "me@example.com"));
+    try std.testing.expectEqualStrings("", try legacyPlan(arena, "Plus (Plus) extra"));
+    try std.testing.expectEqualStrings("", try legacyPlan(arena, ""));
+    try std.testing.expectEqualStrings("", try legacyPlan(arena, "()"));
 }
