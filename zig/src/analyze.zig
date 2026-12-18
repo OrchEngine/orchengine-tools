@@ -36,6 +36,16 @@ fn buildIndices(model_ptr: *Model) !void {
             } else if (gop.value_ptr.* != no_fn) {
                 gop.value_ptr.* = no_fn;
             }
+
+            // `alias.name()` reaches only the imported file's own declarations,
+            // never the methods of types nested in it.
+            if (model_ptr.fns.items[fn_idx].in_container) continue;
+            const root_gop = try file.root_fn_names.getOrPut(gpa, name);
+            if (!root_gop.found_existing) {
+                root_gop.value_ptr.* = fn_idx;
+            } else if (root_gop.value_ptr.* != no_fn) {
+                root_gop.value_ptr.* = no_fn;
+            }
         }
     }
 
@@ -94,22 +104,29 @@ fn buildIndices(model_ptr: *Model) !void {
             }
 
             if (mem.eql(u8, recv, "self")) {
-                if (caller_info.parent) |parent| {
-                    if (findMethod(model_ptr, caller_file, parent, call.name)) |fn_idx| {
+                if (selfScope(model_ptr, caller_info)) |scope| {
+                    if (findMethod(model_ptr, caller_file, scope, call.name)) |fn_idx| {
                         found = fn_idx;
                         confidence = .method;
                     }
                 }
+            } else if (thisAliasScope(model_ptr, caller_info, recv)) |scope| {
+                if (findMethod(model_ptr, caller_file, scope, call.name)) |fn_idx| {
+                    found = fn_idx;
+                    confidence = .method;
+                }
             } else if (file.aliases.get(recv)) |target_file| {
-                if (model_ptr.files.items[target_file].fn_names.get(call.name)) |fn_idx| {
+                if (model_ptr.files.items[target_file].root_fn_names.get(call.name)) |fn_idx| {
                     if (fn_idx != no_fn) {
                         found = fn_idx;
                         confidence = .alias;
                     }
                 }
-            } else if (findMethod(model_ptr, caller_file, recv, call.name)) |fn_idx| {
-                found = fn_idx;
-                confidence = .method;
+            } else if (resolveTypeScope(model_ptr, caller_info, recv)) |scope| {
+                if (findMethod(model_ptr, caller_file, scope, call.name)) |fn_idx| {
+                    found = fn_idx;
+                    confidence = .method;
+                }
             }
         } else {
             if (file.fn_names.get(call.name)) |fn_idx| {
@@ -154,12 +171,96 @@ fn importsFile(model_ptr: *Model, from: u32, target: u32) bool {
     return false;
 }
 
-fn findMethod(model_ptr: *Model, file_idx: u32, type_name: []const u8, fn_name: []const u8) ?u32 {
+/// The container a function's declarations live in: a named type, or the file
+/// itself when the file is a struct.
+const Scope = union(enum) {
+    root,
+    type: u32,
+
+    fn typeId(self: Scope) ?u32 {
+        return switch (self) {
+            .root => null,
+            .type => |id| id,
+        };
+    }
+};
+
+/// Where a function's own declarations (and its lexical lookups) start.
+fn lexicalStart(f: model.FnInfo) Scope {
+    return if (f.parent_type) |id| .{ .type = id } else .root;
+}
+
+fn enclosingScope(model_ptr: *Model, scope: Scope) ?Scope {
+    const id = scope.typeId() orelse return null;
+    return if (model_ptr.types.items[id].parent) |parent| .{ .type = parent } else .root;
+}
+
+/// The type `self` refers to inside `f`. File-scope functions only have one
+/// when the file is itself a struct; functions inside anonymous containers
+/// have none.
+fn selfScope(model_ptr: *Model, f: model.FnInfo) ?Scope {
+    if (f.parent_type) |id| return .{ .type = id };
+    if (!f.in_container and model_ptr.files.items[f.file].root_is_struct) return .root;
+    return null;
+}
+
+/// Resolves a `const Self = @This();` receiver by walking outward from the
+/// caller's container to the first one that declares the alias.
+fn thisAliasScope(model_ptr: *Model, f: model.FnInfo, recv: []const u8) ?Scope {
+    const file = &model_ptr.files.items[f.file];
+    var scope: ?Scope = lexicalStart(f);
+    while (scope) |s| : (scope = enclosingScope(model_ptr, s)) {
+        for (file.this_aliases.items) |alias| {
+            if (alias.scope == s.typeId() and mem.eql(u8, alias.name, recv)) return s;
+        }
+    }
+    return null;
+}
+
+/// The type named `name` declared directly in `scope`, or null when there is
+/// none or more than one.
+fn childType(model_ptr: *Model, file_idx: u32, scope: Scope, name: []const u8) ?u32 {
+    var found: ?u32 = null;
+    for (model_ptr.files.items[file_idx].types.items) |type_id| {
+        const t = model_ptr.types.items[type_id];
+        if (t.parent != scope.typeId()) continue;
+        if (!mem.eql(u8, t.name, name)) continue;
+        if (found != null) return null;
+        found = type_id;
+    }
+    return found;
+}
+
+/// Resolves a (possibly dotted) type reference the way Zig scopes names: the
+/// first segment is looked up in the caller's container and then each
+/// enclosing one, and later segments are members of the previous type.
+fn resolveTypeScope(model_ptr: *Model, f: model.FnInfo, recv: []const u8) ?Scope {
+    var parts = mem.splitScalar(u8, recv, '.');
+    const first = parts.next() orelse return null;
+    var current: ?u32 = null;
+    var scope: ?Scope = lexicalStart(f);
+    while (scope) |s| : (scope = enclosingScope(model_ptr, s)) {
+        if (childType(model_ptr, f.file, s, first)) |id| {
+            current = id;
+            break;
+        }
+    }
+    var type_id = current orelse return null;
+    while (parts.next()) |segment| {
+        type_id = childType(model_ptr, f.file, .{ .type = type_id }, segment) orelse return null;
+    }
+    return .{ .type = type_id };
+}
+
+fn findMethod(model_ptr: *Model, file_idx: u32, scope: Scope, fn_name: []const u8) ?u32 {
     var found: ?u32 = null;
     for (model_ptr.files.items[file_idx].fns.items) |fn_idx| {
         const f = model_ptr.fns.items[fn_idx];
-        const parent = f.parent orelse continue;
-        if (!mem.eql(u8, parent, type_name)) continue;
+        const is_member = switch (scope) {
+            .root => !f.in_container,
+            .type => |id| f.parent_type == id,
+        };
+        if (!is_member) continue;
         if (!mem.eql(u8, f.name, fn_name)) continue;
         if (found != null) return null;
         found = fn_idx;
@@ -1496,4 +1597,225 @@ test "test-only import uses configured severity and weight" {
     try std.testing.expectEqual(@as(usize, 1), m.findings.items.len);
     try std.testing.expectEqual(model.Severity.@"error", m.findings.items[0].severity);
     try std.testing.expectEqual(@as(u32, 10), m.findings.items[0].weight);
+}
+
+const SourceFile = struct { path: []const u8, source: [:0]const u8 };
+
+/// Extracts the sources into one model and runs call resolution and cycle
+/// detection, the stages `run` performs before findings.
+fn extractAndResolve(alloc: Allocator, files: []const SourceFile) !Model {
+    const extract = @import("extract.zig");
+    var m = Model{
+        .gpa = alloc,
+        .root = "/proj",
+        .title = "test",
+        .settings = .{},
+    };
+    for (files) |file| try extract.extractSource(&m, file.path, file.path, file.source);
+    try buildIndices(&m);
+    try findCycles(&m);
+    return m;
+}
+
+fn callFrom(m: *const Model, caller: []const u8) !model.Call {
+    for (m.calls.items) |call| {
+        const idx = call.caller orelse continue;
+        if (mem.eql(u8, m.fns.items[idx].name, caller)) return call;
+    }
+    return error.TestExpectedCall;
+}
+
+/// `Outer.Inner` style qualified name of the type that owns the function.
+fn ownerOf(alloc: Allocator, m: *const Model, fn_idx: u32) ![]const u8 {
+    const f = m.fns.items[fn_idx];
+    var name: []const u8 = if (f.in_container) "" else "<file>";
+    var current = f.parent_type;
+    while (current) |id| : (current = m.types.items[id].parent) {
+        name = if (name.len == 0)
+            m.types.items[id].name
+        else
+            try alloc.print("{s}.{s}", .{ m.types.items[id].name, name });
+    }
+    return name;
+}
+
+test "file-as-struct methods resolve self calls and form a call cycle" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const m = try extractAndResolve(alloc, &.{.{ .path = "/proj/Machine.zig", .source =
+        \\const Self = @This();
+        \\count: u32 = 0,
+        \\fn a(self: *Self) void {
+        \\    self.b();
+        \\}
+        \\fn b(self: *Self) void {
+        \\    self.a();
+        \\}
+    }});
+
+    try std.testing.expectEqual(@as(usize, 2), m.calls.items.len);
+    try std.testing.expectEqual(@as(u32, 0), m.unresolved_calls);
+    try std.testing.expectEqual(@as(usize, 1), m.call_cycles.items.len);
+    try std.testing.expectEqual(@as(u32, 1), m.mutual_call_cycles);
+    try std.testing.expect(m.files.items[0].root_is_struct);
+}
+
+test "file-as-struct detected by top-level fields alone and Self alias calls resolve" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const m = try extractAndResolve(alloc, &.{.{ .path = "/proj/Machine.zig", .source =
+        \\const Self = @This();
+        \\count: u32 = 0,
+        \\fn a(self: *Self) void {
+        \\    Self.b(self);
+        \\}
+        \\fn b(self: *Self) void {
+        \\    Self.a(self);
+        \\}
+        \\fn c(self: *@This()) void {
+        \\    self.d();
+        \\}
+        \\fn d(self: *@This()) void {
+        \\    _ = self;
+        \\}
+    }});
+
+    try std.testing.expectEqual(@as(u32, 0), m.unresolved_calls);
+    try std.testing.expectEqual(@as(usize, 1), m.call_cycles.items.len);
+    try std.testing.expectEqual(model.Confidence.method, (try callFrom(&m, "a")).confidence);
+}
+
+test "file-scope functions of a namespace file do not get a self type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const m = try extractAndResolve(alloc, &.{.{ .path = "/proj/util.zig", .source =
+        \\const Other = struct { x: u32 };
+        \\fn a(self: *Other) void {
+        \\    self.b();
+        \\}
+        \\fn b(self: *Other) void {
+        \\    _ = self;
+        \\}
+    }});
+
+    try std.testing.expect(!m.files.items[0].root_is_struct);
+    try std.testing.expectEqual(@as(u32, 1), m.unresolved_calls);
+    try std.testing.expectEqual(@as(usize, 0), m.call_cycles.items.len);
+}
+
+test "self inside an anonymous container never resolves to file-scope functions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const m = try extractAndResolve(alloc, &.{.{ .path = "/proj/Machine.zig", .source =
+        \\count: u32 = 0,
+        \\fn helper(self: *@This()) void {
+        \\    _ = self;
+        \\}
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        items: []T = &.{},
+        \\        fn push(self: *@This()) void {
+        \\            self.helper();
+        \\        }
+        \\    };
+        \\}
+    }});
+
+    try std.testing.expectEqual(@as(u32, 1), m.unresolved_calls);
+    try std.testing.expectEqual(@as(?u32, null), (try callFrom(&m, "push")).resolved);
+}
+
+test "alias calls resolve against file-scope functions next to a nested type's same-named method" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const m = try extractAndResolve(alloc, &.{
+        .{ .path = "/proj/Foo.zig", .source =
+        \\pub fn init() u32 {
+        \\    return 0;
+        \\}
+        \\pub const Iterator = struct {
+        \\    pub fn init() Iterator {
+        \\        return .{};
+        \\    }
+        \\};
+        },
+        .{ .path = "/proj/main.zig", .source =
+        \\const Foo = @import("Foo.zig");
+        \\pub fn run() u32 {
+        \\    return Foo.init();
+        \\}
+        },
+    });
+
+    const call = try callFrom(&m, "run");
+    try std.testing.expectEqual(model.Confidence.alias, call.confidence);
+    const target = call.resolved orelse return error.TestExpectedResolved;
+    try std.testing.expectEqualStrings("<file>", try ownerOf(alloc, &m, target));
+    try std.testing.expectEqual(@as(u32, 0), m.unresolved_calls);
+}
+
+test "same-named nested types resolve to their own methods" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const m = try extractAndResolve(alloc, &.{.{ .path = "/proj/two.zig", .source =
+        \\const A = struct {
+        \\    const Node = struct {
+        \\        fn work() void {}
+        \\        fn only() void {}
+        \\        fn step(self: *Node) void {
+        \\            _ = self;
+        \\            work();
+        \\            Node.work();
+        \\        }
+        \\    };
+        \\    fn runA() void {
+        \\        Node.work();
+        \\    }
+        \\};
+        \\const B = struct {
+        \\    const Node = struct {
+        \\        fn work() void {}
+        \\        fn stepB(self: *Node) void {
+        \\            self.work();
+        \\            Node.only();
+        \\        }
+        \\    };
+        \\    fn runB() void {
+        \\        Node.work();
+        \\        B.Node.work();
+        \\    }
+        \\};
+    }});
+
+    var run_a: ?model.Call = null;
+    var run_b: std.ArrayList(model.Call) = .empty;
+    var step_b: std.ArrayList(model.Call) = .empty;
+    for (m.calls.items) |call| {
+        const name = m.fns.items[call.caller.?].name;
+        if (mem.eql(u8, name, "runA")) run_a = call;
+        if (mem.eql(u8, name, "runB")) try run_b.append(alloc, call);
+        if (mem.eql(u8, name, "stepB")) try step_b.append(alloc, call);
+    }
+
+    try std.testing.expectEqualStrings("A.Node", try ownerOf(alloc, &m, run_a.?.resolved.?));
+    try std.testing.expectEqual(@as(usize, 2), run_b.items.len);
+    for (run_b.items) |call| {
+        try std.testing.expectEqualStrings("B.Node", try ownerOf(alloc, &m, call.resolved.?));
+    }
+    // `self.work()` stays inside B.Node; `Node.only()` must not reach A.Node.only.
+    try std.testing.expectEqual(@as(usize, 2), step_b.items.len);
+    try std.testing.expectEqualStrings("B.Node", try ownerOf(alloc, &m, step_b.items[0].resolved.?));
+    try std.testing.expectEqual(@as(?u32, null), step_b.items[1].resolved);
 }
