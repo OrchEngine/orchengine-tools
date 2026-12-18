@@ -87,7 +87,7 @@ fn newActivities() [review_types.activity_count]review_types.ActivityMetrics {
 
 /// Tools in first-seen order; `finalize` sorts them.
 const ToolTable = struct {
-    index: std.StringArrayHashMapUnmanaged(usize) = .empty,
+    index: std.array_hash_map.String(usize) = .empty,
     items: std.ArrayList(review_types.ToolExpenditure) = .empty,
 
     fn entry(self: *ToolTable, arena: Allocator, class: ToolClass) Allocator.Error!*review_types.ToolExpenditure {

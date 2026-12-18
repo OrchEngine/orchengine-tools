@@ -1,6 +1,8 @@
 //! Tests of report snapshots and their comparison (ported from the TypeScript
 //! `history.test.ts`).
 const std = @import("std");
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const review_history = @import("review_history.zig");
 const review_state = @import("review_state.zig");
 const review_testing = @import("review_testing.zig");
@@ -16,7 +18,7 @@ fn fixtureReport(scope: *review_testing.Scope) !review_types.ReviewReport {
     return scope.report(t0 - 1_000, t0 + 60_000);
 }
 
-fn historyDir(arena: std.mem.Allocator, scope: *review_testing.Scope) ![]const u8 {
+fn historyDir(arena: Allocator, scope: *review_testing.Scope) ![]const u8 {
     const dir = try scope.tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
     return arena.print("{s}/history", .{dir});
 }
@@ -58,7 +60,7 @@ test "history snapshots round-trip and compare" {
     const b = try review_history.loadDigest(arena, io, dir, pair.previous);
     try review_history.renderComparison(arena, &out.writer, a, b);
     for ([_][]const u8{ "Usage comparison", "Writing share", "Read amplification", "List value" }) |needle| {
-        try std.testing.expect(std.mem.find(u8, out.written(), needle) != null);
+        try std.testing.expect(mem.find(u8, out.written(), needle) != null);
     }
 }
 
@@ -68,7 +70,7 @@ test "range snapshots get a slugged key" {
     var report = try fixtureReport(scope);
     report.day = "last 7 days";
     const key = try review_history.snapshotKey(scope.arena(), report);
-    try std.testing.expect(std.mem.startsWith(u8, key, "range-last-7-days-"));
+    try std.testing.expect(mem.startsWith(u8, key, "range-last-7-days-"));
 }
 
 test "snapshots written by the TypeScript review list, compare and refuse to show" {
@@ -77,7 +79,7 @@ test "snapshots written by the TypeScript review list, compare and refuse to sho
     const arena = scope.arena();
     const io = std.testing.io;
     const dir = try historyDir(arena, scope);
-    try review_state.writeAtomic(io, try std.fmt.allocPrint(arena, "{s}/day-2026-11-06.json", .{dir}),
+    try review_state.writeAtomic(io, try arena.print("{s}/day-2026-11-06.json", .{dir}),
         \\{"version":1,"key":"day-2026-11-06","report":{"day":"2026-11-06","from":1000,"to":90001000,"generatedAt":90002000,
         \\ "totals":{"sessions":3,"listCost":2.5,"activeMs":600000,"userTurns":4,"steps":40,"freeModelCalls":2,"preEditCost":0.5},
         \\ "activities":[{"key":"writing","listCost":1.0},{"key":"fixing","listCost":0.5}],

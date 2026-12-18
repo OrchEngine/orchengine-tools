@@ -26,8 +26,8 @@ pub fn readKey(arena: Allocator, tool: review_data.ToolCall) Allocator.Error![]c
 pub fn count(arena: Allocator, tools: []const review_data.ToolCall) Allocator.Error!Rework {
     var last_read: std.StringHashMapUnmanaged(i64) = .empty;
     var last_edit: std.StringHashMapUnmanaged(i64) = .empty;
-    var commands: std.StringArrayHashMapUnmanaged(CommandStats) = .empty;
-    var edits: std.StringArrayHashMapUnmanaged(u32) = .empty;
+    var commands: std.array_hash_map.String(CommandStats) = .empty;
+    var edits: std.array_hash_map.String(u32) = .empty;
     var result: Rework = .{};
     for (tools) |tool| {
         if (mem.eql(u8, tool.name, "read")) {
@@ -70,7 +70,7 @@ fn noteRead(
 fn noteEdit(
     arena: Allocator,
     last_edit: *std.StringHashMapUnmanaged(i64),
-    edits: *std.StringArrayHashMapUnmanaged(u32),
+    edits: *std.array_hash_map.String(u32),
     tool: review_data.ToolCall,
 ) Allocator.Error!void {
     try last_edit.put(arena, tool.path, tool.time_ms);
@@ -80,7 +80,7 @@ fn noteEdit(
     entry.value_ptr.* += 1;
 }
 
-fn noteCommand(arena: Allocator, commands: *std.StringArrayHashMapUnmanaged(CommandStats), tool: review_data.ToolCall) Allocator.Error!void {
+fn noteCommand(arena: Allocator, commands: *std.array_hash_map.String(CommandStats), tool: review_data.ToolCall) Allocator.Error!void {
     const command = try review_format.collapseWhitespace(arena, tool.command);
     if (command.len == 0) return;
     const entry = try commands.getOrPut(arena, command);

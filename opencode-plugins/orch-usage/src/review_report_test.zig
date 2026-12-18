@@ -1,9 +1,8 @@
 //! Tests of the review metrics against fixture databases (ported from the
 //! TypeScript `report.test.ts`).
 const std = @import("std");
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
-const pricing = @import("pricing.zig");
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const review_render = @import("review_render.zig");
 const review_render_text = @import("review_render_text.zig");
 const review_testing = @import("review_testing.zig");
@@ -16,7 +15,7 @@ const minute: i64 = 60_000;
 
 fn sessionById(report: review_types.ReviewReport, id: []const u8) ?review_types.SessionMetrics {
     for (report.sessions) |session| {
-        if (std.mem.eql(u8, session.session_id, id)) return session;
+        if (mem.eql(u8, session.session_id, id)) return session;
     }
     return null;
 }
@@ -181,7 +180,7 @@ test "activity breakdown separates reading, writing, fixing, and verification" {
 
 fn expectTool(report: review_types.ReviewReport, key: []const u8, calls: u32) !void {
     for (report.tools) |tool| {
-        if (std.mem.eql(u8, tool.key, key)) return std.testing.expectEqual(calls, tool.calls);
+        if (mem.eql(u8, tool.key, key)) return std.testing.expectEqual(calls, tool.calls);
     }
     return error.ToolNotFound;
 }
@@ -273,7 +272,7 @@ test "markdown report includes quota warnings and top sessions" {
     report.quota = &quota;
     const rendered = try renderAll(scope.arena(), report);
     for ([_][]const u8{ "## Quota", "## Where the tokens went", "## Agent economics", "14% left ⚠", "Important session", "## Experiments for tomorrow", "## Appendix" }) |needle| {
-        try std.testing.expect(std.mem.find(u8, rendered.markdown, needle) != null);
+        try std.testing.expect(mem.find(u8, rendered.markdown, needle) != null);
     }
 }
 
@@ -286,6 +285,6 @@ test "free-model calls render in markdown and text" {
     try fx.assistant(.{ .id = "m2", .session = "ses_a", .seq = 2, .at = t0 + 1_000, .model = "deepseek-v4.1-flash" });
     const report = try scope.report(t0 - 1_000, t0 + 10_000);
     const rendered = try renderAll(scope.arena(), report);
-    try std.testing.expect(std.mem.find(u8, rendered.markdown, "Free-model calls: **1**") != null);
-    try std.testing.expect(std.mem.find(u8, rendered.text, "Free-model calls: 1 (50% of steps)") != null);
+    try std.testing.expect(mem.find(u8, rendered.markdown, "Free-model calls: **1**") != null);
+    try std.testing.expect(mem.find(u8, rendered.text, "Free-model calls: 1 (50% of steps)") != null);
 }

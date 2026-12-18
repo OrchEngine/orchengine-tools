@@ -129,7 +129,7 @@ fn resolveBoundary(db: *sqlite.Db, kind: ?[]const u8, message_id: ?[]const u8) E
     defer stmt.deinit();
     try stmt.bindText(1, id);
     if (try stmt.step()) return .{ .before = before, .seq = stmt.columnInt(0) };
-    const underscore = mem.lastIndexOfScalar(u8, id, '_') orelse return null;
+    const underscore = mem.findScalarLast(u8, id, '_') orelse return null;
     const seq = std.fmt.parseInt(i64, id[underscore + 1 ..], 10) catch return null;
     return .{ .before = before, .seq = seq };
 }

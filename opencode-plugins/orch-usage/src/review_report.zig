@@ -6,8 +6,8 @@ const mem = std.mem;
 const Allocator = mem.Allocator;
 const review_activity = @import("review_activity.zig");
 const review_data = @import("review_data.zig");
-const review_exploration = @import("review_exploration.zig");
 const review_experiments = @import("review_experiments.zig");
+const review_exploration = @import("review_exploration.zig");
 const review_metrics = @import("review_metrics.zig");
 const review_time = @import("review_time.zig");
 const review_types = @import("review_types.zig");
@@ -113,7 +113,7 @@ fn byModelValue(_: void, left: review_types.ModelMetrics, right: review_types.Mo
 }
 
 fn modelMix(arena: Allocator, sessions: []const review_data.Session) Allocator.Error![]review_types.ModelMetrics {
-    var index: std.StringArrayHashMapUnmanaged(usize) = .empty;
+    var index: std.array_hash_map.String(usize) = .empty;
     var list: std.ArrayList(review_types.ModelMetrics) = .empty;
     for (sessions) |session| {
         for (session.messages) |message| {

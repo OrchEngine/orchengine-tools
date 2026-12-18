@@ -33,7 +33,7 @@ pub fn lastComponents(path: []const u8, parts: usize) []const u8 {
     var end = path.len;
     var seen: usize = 0;
     while (end > 0) {
-        const slash = mem.lastIndexOfScalar(u8, path[0..end], '/') orelse return path;
+        const slash = mem.findScalarLast(u8, path[0..end], '/') orelse return path;
         seen += 1;
         if (seen == parts) return path[slash + 1 ..];
         end = slash;

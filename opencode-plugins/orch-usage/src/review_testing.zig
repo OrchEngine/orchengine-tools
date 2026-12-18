@@ -3,7 +3,8 @@
 //! reads). Used by tests only; it stores an arena and a database handle, which
 //! a test scope may own.
 const std = @import("std");
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const Io = std.Io;
 const opencode_review_db = @import("opencode_review_db.zig");
 const pricing = @import("pricing.zig");

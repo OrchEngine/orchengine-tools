@@ -34,6 +34,9 @@ test {
     _ = @import("review_format.zig");
     _ = @import("review_experiments.zig");
     _ = @import("review_state.zig");
+    _ = @import("review_args.zig");
+    _ = @import("review_quota.zig");
+    _ = @import("review_cli.zig");
     _ = @import("review_history_test.zig");
 }
 

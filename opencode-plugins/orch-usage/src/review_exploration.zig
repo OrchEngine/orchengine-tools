@@ -8,7 +8,7 @@ const review_data = @import("review_data.zig");
 const review_rework = @import("review_rework.zig");
 const review_types = @import("review_types.zig");
 
-const Counter = std.StringArrayHashMapUnmanaged(u32);
+const Counter = std.array_hash_map.String(u32);
 
 const Totals = struct {
     stats: review_types.ExplorationStats = .{},

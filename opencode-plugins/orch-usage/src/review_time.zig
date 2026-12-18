@@ -27,6 +27,7 @@ fn unsigned(value: c_int) u32 {
 
 fn localTm(ms: i64) c.struct_tm {
     var seconds: c.time_t = @intCast(@divFloor(ms, 1000));
+    // SAFETY: `localtime_r` fills every field before `tm` is read.
     var tm: c.struct_tm = undefined;
     _ = c.localtime_r(&seconds, &tm);
     return tm;
@@ -101,7 +102,7 @@ pub fn timezoneName(arena: Allocator, env: *const std.process.Environ.Map, now_m
         const name = mem.trimStart(u8, value, ":");
         if (name.len > 0) return arena.dupe(u8, name);
     }
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const length = c.readlink("/etc/localtime", &buffer, buffer.len);
     if (length > 0) {
         const target = buffer[0..@intCast(length)];

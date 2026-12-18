@@ -3,6 +3,8 @@
 //! assistant message with its tool calls. Plain data; slices live in the
 //! per-command arena and no capability is stored.
 const std = @import("std");
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const types = @import("types.zig");
 
 pub const MessageKind = enum { assistant, user, compaction, other };
@@ -29,12 +31,12 @@ pub const ToolCall = struct {
 
     /// The tool errored or exited non-zero.
     pub fn failed(self: ToolCall) bool {
-        if (std.mem.eql(u8, self.status, "error")) return true;
+        if (mem.eql(u8, self.status, "error")) return true;
         return if (self.exit_code) |code| code != 0 else false;
     }
 
     pub fn isShell(self: ToolCall) bool {
-        return std.mem.eql(u8, self.name, "shell") or std.mem.eql(u8, self.name, "bash");
+        return mem.eql(u8, self.name, "shell") or mem.eql(u8, self.name, "bash");
     }
 };
 
@@ -76,7 +78,7 @@ pub const Loaded = struct {
 };
 
 /// The model key the report groups by: `provider/id` or `provider/id#variant`.
-pub fn modelKey(arena: std.mem.Allocator, message: Message) std.mem.Allocator.Error![]const u8 {
+pub fn modelKey(arena: Allocator, message: Message) Allocator.Error![]const u8 {
     if (message.variant) |variant| return arena.print("{s}/{s}#{s}", .{ message.provider_id, message.model_id, variant });
     return arena.print("{s}/{s}", .{ message.provider_id, message.model_id });
 }
