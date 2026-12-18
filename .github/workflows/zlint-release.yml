@@ -47,35 +47,8 @@ jobs:
             "${args[@]}" \
             --prefix "$PWD/../.out/external"
 
-      # Temporary until the zlint fork no longer bundles the rules.
-      - name: Build bundled rules for parity
-        run: |
-          set -euo pipefail
-          cd .zlint
-          zig build \
-            -Doptimize=ReleaseSafe \
-            -Dcpu=baseline \
-            -Dversion=parity \
-            --prefix "$PWD/../.out/bundled"
-
-      - name: Strict fixture parity
-        run: |
-          set -euo pipefail
-          fixture="$PWD/zig/zlint_rules/testdata/parity"
-          run() {
-            local bin="$1" out="$2" status
-            set +e
-            (cd "$fixture" && "$bin" -c zlint.json --format json . >"$out" 2>/dev/null)
-            status=$?
-            set -e
-            sort "$out" -o "$out"
-            printf '%s\n' "$status" >"$out.status"
-          }
-          run "$PWD/.out/bundled/bin/zlint" "$PWD/.out/bundled.json"
-          run "$PWD/.out/external/bin/zlint" "$PWD/.out/external.json"
-          diff -u "$PWD/.out/bundled.json" "$PWD/.out/external.json"
-          diff -u "$PWD/.out/bundled.json.status" "$PWD/.out/external.json.status"
-          test "$(wc -l <"$PWD/.out/external.json")" -eq 12
+      - name: Golden fixture check
+        run: zig/zlint-rules-golden .out/external/bin/zlint
 
       - name: Package
         run: |

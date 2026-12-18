@@ -43,17 +43,22 @@ ZLINT_DIR=/path/to/zlint ~/Projects/orchengine-tools/zig/zlint-rules-build
 
 The binary is written to `zig/bin/zlint-orche`.
 
-## Strict parity
+## Golden test
 
-Until the rules are removed from the fork, compare bundled and external rules
-on a frozen project snapshot:
+`testdata/golden/` is a small project that trips a set of the rules.
+`expected.json` holds its sorted JSON findings and `expected.status` the zlint
+exit status. `zlint-rules-golden` fails when a built binary reports anything
+else. It runs in CI and before a release.
 
 ```bash
-~/Projects/orchengine-tools/zig/zlint-rules-parity ~/Projects/orchengine-zig
+cd ~/Projects/orchengine-tools/zig
+./zlint-rules-build
+./zlint-rules-golden           # checks bin/zlint-orche
+./zlint-rules-golden --update  # after an intended behaviour change
 ```
 
-The script builds both variants, runs them with the project's `zlint.json`,
-normalizes the JSON output, and fails on any difference.
+Review the `expected.json` diff and commit it with the rule change. Pass a
+path to check a different binary.
 
 ## Ownership
 

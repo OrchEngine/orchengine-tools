@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Golden test for the OrchEngine zlint rules.
+#
+# Runs a zlint binary built with the rules over zlint_rules/testdata/golden and
+# compares the sorted JSON findings and the exit status with the committed
+# expected.json and expected.status. --update rewrites those two files.
+#
+# The binary defaults to the zlint-rules-build output.
+set -euo pipefail
+
+src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fixture="$src/zlint_rules/testdata/golden"
+
+update=0
+if [ "${1:-}" = "--update" ]; then
+    update=1
+    shift
+fi
+if [ "$#" -gt 1 ] || [[ "${1:-}" == -* ]]; then
+    echo "usage: zlint-rules-golden [--update] [zlint-binary]" >&2
+    exit 2
+fi
+
+bin="${1:-${TOOLS_BIN:-$src/bin}/zlint-orche}"
+if [ ! -x "$bin" ]; then
+    echo "zlint-rules-golden: no zlint binary: $bin (run zlint-rules-build)" >&2
+    exit 1
+fi
+bin="$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")"
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+status=0
+# Lint `.` from inside the fixture so the reported paths are stable.
+(cd "$fixture" && "$bin" -c zlint.json --format json . >"$tmp/raw.json" 2>"$tmp/stderr") || status=$?
+LC_ALL=C sort "$tmp/raw.json" >"$tmp/expected.json"
+printf '%s\n' "$status" >"$tmp/expected.status"
+
+if [ "$update" -eq 1 ]; then
+    # Never record a crash, a rejected config, or an empty run as expected.
+    if [ "$status" -gt 1 ] || [ ! -s "$tmp/expected.json" ] ||
+        grep -q '"code":"invalid-config"' "$tmp/expected.json"; then
+        cat "$tmp/expected.json" "$tmp/stderr" >&2
+        echo "zlint-rules-golden: not updating, zlint failed (exit $status)" >&2
+        exit 1
+    fi
+    cp "$tmp/expected.json" "$tmp/expected.status" "$fixture/"
+    echo "zlint-rules-golden: updated $fixture"
+    exit 0
+fi
+
+failed=0
+diff -u "$fixture/expected.json" "$tmp/expected.json" || failed=1
+diff -u "$fixture/expected.status" "$tmp/expected.status" || failed=1
+if [ "$failed" -ne 0 ]; then
+    cat "$tmp/stderr" >&2
+    echo "zlint-rules-golden: output differs from the golden files" >&2
+    echo "if the change is intended, rerun with --update and commit the result" >&2
+    exit 1
+fi
+
+echo "zlint-rules-golden: OK ($(wc -l <"$tmp/expected.json" | tr -d ' ') findings, exit $status)"

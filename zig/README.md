@@ -35,7 +35,7 @@ Commands:
 
 `orche` is Linux-only for now. The multiplatform follow-up is
 [#26](https://github.com/OrchEngine/orchengine-tools/issues/26). The zlint
-tooling is not: `zlint-rules-build`, `zlint-rules-test`, `zlint-rules-parity`,
+tooling is not: `zlint-rules-build`, `zlint-rules-test`, `zlint-rules-golden`,
 and `zlint-release` all run on macOS (aarch64 and x86_64) as well as Linux.
 
 ## github-wire
@@ -137,16 +137,17 @@ cd zig
 ./tasks/deprecations-check.ts --std-dir /path/to/lib/zig/std
 ```
 
-Strict parity:
+Golden test:
 
 ```bash
-~/Projects/orchengine-tools/zig/zlint-rules-parity ~/Projects/orchengine-zig
+./zlint-rules-build
+./zlint-rules-golden
 ```
 
-The script builds the fork-bundled and external variants, runs both with the
-project's `zlint.json`, and requires identical normalized JSON findings and exit
-codes on both the project snapshot and the all-rule fixture under
-`zlint_rules/testdata/parity/`.
+It compares the findings and exit status for the fixture project under
+`zlint_rules/testdata/golden/` with the committed expectations. See
+[`zlint_rules/README.md`](zlint_rules/README.md#golden-test) for how to update
+them.
 
 Rule thresholds, severities, and allowlists are project configuration and stay
 in the analyzed repository, not here.
@@ -156,7 +157,7 @@ in the analyzed repository, not here.
 CI consumes a pinned prebuilt binary instead of building zlint on every run.
 
 ```bash
-# build the host artifact, run strict fixture parity, write out/release/
+# build the host artifact, run the golden test, write out/release/
 ~/Projects/orchengine-tools/zig/zlint-release
 ```
 
@@ -164,9 +165,9 @@ CI consumes a pinned prebuilt binary instead of building zlint on every run.
 the artifact for the host — `zlint-linux-x86_64`, `zlint-macos-aarch64`, or
 `zlint-macos-x86_64` — and writes it to `out/release/`. The release workflow at
 `.github/workflows/zlint-release.yml` currently publishes only the
-`linux-x86_64` tarball on a `zlint-v*` tag; it runs strict parity against the
-bundled rules and prints the checksum for the consumer pin. macOS consumers
-build the same commit with `zlint-release` or `zlint-rules-build`.
+`linux-x86_64` tarball on a `zlint-v*` tag; it runs the golden test and prints
+the checksum for the consumer pin. macOS consumers build the same commit with
+`zlint-release` or `zlint-rules-build`.
 
 The binary contains the rule set from this repository at that commit. Changing
 a rule requires a new release; use the source build during rule development.
