@@ -24,6 +24,7 @@ test {
     _ = @import("provider_anthropic.zig");
     _ = @import("provider_google_agy.zig");
     _ = @import("provider_opencode_go.zig");
+    _ = @import("review_time.zig");
 }
 
 test "every source file with tests is imported by the test root" {
