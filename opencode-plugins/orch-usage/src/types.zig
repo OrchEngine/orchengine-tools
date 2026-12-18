@@ -45,6 +45,10 @@ pub const Row = struct {
     /// Fable-only limit), or "" when the row meters the provider's whole quota.
     /// The allowance estimator routes messages by this, never by parsing `id`.
     pool: []const u8 = "",
+    /// The subscription plan behind this row, lower-case as the provider
+    /// reports it (`plus`, `go`, `pro`, `max_5x`, ...), or "" when unknown.
+    /// The allowance estimator prices the plan by `provider_id` + `plan`.
+    plan: []const u8 = "",
     /// Short label: "5h", "Weekly", "Monthly", "Balance".
     label: []const u8,
     window: ?Window = null,
@@ -82,6 +86,8 @@ pub const Reading = struct {
     credential_id: ?[]const u8 = null,
     /// `Row.pool` of the row this reading came from.
     pool: []const u8 = "",
+    /// `Row.plan` of the row this reading came from.
+    plan: []const u8 = "",
     window: ?Window = null,
     percent_remaining: f64,
     resets_at_ms: ?i64 = null,
@@ -136,6 +142,10 @@ pub const AllowancePool = struct {
     models: []const ModelMultiplier = &.{},
     /// Share of observed burn no clean interval could attribute, 0..1.
     unattributed_share: f64 = 0,
+    /// Ready to show, e.g. "12% of burn unattributed"; "" when none.
+    unattributed_text: []const u8 = "",
+    /// Ready to show, e.g. "Plus · $20/mo · baseline gpt-5.5".
+    summary_text: []const u8 = "",
     note: []const u8 = "",
 };
 
