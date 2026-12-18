@@ -58,6 +58,9 @@ fn buildIndices(model_ptr: *Model) !void {
                 if (imp.alias) |alias| {
                     try file.aliases.put(gpa, alias, target);
                 }
+                for (imp.extra_aliases) |alias| {
+                    try file.aliases.put(gpa, alias, target);
+                }
             } else if (!Model.isExternalImport(imp.raw) and !file.generated) {
                 if (model_ptr.resolveImportPath(@intCast(file_idx), imp.raw)) |target_path| {
                     if (model_ptr.excluded_by_path.contains(target_path)) {
@@ -578,10 +581,29 @@ fn addUncalledPrivateFindings(model_ptr: *Model) !void {
     }
 }
 
+/// True when the `export` or `extern` keyword appears before `fn` in the
+/// declaration head. Matches whole keyword tokens, so a function named
+/// `exportData` or `externalCall` is not treated as exported.
 fn declarationIsExported(decl: []const u8) bool {
-    const head = decl[0..@min(decl.len, 32)];
-    return mem.find(u8, head, "export") != null or
-        mem.find(u8, head, "extern") != null;
+    var i: usize = 0;
+    while (i < decl.len) {
+        const c = decl[i];
+        if (c == '"') {
+            // `extern "c" fn`: skip the library name literal.
+            i += 1;
+            while (i < decl.len and decl[i] != '"') : (i += 1) {}
+            i += 1;
+        } else if (std.ascii.isAlphanumeric(c) or c == '_') {
+            const start = i;
+            while (i < decl.len and (std.ascii.isAlphanumeric(decl[i]) or decl[i] == '_')) : (i += 1) {}
+            const word = decl[start..i];
+            if (mem.eql(u8, word, "fn")) return false;
+            if (mem.eql(u8, word, "export") or mem.eql(u8, word, "extern")) return true;
+        } else {
+            i += 1;
+        }
+    }
+    return false;
 }
 
 fn countNameMentions(model_ptr: *Model, name: []const u8) u32 {
@@ -1172,6 +1194,111 @@ test "uncalled private function finding and suppression" {
 
     try std.testing.expect(m.findings.items[0].suppressed);
     try std.testing.expectEqual(@as(u32, 0), m.total_debt);
+}
+
+test "export detection matches the keyword, not a name prefix" {
+    try std.testing.expect(declarationIsExported("export fn run() void {}"));
+    try std.testing.expect(declarationIsExported("pub export fn run() void {}"));
+    try std.testing.expect(declarationIsExported("extern \"c\" fn puts(s: [*:0]const u8) c_int;"));
+    try std.testing.expect(declarationIsExported("pub extern fn puts() void;"));
+    try std.testing.expect(!declarationIsExported("fn exportData() void {}"));
+    try std.testing.expect(!declarationIsExported("fn externalCall() void {}"));
+    try std.testing.expect(!declarationIsExported("fn export_all() void { return; }"));
+}
+
+test "uncalled private function check does not skip names containing export" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var m = Model{
+        .gpa = alloc,
+        .root = ".",
+        .title = "test",
+        .settings = .{},
+    };
+    const source = "fn exportData() void {}\nexport fn entry() void {}\n";
+    const file = try m.addFile("a.zig", source);
+    const names = [_][]const u8{ "exportData", "entry" };
+    const decls = [_][]const u8{ "fn exportData() void {}", "export fn entry() void {}" };
+    for (names, decls, 0..) |name, decl, i| {
+        const start = mem.find(u8, source, decl).?;
+        try m.fns.append(alloc, .{
+            .name = name,
+            .file = file,
+            .line = @intCast(i + 1),
+            .end_line = @intCast(i + 1),
+            .start = @intCast(start),
+            .end = @intCast(start + decl.len),
+            .params = 0,
+            .complexity = 1,
+            .nesting = 0,
+            .loc = 1,
+            .is_pub = false,
+            .has_doc = false,
+        });
+        try m.files.items[file].fns.append(alloc, @intCast(i));
+    }
+
+    try addUncalledPrivateFindings(&m);
+
+    try std.testing.expectEqual(@as(usize, 1), m.findings.items.len);
+    try std.testing.expectEqualStrings("a.zig:exportData", m.findings.items[0].key.?);
+}
+
+test "calls through every alias of a doubly imported file resolve" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var m = Model{
+        .gpa = alloc,
+        .root = ".",
+        .title = "test",
+        .settings = .{},
+    };
+    const a = try m.addFile("a.zig", "");
+    const b = try m.addFile("b.zig", "");
+    try m.files.items[a].imports.append(alloc, .{
+        .raw = "b.zig",
+        .alias = "one",
+        .extra_aliases = &.{"two"},
+        .line = 1,
+    });
+    const fn_template: model.FnInfo = .{
+        .name = "",
+        .file = 0,
+        .line = 1,
+        .end_line = 1,
+        .start = 0,
+        .end = 0,
+        .params = 0,
+        .complexity = 1,
+        .nesting = 0,
+        .loc = 1,
+        .is_pub = true,
+        .has_doc = false,
+    };
+    var caller = fn_template;
+    caller.name = "caller";
+    caller.file = a;
+    var work = fn_template;
+    work.name = "work";
+    work.file = b;
+    try m.fns.append(alloc, caller);
+    try m.fns.append(alloc, work);
+    try m.files.items[a].fns.append(alloc, 0);
+    try m.files.items[b].fns.append(alloc, 1);
+    for ([_][]const u8{ "one", "two" }) |recv| {
+        try m.calls.append(alloc, .{ .name = "work", .receiver = recv, .line = 1, .caller = 0 });
+    }
+
+    try buildIndices(&m);
+
+    for (m.calls.items) |call| {
+        try std.testing.expectEqual(@as(?u32, 1), call.resolved);
+        try std.testing.expectEqual(model.Confidence.alias, call.confidence);
+    }
 }
 
 test "test-only import finding and suppression" {

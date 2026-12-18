@@ -103,7 +103,19 @@ fn nestingDepth(ast: *const Ast, start: u32, end: u32) u32 {
 
 fn isContainerTag(tag: Ast.Node.Tag) bool {
     return switch (tag) {
-        .container_decl, .container_decl_trailing, .container_decl_two, .container_decl_two_trailing, .container_decl_arg, .container_decl_arg_trailing => true,
+        .container_decl,
+        .container_decl_trailing,
+        .container_decl_two,
+        .container_decl_two_trailing,
+        .container_decl_arg,
+        .container_decl_arg_trailing,
+        .tagged_union,
+        .tagged_union_trailing,
+        .tagged_union_two,
+        .tagged_union_two_trailing,
+        .tagged_union_enum_tag,
+        .tagged_union_enum_tag_trailing,
+        => true,
         else => false,
     };
 }
@@ -212,6 +224,15 @@ fn collectContainers(model_ptr: *Model, ast: *const Ast, source: []const u8, fil
         }
     }
 
+    var anonymous: std.ArrayList(struct { start: u32, end: u32 }) = .empty;
+    defer anonymous.deinit(gpa);
+    for (ast.nodes.items(.tag), 0..) |tag, raw| {
+        if (!isContainerTag(tag)) continue;
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(raw));
+        if (names.contains(@backingInt(node))) continue;
+        try anonymous.append(gpa, .{ .start = model.spanStart(ast, node), .end = model.spanEnd(ast, node) });
+    }
+
     for (ast.nodes.items(.tag), 0..) |tag, raw| {
         switch (tag) {
             .container_field_init, .container_field_align, .container_field => {},
@@ -221,7 +242,21 @@ fn collectContainers(model_ptr: *Model, ast: *const Ast, source: []const u8, fil
         const field = ast.fullContainerField(node) orelse continue;
         const type_expr = field.ast.type_expr.unwrap() orelse continue;
         const field_type = model.tokenTextRange(ast, type_expr, source);
-        const container = containerFor(list.items, model.spanStart(ast, node), model.spanEnd(ast, node)) orelse continue;
+        const field_start = model.spanStart(ast, node);
+        const field_end = model.spanEnd(ast, node);
+        const container = containerFor(list.items, field_start, field_end) orelse continue;
+        // Fields of an anonymous container (`inner: union(enum) { x: u8 }`)
+        // belong to that container, not to the named one around it.
+        var in_anonymous = false;
+        for (anonymous.items) |span| {
+            if (field_start >= span.start and field_end <= span.end and
+                span.start >= container.start and span.end <= container.end)
+            {
+                in_anonymous = true;
+                break;
+            }
+        }
+        if (in_anonymous) continue;
         if (looksAllocator(field_type)) container.has_allocator_field = true;
         if (looksIoType(field_type)) container.has_io_field = true;
 
@@ -637,13 +672,10 @@ fn extractFieldAccesses(model_ptr: *Model, ast: *const Ast, source: []const u8, 
             if (vd.ast.type_node.unwrap()) |type_expr| {
                 type_name = typeNameFromText(model_ptr, file_idx, model.tokenTextRange(ast, type_expr, source));
             } else if (vd.ast.init_node.unwrap()) |init| {
-                const init_tag = ast.nodeTag(init);
-                if (init_tag == .struct_init or init_tag == .struct_init_comma) {
-                    var sbuf: [2]Ast.Node.Index = undefined;
-                    if (ast.fullStructInit(&sbuf, init)) |si| {
-                        if (si.ast.type_expr.unwrap()) |te| {
-                            type_name = typeNameFromText(model_ptr, file_idx, model.tokenTextRange(ast, te, source));
-                        }
+                var sbuf: [2]Ast.Node.Index = undefined;
+                if (ast.fullStructInit(&sbuf, init)) |si| {
+                    if (si.ast.type_expr.unwrap()) |te| {
+                        type_name = typeNameFromText(model_ptr, file_idx, model.tokenTextRange(ast, te, source));
                     }
                 }
             }
@@ -706,6 +738,15 @@ fn addImport(model_ptr: *Model, file_idx: u32, imp: model.Import) !void {
         if (existing.alias == null and imp.alias != null) {
             existing.alias = imp.alias;
             existing.offset = imp.offset;
+        } else if (imp.alias) |alias| {
+            // A second binding of the same file: keep its alias so calls
+            // through either name resolve to the file.
+            if (!existing.hasAlias(alias)) {
+                const extra = try model_ptr.gpa.alloc([]const u8, existing.extra_aliases.len + 1);
+                @memcpy(extra[0..existing.extra_aliases.len], existing.extra_aliases);
+                extra[existing.extra_aliases.len] = alias;
+                existing.extra_aliases = extra;
+            }
         }
         existing.test_refs += imp.test_refs;
         existing.prod_refs += imp.prod_refs;
@@ -728,8 +769,13 @@ pub fn addPath(model_ptr: *Model, io: Io, arg: []const u8) !void {
             defer dir.close(io);
             var walker = try dir.walk(model_ptr.gpa);
             defer walker.deinit();
+            const Linked = struct { display: []const u8, rel: []const u8 };
+            var parsed: std.ArrayList([]const u8) = .empty;
+            defer parsed.deinit(model_ptr.gpa);
+            var links: std.ArrayList(Linked) = .empty;
+            defer links.deinit(model_ptr.gpa);
             while (try walker.next(io)) |entry| {
-                if (entry.kind != .file) continue;
+                if (entry.kind != .file and entry.kind != .sym_link) continue;
                 if (!mem.endsWith(u8, entry.basename, ".zig")) continue;
                 if (hasComponent(entry.path, "zig-cache")) continue;
                 if (hasComponent(entry.path, ".zig-cache")) continue;
@@ -742,10 +788,42 @@ pub fn addPath(model_ptr: *Model, io: Io, arg: []const u8) !void {
                     try model_ptr.gpa.print("{s}{s}", .{ arg, entry.path })
                 else
                     try model_ptr.gpa.print("{s}/{s}", .{ arg, entry.path });
+                if (entry.kind == .sym_link) {
+                    try links.append(model_ptr.gpa, .{ .display = display, .rel = try model_ptr.gpa.dupe(u8, entry.path) });
+                    continue;
+                }
+                try parsed.append(model_ptr.gpa, display);
                 try parseFile(model_ptr, io, display, entry.path);
             }
+            try parseSymlinkedFiles(model_ptr, io, parsed.items, links.items);
         },
         else => {},
+    }
+}
+
+/// Parses `.zig` symlinks that resolve to regular files. A target already
+/// parsed through a regular path (or another link) is not parsed again, and
+/// links to directories are ignored so a link cycle cannot recurse.
+fn parseSymlinkedFiles(
+    model_ptr: *Model,
+    io: Io,
+    parsed_displays: []const []const u8,
+    links: anytype,
+) !void {
+    if (links.len == 0) return;
+    const gpa = model_ptr.gpa;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(gpa);
+    for (parsed_displays) |display| {
+        const real = Io.Dir.cwd().realPathFileAlloc(io, display, gpa) catch continue;
+        try seen.put(gpa, real, {});
+    }
+    for (links) |link| {
+        const stat = Io.Dir.cwd().statFile(io, link.display, .{}) catch continue;
+        if (stat.kind != .file) continue;
+        const real = Io.Dir.cwd().realPathFileAlloc(io, link.display, gpa) catch continue;
+        if ((try seen.getOrPut(gpa, real)).found_existing) continue;
+        try parseFile(model_ptr, io, link.display, link.rel);
     }
 }
 
@@ -872,8 +950,7 @@ fn markImportTestUsage(
         const start = ast.tokenStart(token);
         const text = ast.tokenSlice(token);
         for (file.imports.items) |*imp| {
-            const alias = imp.alias orelse continue;
-            if (!mem.eql(u8, alias, text)) continue;
+            if (!imp.hasAlias(text)) continue;
             if (insideTestSpan(spans, start)) {
                 imp.test_refs += 1;
             } else {
@@ -1940,6 +2017,7 @@ fn extractTypesTestSource(alloc: Gpa, source: [:0]const u8) !Model {
         });
         try m.files.items[file_idx].fns.append(alloc, fn_idx);
     }
+    try extractFieldAccesses(&m, &ast, source, file_idx);
     try markDeclTestUsage(&m, &ast, source, file_idx, test_spans);
     return m;
 }
@@ -2226,4 +2304,160 @@ test "marks test-only functions, transitive helpers, and in-test functions" {
     try std.testing.expect((try fnByName(&m, "makeFakeType")).isTestOnly());
     try std.testing.expect((try fnByName(&m, "fakeMethod")).isTestOnly());
     try std.testing.expect((try fnByName(&m, "localMethod")).isTestOnly());
+}
+
+test "tagged unions are recorded as types and own their methods" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const m = try extractTypesTestSource(alloc,
+        \\const Kind = enum { a, b, c };
+        \\pub const Msg = union(enum) {
+        \\    a: u8,
+        \\    b: u16,
+        \\    c: u32,
+        \\    pub fn describe(self: Msg) u8 {
+        \\        _ = self;
+        \\        return 0;
+        \\    }
+        \\};
+        \\const Small = union(enum) {
+        \\    a: u8,
+        \\    fn smallMethod() void {}
+        \\};
+        \\const Tagged = union(Kind) {
+        \\    a: u8,
+        \\    b: u16,
+        \\    c: u32,
+        \\    fn taggedMethod() void {}
+        \\};
+    );
+
+    try std.testing.expectEqual(@as(usize, 3), (try typeByName(&m, "Msg")).fields.items.len);
+    _ = try typeByName(&m, "Small");
+    _ = try typeByName(&m, "Tagged");
+    try std.testing.expectEqualStrings("Msg", (try fnByName(&m, "describe")).parent.?);
+    try std.testing.expectEqualStrings("Small", (try fnByName(&m, "smallMethod")).parent.?);
+    try std.testing.expectEqualStrings("Tagged", (try fnByName(&m, "taggedMethod")).parent.?);
+}
+
+test "fields of an inline union or struct field stay out of the outer container" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const m = try extractTypesTestSource(alloc,
+        \\const Holder = struct {
+        \\    inner: union(enum) { x: u8, y: u16 },
+        \\    pair: struct { p: u8, q: u8 },
+        \\    z: u8,
+        \\};
+    );
+
+    const holder = try typeByName(&m, "Holder");
+    try std.testing.expectEqual(@as(usize, 3), holder.fields.items.len);
+    for (m.fields.items) |field| {
+        try std.testing.expect(mem.eql(u8, field.name, "inner") or
+            mem.eql(u8, field.name, "pair") or
+            mem.eql(u8, field.name, "z"));
+    }
+}
+
+test "locals initialised with any struct literal form get the struct type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const m = try extractTypesTestSource(alloc,
+        \\const Foo = struct { a: u32 = 0, b: u32 = 0 };
+        \\fn empty() u32 {
+        \\    const f = Foo{};
+        \\    return f.a;
+        \\}
+        \\fn one() u32 {
+        \\    const f = Foo{ .a = 1 };
+        \\    return f.a;
+        \\}
+        \\fn oneComma() u32 {
+        \\    const f = Foo{ .a = 1, };
+        \\    return f.a;
+        \\}
+        \\fn two() u32 {
+        \\    const f = Foo{ .a = 1, .b = 2 };
+        \\    return f.a;
+        \\}
+        \\fn twoComma() u32 {
+        \\    const f = Foo{ .a = 1, .b = 2, };
+        \\    return f.a;
+        \\}
+    );
+
+    const foo = try typeByName(&m, "Foo");
+    try std.testing.expectEqual(@as(u32, 5), m.fields.items[foo.fields.items[0]].reads);
+}
+
+test "two imports of one file keep both aliases" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const m = try extractTestSource(alloc,
+        \\const one = @import("shared.zig");
+        \\const two = @import("shared.zig");
+        \\pub fn use() void {
+        \\    _ = one.x;
+        \\    _ = two.y;
+        \\}
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), m.files.items[0].imports.items.len);
+    const imp = m.files.items[0].imports.items[0];
+    try std.testing.expect(imp.hasAlias("one"));
+    try std.testing.expect(imp.hasAlias("two"));
+    try std.testing.expect(!imp.hasAlias("three"));
+    try std.testing.expectEqual(@as(u32, 2), imp.prod_refs);
+}
+
+test "directory walk follows symlinks to regular files once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tree/inner");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/inner/real.zig", .data = "pub fn real() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/ext.zig", .data = "pub fn ext() void {}\n" });
+    // Two links to a file outside the tree: parsed once.
+    try tmp.dir.symLink(io, "../outside/ext.zig", "tree/linked.zig", .{});
+    try tmp.dir.symLink(io, "../outside/ext.zig", "tree/again.zig", .{});
+    // A link to a file already reached through the walk: not parsed twice.
+    try tmp.dir.symLink(io, "inner/real.zig", "tree/to_real.zig", .{});
+    // Links to directories, including a cycle, are not followed.
+    try tmp.dir.symLink(io, "inner", "tree/dir.zig", .{ .is_directory = true });
+    try tmp.dir.symLink(io, ".", "tree/loop.zig", .{ .is_directory = true });
+    // A dangling link is ignored.
+    try tmp.dir.symLink(io, "missing.zig", "tree/dangling.zig", .{});
+
+    var m = Model{
+        .gpa = alloc,
+        .root = ".",
+        .title = "test",
+        .settings = .{},
+    };
+    const arg = try alloc.print(".zig-cache/tmp/{s}/tree", .{&tmp.sub_path});
+    try addPath(&m, io, arg);
+
+    try std.testing.expectEqual(@as(usize, 2), m.files.items.len);
+    var saw_real = false;
+    var saw_ext = false;
+    for (m.fns.items) |f| {
+        if (mem.eql(u8, f.name, "real")) saw_real = true;
+        if (mem.eql(u8, f.name, "ext")) saw_ext = true;
+    }
+    try std.testing.expect(saw_real);
+    try std.testing.expect(saw_ext);
 }
