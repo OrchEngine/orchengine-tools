@@ -136,6 +136,10 @@ pub const AllowancePool = struct {
     models: []const ModelMultiplier = &.{},
     /// Share of observed burn no clean interval could attribute, 0..1.
     unattributed_share: f64 = 0,
+    /// Ready to show, e.g. "12% of burn unattributed"; "" when none.
+    unattributed_text: []const u8 = "",
+    /// Ready to show, e.g. "Plus · $20/mo · baseline gpt-5.5".
+    summary_text: []const u8 = "",
     note: []const u8 = "",
 };
 

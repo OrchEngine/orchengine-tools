@@ -39,6 +39,8 @@ any terminal  ------------------------------------------>  orch-usage (Zig)  <- 
 |---|---|
 | `orch-usage quota [--json] [--provider ID] [--record] [--credentials-stdin]` | `types.Snapshot` |
 | `orch-usage allowance [--json] [--provider ID] [--days N]` | `types.AllowanceReport` |
+| `orch-usage integrations [--json]` | `{"integration_ids":[...]}`: the OpenCode logins the providers use; the server plugin resolves only these |
+| `orch-usage import-history [PATH]` | imports the PR #145 `allowance-history.jsonl` |
 | `orch-usage review ...` | phase 2 (usage-review port) |
 
 `--credentials-stdin` reads `{"credentials":[Credential...]}`. `--record`
