@@ -247,7 +247,7 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(2);
         };
     } else {
-        const auto_path = try std.Io.Dir.path.join(arena, &.{ root, "zigdepends.json" });
+        const auto_path = try std.Io.Dir.path.join(arena, &.{ rootDir(io, root), "zigdepends.json" });
         if (Io.Dir.cwd().statFile(io, auto_path, .{})) |stat| {
             if (stat.kind == .file) {
                 config.load(&m, io, auto_path) catch |err| {
@@ -300,7 +300,7 @@ pub fn main(init: std.process.Init) !void {
 
     var diff_report: ?diff.DiffReport = null;
     if (diff_arg) |base_spec| {
-        diff_report = try runDiff(
+        diff_report = runDiff(
             arena,
             io,
             cwd,
@@ -316,7 +316,11 @@ pub fn main(init: std.process.Init) !void {
             debug_io,
             diff_depth,
             diff_full,
-        );
+        ) catch |err| switch (err) {
+            // runDiff has printed the reason and run its cleanup defers.
+            error.DiffSetupFailed => std.process.exit(2),
+            else => return err,
+        };
     }
 
     const diff_ptr: ?*const diff.DiffReport = if (diff_report) |*d| d else null;
@@ -452,6 +456,28 @@ pub fn main(init: std.process.Init) !void {
     if (open_report) openReport(io, arena, cwd, paths.html);
 }
 
+/// Directory that holds the analysed root: the root itself, or its parent
+/// when the root is a single .zig file (which may not exist, e.g. in a base ref).
+fn rootDir(io: Io, root: []const u8) []const u8 {
+    if (Io.Dir.cwd().statFile(io, root, .{})) |stat| {
+        if (stat.kind != .directory) return std.Io.Dir.path.dirname(root) orelse ".";
+        return root;
+    } else |_| {}
+    if (mem.endsWith(u8, root, ".zig")) return std.Io.Dir.path.dirname(root) orelse ".";
+    return root;
+}
+
+/// Path of `head_root` below `repo_root` without leading or trailing slashes,
+/// or "" when it is the repository root (or not inside it). Both paths must be
+/// resolved the same way, so symlinks cannot defeat the prefix check.
+fn relativeSub(repo_root: []const u8, head_root: []const u8) []const u8 {
+    const repo = mem.trimEnd(u8, repo_root, "/");
+    if (!mem.startsWith(u8, head_root, repo)) return "";
+    const rest = head_root[repo.len..];
+    if (rest.len != 0 and rest[0] != '/') return "";
+    return mem.trim(u8, rest, "/");
+}
+
 fn runDiff(
     arena: model.Gpa,
     io: Io,
@@ -480,30 +506,41 @@ fn runDiff(
     else
         try std.Io.Dir.path.resolveAlloc(arena, &.{ cwd, base_spec });
 
+    // A single-file head compares against the same-named file in the base.
+    const head_dir = rootDir(io, head_root);
+    const head_file: ?[]const u8 = if (mem.eql(u8, head_dir, head_root))
+        null
+    else
+        std.Io.Dir.path.basename(head_root);
+
     const base_root = blk: {
         if (Io.Dir.cwd().statFile(io, resolved_dir, .{})) |stat| {
-            if (stat.kind == .directory) break :blk resolved_dir;
+            if (stat.kind == .directory) {
+                break :blk if (head_file) |f|
+                    try std.Io.Dir.path.join(arena, &.{ resolved_dir, f })
+                else
+                    resolved_dir;
+            }
         } else |_| {}
 
         const rev_res = try std.process.run(arena, io, .{
-            .argv = &.{ "git", "-C", head_root, "rev-parse", "--show-toplevel" },
+            .argv = &.{ "git", "-C", head_dir, "rev-parse", "--show-toplevel" },
         });
         if (!rev_res.term.success()) {
-            std.debug.print("zigdepends: --diff '{s}' is not a directory and '{s}' is not a git repo\n", .{ base_spec, head_root });
-            std.process.exit(2);
+            std.debug.print("zigdepends: --diff '{s}' is not a directory and '{s}' is not in a git repo\n", .{ base_spec, head_dir });
+            return error.DiffSetupFailed;
         }
+        // git prints a resolved path; resolve ours the same way before comparing.
         const repo_root = mem.trimEnd(u8, rev_res.stdout, "\r\n ");
-        const rel_sub = if (mem.startsWith(u8, head_root, repo_root))
-            mem.trimStart(u8, head_root[repo_root.len..], "/")
-        else
-            "";
+        const head_real = Io.Dir.cwd().realPathFileAlloc(io, head_dir, arena) catch head_dir;
+        const rel_sub = relativeSub(repo_root, head_real);
 
         const mk_res = try std.process.run(arena, io, .{
             .argv = &.{ "mktemp", "-d", "/tmp/zigdepends-diff.XXXXXX" },
         });
         if (!mk_res.term.success()) {
             std.debug.print("zigdepends: cannot create temp directory for --diff\n", .{});
-            std.process.exit(2);
+            return error.DiffSetupFailed;
         }
         const tmp_dir = mem.trimEnd(u8, mk_res.stdout, "\r\n ");
         tmp_dir_to_clean = tmp_dir;
@@ -521,7 +558,7 @@ fn runDiff(
         });
         if (!archive_res.term.success()) {
             std.debug.print("zigdepends: cannot archive git ref '{s}': {s}\n", .{ base_spec, archive_res.stderr });
-            std.process.exit(2);
+            return error.DiffSetupFailed;
         }
 
         const gd_res = std.process.run(arena, io, .{
@@ -529,11 +566,17 @@ fn runDiff(
         }) catch null;
         if (gd_res) |res| {
             if (res.term.success()) {
+                const file_rel = if (head_file) |f|
+                    if (rel_sub.len == 0) f else try std.Io.Dir.path.join(arena, &.{ rel_sub, f })
+                else
+                    null;
                 var lines = mem.splitScalar(u8, res.stdout, '\n');
                 while (lines.next()) |raw_line| {
                     const line = mem.trimEnd(u8, raw_line, "\r ");
                     if (line.len == 0) continue;
-                    if (rel_sub.len == 0) {
+                    if (file_rel) |fr| {
+                        if (mem.eql(u8, line, fr)) try extra_changed.append(arena, head_file.?);
+                    } else if (rel_sub.len == 0) {
                         try extra_changed.append(arena, line);
                     } else if (mem.startsWith(u8, line, rel_sub) and line.len > rel_sub.len and line[rel_sub.len] == '/') {
                         try extra_changed.append(arena, line[rel_sub.len + 1 ..]);
@@ -542,10 +585,14 @@ fn runDiff(
             }
         }
 
-        break :blk if (rel_sub.len == 0)
+        const base_dir = if (rel_sub.len == 0)
             tmp_dir
         else
             try std.Io.Dir.path.join(arena, &.{ tmp_dir, rel_sub });
+        break :blk if (head_file) |f|
+            try std.Io.Dir.path.join(arena, &.{ base_dir, f })
+        else
+            base_dir;
     };
 
     var base_model = Model{
@@ -563,7 +610,7 @@ fn runDiff(
             try std.Io.Dir.path.resolveAlloc(arena, &.{ cwd, cfg_arg });
         config.load(&base_model, io, cfg_path) catch {};
     } else {
-        const auto_path = try std.Io.Dir.path.join(arena, &.{ base_root, "zigdepends.json" });
+        const auto_path = try std.Io.Dir.path.join(arena, &.{ rootDir(io, base_root), "zigdepends.json" });
         if (Io.Dir.cwd().statFile(io, auto_path, .{})) |stat| {
             if (stat.kind == .file) config.load(&base_model, io, auto_path) catch {};
         } else |_| {}
@@ -608,4 +655,14 @@ fn runOpener(io: Io, argv: []const []const u8) void {
     }) catch |err| {
         std.debug.print("zigdepends: could not open report: {s}\n", .{@errorName(err)});
     };
+}
+
+test "relativeSub keeps only whole path components below the repo root" {
+    try std.testing.expectEqualStrings("", relativeSub("/repo", "/repo"));
+    try std.testing.expectEqualStrings("", relativeSub("/repo/", "/repo"));
+    try std.testing.expectEqualStrings("sub/dir", relativeSub("/repo", "/repo/sub/dir"));
+    try std.testing.expectEqualStrings("sub", relativeSub("/repo", "/repo/sub/"));
+    // Not inside the repo: a sibling sharing a name prefix, or an unresolved symlink path.
+    try std.testing.expectEqualStrings("", relativeSub("/repo", "/repo-other/sub"));
+    try std.testing.expectEqualStrings("", relativeSub("/repo", "/link/sub"));
 }

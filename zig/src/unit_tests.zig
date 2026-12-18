@@ -4,6 +4,7 @@ test {
     _ = @import("diff.zig");
     _ = @import("extract.zig");
     _ = @import("graph.zig");
+    _ = @import("main.zig");
     _ = @import("report.zig");
     _ = @import("worker.zig");
     _ = @import("worker_preview.zig");
