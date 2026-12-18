@@ -692,6 +692,14 @@ fn buildDisplay(
     return buildAbsolute(buf, entry.replacement, remaining);
 }
 
+fn replacesWholeChain(match: Match, exp: Expansion) bool {
+    if (!match.entry.is_std_path or match.entry.replacement.len == 0) return false;
+    var bufs: [2][192]u8 = undefined;
+    const resolved = resolveReplacement(&bufs, match.entry, exp.rel[match.matched_len..exp.rel_len]) orelse return false;
+    const terminal = resolved.terminal orelse return false;
+    return terminal.replacement.len != 0;
+}
+
 fn reportPath(
     ctx: *LinterContext,
     chain: Chain,
@@ -699,7 +707,11 @@ fn reportPath(
     path: []const u8,
     match: Match,
 ) void {
-    const prefix_count = sourcePrefixCount(chain, exp, match.matched_len);
+    // When the replacement walk ends on a deprecated tail (`.debug` for
+    // `std.builtin.OptimizeMode.Debug`), the suggestion replaces the whole
+    // chain, so the diagnostic must name and span the whole chain too.
+    const replaces_chain = replacesWholeChain(match, exp);
+    const prefix_count = if (replaces_chain) chain.len else sourcePrefixCount(chain, exp, match.matched_len);
     if (prefix_count == 0 or prefix_count > chain.len) return;
 
     const start = ctx.semantic.tokenSpan(chain.tokens[0]).start;

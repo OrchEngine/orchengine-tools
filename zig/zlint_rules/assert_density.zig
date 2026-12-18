@@ -234,7 +234,7 @@ fn collectNestedFns(
     ctx: *LinterContext,
     outer: Ast.Node.Index,
     ranges: *std.ArrayList(TokenRange),
-) mem.Allocator.Error!void {
+) Allocator.Error!void {
     const ast = ctx.ast();
     const outer_first = ast.firstToken(outer);
     const outer_last = ast.lastToken(outer);
