@@ -7,7 +7,7 @@
 //!    with `type: oauth`. `GET <server>/api/go/status` (default server
 //!    `https://opencode.ai/console`) with `Authorization: Bearer <access>` and
 //!    `x-org-id: <orgID>`. `value` fields: `access`, `expires` (epoch ms),
-//!    `metadata.server`, `metadata.orgID`, `metadata.orgName`, `metadata.email`.
+//!    `metadata.server`, `metadata.orgID`, `metadata.orgName` (the email is never read).
 //! 2. Go API keys: credentials of integration `opencode-go` (or, when there are
 //!    none, the legacy alias `opencode`) with `type: key`/`api`, `value.key`.
 //!    `GET https://opencode.ai/zen/go/v1/usage` with `Authorization: Bearer <key>`.
@@ -49,7 +49,7 @@ pub const Console = struct {
     expires_ms: ?i64,
     server: []const u8,
     org_id: ?[]const u8,
-    /// Organisation name or email, for display.
+    /// Organisation name, for display; never an email.
     account: ?[]const u8,
 };
 
@@ -75,7 +75,9 @@ pub fn selectConsole(creds: []const types.Credential) ?Console {
         .expires_ms = expires,
         .server = safeServer(http.credentialStr(cred.value, "server")) orelse default_console_url,
         .org_id = http.credentialStr(cred.value, "orgID"),
-        .account = http.credentialStr(cred.value, "orgName") orelse http.credentialStr(cred.value, "email"),
+        // The organisation's name; the login's email is never used. A personal
+        // organisation is often named after its owner's email, which `safeAccount` drops.
+        .account = rows_mod.safeAccount(http.credentialStr(cred.value, "orgName")),
     };
 }
 
@@ -392,6 +394,19 @@ test "selecting the console login and the go keys" {
     // Insecure servers are not trusted with the token.
     const insecure = [_]types.Credential{.{ .id = "x", .integration_id = "opencode", .value = (try http.parseJson(arena, "{\"type\":\"oauth\",\"access\":\"t\",\"metadata\":{\"server\":\"http://evil.example.com\"}}")).? }};
     try testing.expectEqualStrings(default_console_url, selectConsole(&insecure).?.server);
+}
+
+test "the console account is never an email" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const email_only = [_]types.Credential{.{ .id = "c", .integration_id = "opencode", .active = true, .value = (try http.parseJson(arena, "{\"type\":\"oauth\",\"access\":\"t\",\"metadata\":{\"email\":\"me@example.com\"}}")).? }};
+    try testing.expect(selectConsole(&email_only).?.account == null);
+    const email_org = [_]types.Credential{.{ .id = "c", .integration_id = "opencode", .active = true, .value = (try http.parseJson(arena, "{\"type\":\"oauth\",\"access\":\"t\",\"metadata\":{\"orgName\":\"me@example.com\",\"email\":\"me@example.com\"}}")).? }};
+    try testing.expect(selectConsole(&email_org).?.account == null);
+    const rows = try parseUsage(arena, "{\"usage\":{\"rolling\":{\"status\":\"ok\",\"percent\":30,\"resetsAt\":\"2025-12-18T20:00:00Z\"},\"weekly\":{\"status\":\"ok\",\"percent\":1,\"resetsAt\":\"2025-12-18T20:00:00Z\"},\"monthly\":{\"status\":\"ok\",\"percent\":1,\"resetsAt\":\"2025-12-18T20:00:00Z\"}}}", rowContext("me@example.com", test_now_ms));
+    try testing.expect(rows[0].account == null);
 }
 
 test "not subscribed detection and expired console" {

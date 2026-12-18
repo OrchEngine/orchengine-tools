@@ -1,7 +1,8 @@
 //! Window shares: what fraction of a plan month 100% of each quota window is worth.
 //!
 //! The longest window with burn anchors the pool (a monthly window is exactly one month; a
-//! weekly-only pool gets the nominal 7/30.44 and is flagged estimated). Shorter windows are
+//! weekly-only pool gets the nominal 12/52 (monthly = weekly × 52/12) and is flagged
+//! estimated). Shorter windows are
 //! pacing caps on the same usage, so their share is calibrated from how the two windows moved
 //! together, only over the spans where both were tracked. The pool is observed on the
 //! shortest calibrated window, which gives the finest intervals, and only on that window, so
@@ -41,7 +42,8 @@ pub const Calibration = struct {
     estimated: bool,
 };
 
-const days_per_month = 30.44;
+/// A month is 52/12 weeks (a year of 52 weeks over 12 months): monthly = weekly × 52/12.
+const weeks_per_month = 52.0 / 12.0;
 
 /// Longer windows rank higher; `other` has no calendar meaning and is not used.
 pub fn windowRank(window: types.Window) ?u8 {
@@ -74,9 +76,9 @@ pub fn lengthToleranceMs(window: types.Window) i64 {
 /// Share of a monthly plan one whole window represents when nothing longer calibrates it.
 pub fn nominalShare(window: types.Window) f64 {
     return switch (window) {
-        .five_hour => 5.0 / 24.0 / days_per_month,
-        .daily => 1.0 / days_per_month,
-        .weekly => 7.0 / days_per_month,
+        .five_hour => 5.0 / 24.0 / 7.0 / weeks_per_month,
+        .daily => 1.0 / 7.0 / weeks_per_month,
+        .weekly => 1.0 / weeks_per_month,
         .monthly => 1.0,
         .other => 0,
     };
@@ -188,6 +190,10 @@ test "a lone weekly window anchors nominally and is estimated" {
     const windows = [_]WindowIntervals{.{ .window = .weekly, .intervals = &weekly, .tracked = &weekly }};
     const result = calibrate(&windows).?;
     try std.testing.expect(result.estimated);
-    try std.testing.expectApproxEqAbs(7.0 / 30.44, result.share, 1e-12);
+    try std.testing.expectApproxEqAbs(12.0 / 52.0, result.share, 1e-12);
+    // One month is 52/12 weeks, and the shorter windows nest inside the week.
+    try std.testing.expectApproxEqAbs(1.0, nominalShare(.weekly) * 52.0 / 12.0, 1e-12);
+    try std.testing.expectApproxEqAbs(nominalShare(.weekly) / 7.0, nominalShare(.daily), 1e-12);
+    try std.testing.expectApproxEqAbs(nominalShare(.daily) * 5.0 / 24.0, nominalShare(.five_hour), 1e-12);
     try std.testing.expect(calibrate(&.{}) == null);
 }

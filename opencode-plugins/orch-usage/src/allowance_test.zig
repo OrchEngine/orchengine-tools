@@ -122,7 +122,7 @@ test "check 5: without a plan price the rate remains but no multiplier" {
 test "check 6: a weekly-only pool anchors nominally and says so" {
     var arena = arenaFor();
     defer arena.deinit();
-    const drop = (7.0 / 30.44) * 100.0 * 0.189;
+    const drop = (12.0 / 52.0) * 100.0 * 0.189;
     const opts: t.Opts = .{ .provider = "google-agy", .row = "google-agy.gemini.weekly", .pool = "gemini", .window = .weekly };
     const readings = [_]types.Reading{ t.reading(t0, 100, opts), t.reading(t0 + hour, 100 - drop, opts) };
     const messages = [_]route.PricedMessage{t.message(t0 + 60_000, "antigravity", "gemini-4-hydrogen", 2)};

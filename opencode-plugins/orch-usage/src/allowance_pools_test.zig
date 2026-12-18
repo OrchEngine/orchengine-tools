@@ -2,10 +2,15 @@
 //! are named after the account, never after a credential id.
 const std = @import("std");
 const mem = std.mem;
+const allowance = @import("allowance.zig");
 const format = @import("allowance_format.zig");
 const plans_mod = @import("allowance_plans.zig");
 const t = @import("allowance_testing.zig");
+const history = @import("history.zig");
+const google_agy = @import("provider_google_agy.zig");
 const types = @import("types.zig");
+
+const Allocator = mem.Allocator;
 
 const hour = t.hour;
 const t0 = t.t0;
@@ -132,6 +137,76 @@ test "pool labels use the account or the plan, never an id or an e-mail address"
     try std.testing.expectEqualStrings("OpenAI", try format.poolLabel(a, "openai", "", "", ""));
     // OpenCode's own name for the Claude login says nothing the provider name does not.
     try std.testing.expectEqualStrings("Claude · Max 5x", try format.poolLabel(a, "anthropic", "", "Claude Agent", "max_5x"));
+}
+
+/// The readings one Antigravity account's quota row leaves in the history, made the way the
+/// provider and `--record` make them.
+fn agyReadings(arena: Allocator, account: google_agy.Account, at: i64, remaining: f64) ![]types.Reading {
+    const body = try arena.print(
+        \\{{"groups":[{{"displayName":"Gemini","buckets":[{{"bucketId":"g","window":"WEEKLY","remainingFraction":{d},"resetTime":"2023-12-14T22:13:20Z"}}]}}]}}
+    , .{remaining / 100});
+    const rows = try google_agy.parseQuota(arena, body, google_agy.rowContext(account, at), account.key);
+    const snapshot: types.Snapshot = .{ .generated_at_ms = at, .providers = &.{.{ .id = "google-agy", .name = "Google AGY", .ok = true, .rows = rows }} };
+    return history.readingsFromSnapshot(arena, snapshot);
+}
+
+const agy_work: google_agy.Account = .{ .key = "c_work", .credential_id = "c-work", .label = null, .access = null, .expires_ms = null, .project_id = null, .is_cli = false };
+const agy_cli: google_agy.Account = .{ .key = "cli", .credential_id = null, .label = null, .access = null, .expires_ms = null, .project_id = null, .is_cli = true };
+
+test "several Antigravity accounts are separate pools and unlogged messages are credited to none" {
+    var arena = arenaFor();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var readings: std.ArrayList(types.Reading) = .empty;
+    // Both accounts burn, the second more often: the old shared pool would have kept the
+    // series with the most intervals and credited it with every account's messages.
+    try readings.appendSlice(a, try agyReadings(a, agy_work, t0, 100));
+    try readings.appendSlice(a, try agyReadings(a, agy_work, t0 + hour, 99));
+    try readings.appendSlice(a, try agyReadings(a, agy_cli, t0, 100));
+    try readings.appendSlice(a, try agyReadings(a, agy_cli, t0 + hour, 99));
+    try readings.appendSlice(a, try agyReadings(a, agy_cli, t0 + 2 * hour, 97));
+    // A transcript message names no login; one OpenCode message names the work login.
+    const messages = [_]allowance.PricedMessage{
+        t.message(t0 + 60_000, "google-agy", "gemini-4-hydrogen", 2),
+        t.withLogin(t.message(t0 + 120_000, "opencode-agy-auth", "gemini-4-hydrogen", 1), "c-work"),
+    };
+    const report = try t.run(a, readings.items, &messages, t.default_plans);
+    try std.testing.expectEqual(@as(usize, 2), report.pools.len);
+    const work = t.poolNamed(report, "google-agy.gemini:c-work").?;
+    const cli = t.poolNamed(report, "google-agy.gemini:cli").?;
+    // The CLI pool has no message it can own: the transcript message is unattributable.
+    try std.testing.expectEqual(@as(u32, 0), t.totalSamples(cli));
+    try std.testing.expect(mem.find(u8, cli.note, "could not be attributed") != null);
+    try std.testing.expect(mem.find(u8, cli.note, "carry no login id and this provider has several logins") != null);
+    // The work pool owns only the message that names its login, and the unlogged one in the
+    // same interval blocks any attribution rather than being guessed.
+    try std.testing.expectEqual(@as(u32, 0), t.totalSamples(work));
+    try std.testing.expect(mem.find(u8, work.note, "could not be attributed") != null);
+}
+
+test "one Antigravity account still joins its older readings and credits its messages" {
+    var arena = arenaFor();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var readings: std.ArrayList(types.Reading) = .empty;
+    // Recorded before the rows carried a key: no credential id.
+    const before = try agyReadings(a, agy_work, t0, 100);
+    for (before) |*reading| reading.credential_id = null;
+    try readings.appendSlice(a, before);
+    const second = try agyReadings(a, agy_work, t0 + hour, 99);
+    for (second) |*reading| reading.credential_id = null;
+    try readings.appendSlice(a, second);
+    try readings.appendSlice(a, try agyReadings(a, agy_work, t0 + 2 * hour, 98));
+    try readings.appendSlice(a, try agyReadings(a, agy_work, t0 + 3 * hour, 97));
+    const messages = [_]allowance.PricedMessage{
+        t.message(t0 + 30 * 60_000, "google-agy", "gemini-4-hydrogen", 2),
+        t.message(t0 + 150 * 60_000, "google-agy", "gemini-4-hydrogen", 2),
+    };
+    const report = try t.run(a, readings.items, &messages, t.default_plans);
+    // One pool, named without a login; both halves of the history form one series.
+    try std.testing.expectEqual(@as(usize, 1), report.pools.len);
+    try std.testing.expectEqualStrings("google-agy.gemini", report.pools[0].id);
+    try std.testing.expectEqual(@as(u32, 2), t.totalSamples(report.pools[0]));
 }
 
 test "plan names are spelled for people" {

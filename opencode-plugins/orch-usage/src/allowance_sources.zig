@@ -101,13 +101,22 @@ fn isCovered(source: Source, message: types.Message) bool {
 pub fn annotate(arena: Allocator, report: types.AllowanceReport, used: []const Used) !types.AllowanceReport {
     const pools = try arena.dupe(types.AllowancePool, report.pools);
     for (pools) |*pool| {
-        const source = sourceOf(used, providerOf(pool.id));
+        const found = findSource(used, providerOf(pool.id));
+        const source = found orelse Used{ .provider_id = providerOf(pool.id), .label = "opencode.db" };
         const prefix = if (pool.note.len == 0) "" else try arena.print("{s} ", .{pool.note});
-        pool.note = try arena.print("{s}Messages from {s}.{s}", .{ prefix, source.label, try caveatText(arena, source, pool.id) });
+        pool.note = try arena.print("{s}Messages from {s}.{s}{s}", .{ prefix, source.label, try caveatText(arena, source, pool.id), try loginBlindText(arena, found, pool.id) });
     }
     var annotated = report;
     annotated.pools = pools;
     return annotated;
+}
+
+/// A pool id `provider[.pool]:login` names one of several logins. The tools' own logs record
+/// no login, so their messages cannot be tied to one of them: the pool says so plainly.
+fn loginBlindText(arena: Allocator, source: ?Used, pool_id: []const u8) ![]const u8 {
+    const log = source orelse return "";
+    if (mem.findScalar(u8, pool_id, ':') == null) return "";
+    return arena.print(" The {s} do not record which login a message used, so with several logins their messages cannot be attributed to one.", .{log.label});
 }
 
 fn caveatText(arena: Allocator, source: Used, pool_id: []const u8) ![]const u8 {
@@ -121,11 +130,11 @@ fn providerOf(pool_id: []const u8) []const u8 {
     return pool_id[0..end];
 }
 
-fn sourceOf(used: []const Used, provider_id: []const u8) Used {
+fn findSource(used: []const Used, provider_id: []const u8) ?Used {
     for (used) |entry| {
         if (mem.eql(u8, entry.provider_id, provider_id)) return entry;
     }
-    return .{ .provider_id = provider_id, .label = "opencode.db" };
+    return null;
 }
 
 // --- tests -----------------------------------------------------------------
@@ -210,4 +219,28 @@ test "pool notes name their message source" {
     try std.testing.expectEqualStrings("Messages from Antigravity transcripts.", out.pools[1].note);
     try std.testing.expectEqualStrings("Messages from Antigravity transcripts. Floors.", out.pools[2].note);
     try std.testing.expectEqualStrings("x Messages from opencode.db.", out.pools[3].note);
+}
+
+test "with several logins a log-sourced pool says plainly that the log names no login" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const pools = [_]types.AllowancePool{
+        .{ .id = "anthropic:cred_1", .label = "A", .note = "1 messages carry no login id." },
+        .{ .id = "google-agy.gemini:cli", .label = "G" },
+        .{ .id = "openai:cred_2", .label = "O" },
+    };
+    const report: types.AllowanceReport = .{ .generated_at_ms = 1, .pools = &pools };
+    const used = [_]Used{
+        .{ .provider_id = "anthropic", .label = "Claude Code logs" },
+        .{ .provider_id = "google-agy", .label = "Antigravity transcripts" },
+    };
+    const out = try annotate(arena, report, &used);
+    try std.testing.expectEqualStrings(
+        "1 messages carry no login id. Messages from Claude Code logs. The Claude Code logs do not record which login a message used, so with several logins their messages cannot be attributed to one.",
+        out.pools[0].note,
+    );
+    try std.testing.expect(mem.find(u8, out.pools[1].note, "The Antigravity transcripts do not record which login a message used") != null);
+    // OpenCode's database records the login: nothing to warn about.
+    try std.testing.expectEqualStrings("Messages from opencode.db.", out.pools[2].note);
 }

@@ -30,6 +30,19 @@ any terminal  ------------------------------------------>  orch-usage (Zig)  <- 
 - Zig code follows `zig/docs/allocation-rules.md` (capabilities at the
   boundary, one init/deinit, arenas per command) and must pass `zig fmt`,
   `zig build test`, and the repo's zlint (`zig/bin/zlint-orche -c zig/zlint.json`).
+- **No email address is ever stored or printed.** Provider account names are the
+  user's alias for the login (never an email, nor the `login` name some credentials
+  carry), else none: `finishAccounts` then numbers them ("Login 2") and the unit
+  label falls back to the key tail (`rows.shortTail`). `rows.aliasOf` rejects a
+  label with an email anywhere in it (`me@example.com (Pro)`); `rows.percentRow`,
+  `textRow` and `cloneRow` drop an account that holds one; `history.record`, `load`
+  and `readingsFromSnapshot` never write or return one; `http.scrub` replaces any
+  address in error text with `[email]`. Accounts may be compared by email in memory,
+  never kept. Opening the history database runs `purgeStoredEmails`: it clears
+  `readings.account` values and `provider_state.last_rows_json` caches that hold an
+  email (cooldown, strikes and `last_ok_ms` stay), then `VACUUM`s and truncates the
+  WAL (`secure_delete`), so the text leaves the file; it is idempotent and runs only
+  when it finds something.
 - Zig is 0.17.1 (std.Io era). Check APIs against
   `$(zig env | jq -r .lib_dir)/std`, not memory.
 
@@ -40,7 +53,7 @@ any terminal  ------------------------------------------>  orch-usage (Zig)  <- 
 | `orch-usage quota [--json] [--provider ID] [--record] [--credentials-stdin]` | `types.Snapshot` |
 | `orch-usage allowance [--json] [--provider ID] [--days N]` | `types.AllowanceReport` |
 | `orch-usage integrations [--json]` | `{"integration_ids":[...]}`: the OpenCode logins the providers use; the server plugin resolves only these |
-| `orch-usage import-history [PATH]` | imports the PR #145 `allowance-history.jsonl` |
+| `orch-usage import-history [PATH]` | imports the PR #145 `allowance-history.jsonl`; an email account becomes "Account <n>" (n counts the provider's distinct addresses in file order, no hash of the address), and when a provider has several, each gets credential id `legacy-account-<n>` so the series stay apart; re-running adds nothing |
 | `orch-usage review [report] [--day today\|yesterday\|YYYY-MM-DD \| --days N \| --week DAY] [--json] [--text] [--out FILE] [--no-save] [--no-quota] [--db PATH]` | Markdown report; `--json` is `review_types.ReviewReport`, `--text` a compact summary |
 | `orch-usage review week` | `report --days 7` (the last seven days up to now) |
 | `orch-usage review labels list \| set ID useful\|rework\|abandoned\|explore [--note T] [--task T] \| remove ID` | outcome labels |
@@ -177,7 +190,12 @@ The PR #145 TypeScript estimator (`feat/quota-allowance`,
 
 1. Free/Zen models (`provider = opencode`, `*-free`) never count toward a pool.
 2. Messages are attributed to an account by `credential_id`; a row with a
-   `credential_id` only sees that login's messages.
+   `credential_id` only sees that login's messages. Antigravity rows carry the
+   account's `Credential.id` (`cli` for the CLI login), so several accounts are
+   separate pools; with more than one, the transcripts (no login) cannot be tied to
+   any and the pools say so ("could not be attributed", plus that the log names no
+   login). The same note covers Claude Code logs with several Anthropic logins.
+   One account keeps working as before: readings recorded without a key join it.
 3. Consecutive readings with the same percent and reset epoch collapse to the
    earliest.
 4. A pool with no explicit model-family routing uses the provider's whole
@@ -185,3 +203,7 @@ The PR #145 TypeScript estimator (`feat/quota-allowance`,
 5. One observation window per pool (shortest window with readings), so one
    burn is not counted once per window.
 6. Calibration between windows only over spans where both were tracked.
+7. A month is 52/12 weeks (monthly = weekly × 52/12): a weekly-only pool's nominal
+   share is 12/52 of the plan month (daily and 5 h nest inside the week).
+8. The joint fit gives models beyond its limit (12) one shared "other" column, so
+   their burn is explained there and not charged to the fitted models.

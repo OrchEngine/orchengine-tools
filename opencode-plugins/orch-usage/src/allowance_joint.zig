@@ -16,7 +16,12 @@ const calibrate = @import("allowance_calibrate.zig");
 const observe = @import("allowance_observe.zig");
 const route = @import("allowance_route.zig");
 
-/// Most models fitted per pool; the rest keep the blended rate through the fallback.
+/// Most models fitted per pool. The rest share one pooled "other" column: they stay in the fit,
+/// so their burn is explained by a rate of their own rather than loaded onto the fitted models
+/// (leaving them out of the inputs while their burn stayed in the target biased every rate
+/// upward; dropping the intervals they appear in would instead discard data and favour
+/// intervals without small models). They get no result row and keep the blended rate through
+/// the fallback.
 pub const max_models = 12;
 const bootstrap_runs = 40;
 const ridge_strength = 0.005;
@@ -76,8 +81,12 @@ fn usable(tally: observe.Tally, interval: calibrate.Interval) bool {
     return true;
 }
 
+/// The fitted models, and whether more models spent than fit (their spend is pooled).
+const Picked = struct { keys: []Key, overflow: bool };
+
 /// Models with priced spend inside usable intervals, biggest spenders first (at most `max_models`).
-fn pickModels(arena: Allocator, messages: []const route.PoolMessage, intervals: []const calibrate.Interval) ![]Key {
+/// The rest are not dropped: `overflow` tells the fit to give them one shared "other" column.
+fn pickModels(arena: Allocator, messages: []const route.PoolMessage, intervals: []const calibrate.Interval) !Picked {
     var totals: std.ArrayList(observe.ModelTotal) = .empty;
     var tally: observe.Tally = .{};
     for (intervals) |interval| {
@@ -87,38 +96,47 @@ fn pickModels(arena: Allocator, messages: []const route.PoolMessage, intervals: 
     }
     mem.sort(observe.ModelTotal, totals.items, {}, bySpend);
     var keys: std.ArrayList(Key) = .empty;
+    var overflow = false;
     for (totals.items) |total| {
-        if (total.api_usd <= 0 or keys.items.len == max_models) continue;
+        if (total.api_usd <= 0) continue;
+        if (keys.items.len == max_models) {
+            overflow = true;
+            continue;
+        }
         try keys.append(arena, .{ .provider_id = total.provider_id, .model_id = total.model_id });
     }
-    return keys.items;
+    return .{ .keys = keys.items, .overflow = overflow };
 }
 
 fn bySpend(_: void, a: observe.ModelTotal, b: observe.ModelTotal) bool {
     return a.api_usd > b.api_usd;
 }
 
-fn columnOf(keys: []const Key, model: observe.ModelTotal) ?usize {
+/// The design column of a model: its own, or (when `overflow`) the shared "other" column after them.
+fn columnOf(keys: []const Key, overflow: bool, model: observe.ModelTotal) ?usize {
     for (keys, 0..) |key, column| {
         if (mem.eql(u8, key.provider_id, model.provider_id) and mem.eql(u8, key.model_id, model.model_id)) return column;
     }
-    return null;
+    return if (overflow) keys.len else null;
 }
 
-/// One row per interval that has priced own spend, burn and no message of unknown login.
-fn buildRows(arena: Allocator, messages: []const route.PoolMessage, intervals: []const calibrate.Interval, share: f64, keys: []const Key) ![]Row {
+/// One row per interval that has priced own spend, burn and no message of unknown login. A model
+/// beyond `max_models` adds its spend to the "other" column, so the burn it caused is explained
+/// there instead of being charged to the fitted models.
+fn buildRows(arena: Allocator, messages: []const route.PoolMessage, intervals: []const calibrate.Interval, share: f64, picked: Picked) ![]Row {
     var rows: std.ArrayList(Row) = .empty;
     var tally: observe.Tally = .{};
+    const size = picked.keys.len + @intFromBool(picked.overflow);
     for (intervals) |interval| {
         try observe.tallyInterval(arena, &tally, messages, interval);
         if (!usable(tally, interval)) continue;
         const sigma = sigmaOf(interval, share);
-        const x = try arena.alloc(f64, keys.len);
+        const x = try arena.alloc(f64, size);
         @memset(x, 0);
         var total: f64 = 0;
         for (tally.models.items) |model| {
-            const column = columnOf(keys, model) orelse continue;
-            x[column] = model.api_usd / sigma;
+            const column = columnOf(picked.keys, picked.overflow, model) orelse continue;
+            x[column] += model.api_usd / sigma;
             total += model.api_usd / sigma;
         }
         if (total <= 0) continue;
@@ -277,11 +295,12 @@ fn bootstrap(arena: Allocator, problem: *Problem) ![]f64 {
 /// The joint fit over `intervals`, or null when no interval offers priced spend and burn.
 /// `share` is the plan-month fraction 100% of the observed window is worth.
 pub fn fit(arena: Allocator, messages: []const route.PoolMessage, intervals: []const calibrate.Interval, share: f64) !?Fit {
-    const keys = try pickModels(arena, messages, intervals);
+    const picked = try pickModels(arena, messages, intervals);
+    const keys = picked.keys;
     if (keys.len == 0) return null;
-    const rows = try buildRows(arena, messages, intervals, share, keys);
+    const rows = try buildRows(arena, messages, intervals, share, picked);
     const blended = blendedRate(rows) orelse return null;
-    var problem = try Problem.init(arena, rows, blended, keys.len);
+    var problem = try Problem.init(arena, rows, blended, keys.len + @intFromBool(picked.overflow));
     problem.run(robust_passes);
     const rates = try arena.dupe(f64, problem.scale);
     const spread = try bootstrap(arena, &problem);
@@ -404,6 +423,61 @@ test "noisy intervals widen the range" {
     const loose = rateOfModel((try fit(arena, noisy.messages.items, noisy.intervals.items, 1.0)).?, "model-a");
     try std.testing.expect(loose.high - loose.low > 5 * (tight.high - tight.low));
     try std.testing.expect(loose.low <= loose.rate and loose.rate <= loose.high);
+}
+
+test "models beyond the limit share an other column instead of biasing the fitted rates" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var messages: std.ArrayList(route.PoolMessage) = .empty;
+    var intervals: std.ArrayList(calibrate.Interval) = .empty;
+    var index: i64 = 0;
+
+    // model-a burns 0.01 of the month per API dollar. Four intervals are clean, twelve add a
+    // filler model (same rate) that outspends the two small models over the whole range.
+    // Fourteen intervals add a small model that burns 0.02 per dollar: more of them than clean
+    // ones, so burn left in the target without an input to explain it would win the fit.
+    var filler_names: [max_models][]const u8 = undefined;
+    for (&filler_names, 0..) |*name, number| name.* = try arena.print("filler-{d}", .{number});
+    const small_names = [_][]const u8{ "small-0", "small-1" };
+    for (0..4) |_| {
+        try addInterval(arena, &messages, &intervals, index, &.{.{ "model-a", 10, 0.01 }});
+        index += 1;
+    }
+    for (filler_names) |name| {
+        try addInterval(arena, &messages, &intervals, index, &.{ .{ "model-a", 10, 0.01 }, .{ name, 40, 0.01 } });
+        index += 1;
+    }
+    for (0..14) |number| {
+        try addInterval(arena, &messages, &intervals, index, &.{ .{ "model-a", 10, 0.01 }, .{ small_names[number % 2], 5, 0.02 } });
+        index += 1;
+    }
+
+    const result = (try fit(arena, messages.items, intervals.items, 1.0)).?;
+    // Twelve fitted models, and the two small ones are not among them.
+    try std.testing.expectEqual(@as(usize, max_models), result.models.len);
+    for (result.models) |entry| try std.testing.expect(!mem.startsWith(u8, entry.model_id, "small-"));
+    // Without the other column the burn of the small models is charged to model-a, which then
+    // reads 0.0199, twice its true rate. The ridge keeps the pooled column near the blend, so
+    // the fit is not exact (0.0154), but the bias is gone for the most part.
+    try std.testing.expect(rateOfModel(result, "model-a").rate < 0.017);
+}
+
+/// One interval of an hour: each `{model, api_usd, rate}` spends that much and burns `rate × api_usd`.
+fn addInterval(
+    arena: Allocator,
+    messages: *std.ArrayList(route.PoolMessage),
+    intervals: *std.ArrayList(calibrate.Interval),
+    index: i64,
+    spend: []const struct { []const u8, f64, f64 },
+) !void {
+    const from = index * hour_ms;
+    var burned: f64 = 0;
+    for (spend, 0..) |entry, slot| {
+        burned += entry[1] * entry[2];
+        try messages.append(arena, message(from + 1000 * @as(i64, @intCast(slot + 1)), entry[0], entry[1]));
+    }
+    try intervals.append(arena, .{ .from_ms = from, .to_ms = from + hour_ms, .delta = burned * 100, .precise = true });
 }
 
 test "no spend or no burn gives no fit" {

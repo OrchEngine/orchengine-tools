@@ -16,6 +16,7 @@ const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const Io = std.Io;
+const rows_mod = @import("rows.zig");
 const sqlite = @import("sqlite.zig");
 const types = @import("types.zig");
 
@@ -70,7 +71,7 @@ pub fn readingsFromSnapshot(arena: Allocator, snapshot: types.Snapshot) Allocato
                 .credential_id = row.credential_id,
                 .pool = row.pool,
                 .plan = row.plan,
-                .account = row.account orelse "",
+                .account = rows_mod.safeAccount(row.account) orelse "",
                 .window = row.window,
                 .percent_remaining = percent,
                 .resets_at_ms = row.resets_at_ms,
@@ -121,7 +122,8 @@ pub fn load(arena: Allocator, io: Io, db_path: []const u8, since_ms: i64) Error!
             .credential_id = if (credential.len == 0) null else try arena.dupe(u8, credential),
             .pool = try arena.dupe(u8, stmt.columnText(4) orelse ""),
             .plan = try arena.dupe(u8, stmt.columnText(5) orelse ""),
-            .account = try arena.dupe(u8, stmt.columnText(9) orelse ""),
+            // A file not yet purged (read-only here) may still hold an email from an older version.
+            .account = try arena.dupe(u8, rows_mod.safeAccount(stmt.columnText(9)) orelse ""),
             .window = if (stmt.columnText(6)) |name| std.meta.stringToEnum(types.Window, name) else null,
             .percent_remaining = stmt.columnDouble(7),
             .resets_at_ms = stmt.columnOptionalInt(8),
@@ -163,21 +165,27 @@ const LegacyLine = struct {
 /// - `window`: `five_hour`→`five_hour`, `day`→`daily`, `week`→`weekly`,
 ///   `month`→`monthly`, anything else (`hour`, `year`, ...) → `other`.
 /// - `resetsAt` (ISO 8601) → `resets_at_ms`; unparseable → null.
-/// - `credential_id` is always null: the legacy file stores only the display
-///   `account` ("Plus (Plus)", an e-mail address), never a credential id, and an
-///   account name is not guessed into a login. Two logins of one provider that
-///   share a window therefore merge into one series.
+/// - `credential_id` is null: the legacy file stores only the display `account`
+///   ("Plus (Plus)", an email address), never a credential id, and an account name
+///   is not guessed into a login. Two logins of one provider that share a window
+///   therefore merge into one series. The exception is an email, which is never
+///   kept (see `LegacyEmails`): when one provider has several email accounts, each
+///   gets the credential id `legacy-account-<n>` so its series stays its own.
 pub fn importJsonl(arena: Allocator, io: Io, db_path: []const u8, jsonl_path: []const u8) (Error || Io.Dir.ReadFileAllocError)!usize {
     const bytes = try Io.Dir.cwd().readFileAlloc(io, jsonl_path, arena, .limited(256 * 1024 * 1024));
-    var readings: std.ArrayList(types.Reading) = .empty;
+    var parsed_lines: std.ArrayList(LegacyLine) = .empty;
+    var emails: LegacyEmails = .{};
     var lines = mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |raw| {
         const line = mem.trim(u8, raw, " \t\r");
         if (line.len == 0) continue;
         const parsed = std.json.parseFromSliceLeaky(LegacyLine, arena, line, .{ .ignore_unknown_fields = true }) catch continue;
         if (!std.math.isFinite(parsed.percentRemaining)) continue;
-        try readings.append(arena, try fromLegacy(arena, parsed));
+        try emails.note(arena, parsed.providerId, parsed.account orelse "");
+        try parsed_lines.append(arena, parsed);
     }
+    var readings: std.ArrayList(types.Reading) = .empty;
+    for (parsed_lines.items) |parsed| try readings.append(arena, try fromLegacy(arena, parsed, emails));
     if (readings.items.len == 0) return 0;
     mem.sortUnstable(types.Reading, readings.items, {}, lessByTime);
 
@@ -190,19 +198,72 @@ fn lessByTime(_: void, a: types.Reading, b: types.Reading) bool {
     return a.t_ms < b.t_ms;
 }
 
-fn fromLegacy(arena: Allocator, line: LegacyLine) Allocator.Error!types.Reading {
+/// The email accounts of a legacy file. An email is personal, so none is stored: each
+/// is replaced by "Account <n>", where n counts the provider's distinct addresses in
+/// the order they first appear in the file. The ordinal is the same every time the
+/// same file is read, so a second import finds the same series and adds nothing;
+/// unlike a hash of the address it cannot be guessed back into one. The addresses
+/// live in memory for the duration of the import only.
+const LegacyEmails = struct {
+    entries: std.ArrayList(Entry) = .empty,
+
+    const Entry = struct { provider_id: []const u8, address: []const u8 };
+    /// Where an address stands among its provider's, and how many the provider has.
+    const Place = struct { ordinal: usize, of: usize };
+
+    fn lowerAddress(arena: Allocator, account: []const u8, span: rows_mod.EmailSpan) Allocator.Error![]const u8 {
+        return std.ascii.allocLowerString(arena, account[span.start..span.end]);
+    }
+
+    fn note(self: *LegacyEmails, arena: Allocator, provider_id: []const u8, account: []const u8) Allocator.Error!void {
+        const span = rows_mod.findEmail(account, 0) orelse return;
+        const address = try lowerAddress(arena, account, span);
+        if (self.place(provider_id, address) == null) try self.entries.append(arena, .{ .provider_id = provider_id, .address = address });
+    }
+
+    fn place(self: LegacyEmails, provider_id: []const u8, address: []const u8) ?Place {
+        var found: ?usize = null;
+        var count: usize = 0;
+        for (self.entries.items) |entry| {
+            if (!mem.eql(u8, entry.provider_id, provider_id)) continue;
+            count += 1;
+            if (mem.eql(u8, entry.address, address)) found = count;
+        }
+        return if (found) |ordinal| .{ .ordinal = ordinal, .of = count } else null;
+    }
+};
+
+/// A line's account label and credential id with any email replaced (see `LegacyEmails`).
+const LegacyOwner = struct { account: []const u8, credential_id: ?[]const u8 };
+
+fn legacyOwner(arena: Allocator, line: LegacyLine, emails: LegacyEmails) Allocator.Error!LegacyOwner {
+    const account = line.account orelse "";
+    const span = rows_mod.findEmail(account, 0) orelse return .{ .account = account, .credential_id = null };
+    const place = emails.place(line.providerId, try LegacyEmails.lowerAddress(arena, account, span)) orelse
+        return .{ .account = "", .credential_id = null };
+    return .{
+        .account = try arena.print("{s}Account {d}{s}", .{ account[0..span.start], place.ordinal, account[span.end..] }),
+        // One address of its provider keeps no login, like every other legacy line, so it
+        // can still join the provider's only live login; several would merge into one series.
+        .credential_id = if (place.of > 1) try arena.print("legacy-account-{d}", .{place.ordinal}) else null,
+    };
+}
+
+fn fromLegacy(arena: Allocator, line: LegacyLine, emails: LegacyEmails) Allocator.Error!types.Reading {
     const window = legacyWindow(line.window);
     const row_id = if (line.rowId) |id|
         id
     else
         try rebuildRowId(arena, line.providerId, line.family orelse "", window, line.window);
+    const owner = try legacyOwner(arena, line, emails);
     return .{
         .t_ms = line.t,
         .row_id = row_id,
         .provider_id = line.providerId,
+        .credential_id = owner.credential_id,
         .pool = line.family orelse legacyPool(line.providerId, row_id, window),
         .plan = try legacyPlan(arena, line.account orelse ""),
-        .account = try legacyAccount(arena, line.account orelse ""),
+        .account = try legacyAccount(arena, owner.account),
         .window = window,
         .percent_remaining = line.percentRemaining,
         .resets_at_ms = if (line.resetsAt) |text| parseIso8601Ms(text) else null,
@@ -210,12 +271,14 @@ fn fromLegacy(arena: Allocator, line: LegacyLine) Allocator.Error!types.Reading 
 }
 
 /// The lower-cased text inside the last parentheses of a trailing `(...)` in the
-/// account name, or "" (`"Plus (Plus)"` → `plus`, `"me@example.com"` → "").
+/// account name, or "" (`"Plus (Plus)"` → `plus`, `"me@example.com"` → ""). Text
+/// holding an email is no plan.
 fn legacyPlan(arena: Allocator, account: []const u8) Allocator.Error![]const u8 {
     const trimmed = mem.trim(u8, account, " ");
     if (trimmed.len < 3 or trimmed[trimmed.len - 1] != ')') return "";
     const open = mem.findLast(u8, trimmed, "(") orelse return "";
     const plan = mem.trim(u8, trimmed[open + 1 .. trimmed.len - 1], " ");
+    if (rows_mod.containsEmail(plan)) return "";
     return std.ascii.allocLowerString(arena, plan);
 }
 
@@ -332,6 +395,53 @@ fn ensureSchema(db: *sqlite.Db) Error!void {
     if (!try hasAccountColumn(db)) try db.exec("ALTER TABLE readings ADD COLUMN account TEXT NOT NULL DEFAULT ''");
     if (current < schema_version) try db.exec("PRAGMA user_version = 1");
     try db.commit();
+    try purgeStoredEmails(db);
+}
+
+/// Migration: no email address stays in the file. Older versions stored the
+/// account name a provider gave, which for Antigravity and the legacy import was
+/// an email. Account names of readings that hold one are cleared; a cached
+/// provider answer (`provider_state.last_rows_json`) that holds one is dropped,
+/// keeping the cooldown, the strike count and `last_ok_ms`.
+///
+/// Idempotent and version-free: it looks for the text each time (a table scan of
+/// the account column, cheap next to the history it guards) and does the rest only
+/// when it finds some, so a stale binary writing an email again is healed too.
+///
+/// SQLite keeps deleted text in free pages and, in WAL mode, in older page images
+/// of the log. `secure_delete` zeroes what the updates overwrite, `VACUUM` rewrites
+/// the file without free pages, and a TRUNCATE checkpoint empties the log. Readers
+/// are never blocked: all of it works beside them in WAL mode. The last two steps
+/// are best effort (a reader that holds its snapshot makes the checkpoint wait for
+/// the busy timeout, then give up).
+fn purgeStoredEmails(db: *sqlite.Db) Error!void {
+    {
+        // Nothing to clean is the usual case: look first, without taking the write lock.
+        var probe = try db.prepare(
+            "SELECT EXISTS(SELECT 1 FROM readings WHERE account LIKE '%@%')" ++
+                " OR EXISTS(SELECT 1 FROM provider_state WHERE last_rows_json LIKE '%@%')",
+        );
+        defer probe.deinit();
+        if (!try probe.step() or probe.columnInt(0) == 0) return;
+    }
+    try db.exec("PRAGMA secure_delete = ON");
+    try db.beginImmediate();
+    errdefer db.rollback();
+    var cleared: usize = 0;
+    try db.exec("UPDATE readings SET account = '' WHERE account LIKE '%@%'");
+    cleared += db.changes();
+    try db.exec("UPDATE provider_state SET last_rows_json = NULL WHERE last_rows_json LIKE '%@%'");
+    cleared += db.changes();
+    try db.commit();
+    if (cleared == 0) return;
+    db.exec("VACUUM") catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)") catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    };
 }
 
 fn hasAccountColumn(db: *sqlite.Db) Error!bool {
@@ -380,7 +490,8 @@ fn insertAll(db: *sqlite.Db, readings: []const types.Reading) Error!usize {
         try insert.bindOptionalText(7, if (reading.window) |window| @tagName(window) else null);
         try insert.bindDouble(8, reading.percent_remaining);
         try insert.bindOptionalInt(9, reading.resets_at_ms);
-        try insert.bindText(10, reading.account);
+        // The one place every reading is written: no account name with an email is ever stored.
+        try insert.bindText(10, rows_mod.safeAccount(reading.account) orelse "");
         _ = try insert.step();
         try insert.reset();
         added += db.changes();
@@ -588,8 +699,141 @@ test "legacy account names drop a repeated plan" {
     const arena = arena_state.allocator();
     try std.testing.expectEqualStrings("Plus", try legacyAccount(arena, "Plus (Plus)"));
     try std.testing.expectEqualStrings("Nubank (go)", try legacyAccount(arena, "Nubank (go)"));
-    try std.testing.expectEqualStrings("me@example.com", try legacyAccount(arena, "me@example.com"));
+    try std.testing.expectEqualStrings("Account 1", try legacyAccount(arena, "Account 1"));
     try std.testing.expectEqualStrings("", try legacyAccount(arena, ""));
+}
+
+/// The bytes of a database file and of its write-ahead log (empty when it has none).
+fn fileAndLog(arena: Allocator, io: Io, path: []const u8) ![2][]const u8 {
+    const main = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 * 1024 * 1024));
+    const log = Io.Dir.cwd().readFileAlloc(io, try arena.print("{s}-wal", .{path}), arena, .limited(64 * 1024 * 1024)) catch "";
+    return .{ main, log };
+}
+
+test "legacy email accounts get distinct ordinal labels and series, never the email, and re-importing adds nothing" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testPath(arena, io, &tmp, "h.sqlite");
+    const jsonl_path = try testPath(arena, io, &tmp, "legacy.jsonl");
+    try tmp.dir.writeFile(io, .{ .sub_path = "legacy.jsonl", .data =
+        \\{"t":1000,"providerId":"google-agy","account":"me@example.com (Plus)","family":"gemini","window":"week","percentRemaining":60,"rowId":"google-agy.gemini.weekly"}
+        \\{"t":1000,"providerId":"google-agy","account":"Other@Example.com (Plus)","family":"gemini","window":"week","percentRemaining":60,"rowId":"google-agy.gemini.weekly"}
+        \\{"t":2000,"providerId":"google-agy","account":"me@example.com (Plus)","family":"gemini","window":"week","percentRemaining":55,"rowId":"google-agy.gemini.weekly"}
+        \\{"t":2000,"providerId":"google-agy","account":"other@example.com (Plus)","family":"gemini","window":"week","percentRemaining":58,"rowId":"google-agy.gemini.weekly"}
+        \\{"t":1000,"providerId":"openai","account":"solo@example.com (Pro)","window":"week","percentRemaining":70}
+        \\{"t":1000,"providerId":"anthropic","account":"Work (team@example.com)","window":"month","percentRemaining":71}
+        \\
+    });
+
+    // Both addresses at the same instant and row id survive: they are two series.
+    try std.testing.expectEqual(@as(usize, 6), try importJsonl(arena, io, db_path, jsonl_path));
+    try std.testing.expectEqual(@as(usize, 0), try importJsonl(arena, io, db_path, jsonl_path));
+
+    const all = try load(arena, io, db_path, 0);
+    try std.testing.expectEqual(@as(usize, 6), all.len);
+    var first: usize = 0;
+    var second: usize = 0;
+    for (all) |reading| {
+        if (mem.eql(u8, reading.provider_id, "google-agy")) {
+            try std.testing.expectEqualStrings("plus", reading.plan);
+            const id = reading.credential_id.?;
+            if (mem.eql(u8, id, "legacy-account-1")) {
+                first += 1;
+                try std.testing.expectEqualStrings("Account 1 (Plus)", reading.account);
+            } else {
+                second += 1;
+                try std.testing.expectEqualStrings("legacy-account-2", id);
+                try std.testing.expectEqualStrings("Account 2 (Plus)", reading.account);
+            }
+        } else if (mem.eql(u8, reading.row_id, "openai.weekly")) {
+            // The provider's only address keeps no login (it may join its live login).
+            try std.testing.expectEqual(@as(?[]const u8, null), reading.credential_id);
+            try std.testing.expectEqualStrings("Account 1 (Pro)", reading.account);
+            try std.testing.expectEqualStrings("pro", reading.plan);
+        } else {
+            // An address inside the parentheses is neither a plan nor kept.
+            try std.testing.expectEqualStrings("", reading.plan);
+            try std.testing.expectEqualStrings("Work (Account 1)", reading.account);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), first);
+    try std.testing.expectEqual(@as(usize, 2), second);
+
+    for (try fileAndLog(arena, io, db_path)) |bytes| try std.testing.expect(mem.find(u8, bytes, "example.com") == null);
+}
+
+test "an email in an account name is not recorded or loaded" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(arena, io, &tmp, "h.sqlite");
+
+    const snapshot: types.Snapshot = .{ .generated_at_ms = 5, .providers = &.{.{ .id = "google-agy", .name = "Google AGY", .ok = true, .rows = &.{
+        .{ .id = "google-agy.gemini.k.weekly", .provider_id = "google-agy", .account = "me@example.com", .label = "Weekly", .percent_remaining = 40, .value_text = "40% left" },
+    } }} };
+    const readings = try readingsFromSnapshot(arena, snapshot);
+    try std.testing.expectEqualStrings("", readings[0].account);
+    // Even a caller that builds the reading itself cannot store one.
+    try record(arena, io, path, &.{.{ .t_ms = 1, .row_id = "r", .provider_id = "p", .account = "me@example.com (Pro)", .percent_remaining = 10 }});
+    try std.testing.expectEqualStrings("", (try load(arena, io, path, 0))[0].account);
+    for (try fileAndLog(arena, io, path)) |bytes| try std.testing.expect(mem.find(u8, bytes, "example.com") == null);
+}
+
+test "opening a database that holds emails purges them from the file and the log, once and idempotently" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(arena, io, &tmp, "old.sqlite");
+
+    // A version-1 database as an earlier orch-usage left it. This connection stays open, so
+    // the emails are still in the write-ahead log when the migration runs beside it.
+    var other = try sqlite.Db.open(try arena.dupeSentinel(u8, path, 0), .read_write_create);
+    defer other.deinit();
+    try other.exec("PRAGMA journal_mode=WAL");
+    try other.exec(schema_sql);
+    try other.exec("PRAGMA user_version = 1");
+    try other.exec("INSERT INTO readings(t_ms, row_id, provider_id, account, percent_remaining) VALUES" ++
+        " (1, 'google-agy.gemini.k.weekly', 'google-agy', 'me@example.com (Pro)', 50), (2, 'google-agy.gemini.k.weekly', 'google-agy', 'Work', 40)");
+    try other.exec("INSERT INTO provider_state(source_key, retry_after_ms, strikes, last_ok_ms, last_rows_json) VALUES" ++
+        " ('google-agy.k', 999, 2, 123, '[{\"account\":\"me@example.com\"}]'), ('openai.a', NULL, 0, 5, '[{\"account\":\"Plus\"}]')");
+    for (try fileAndLog(arena, io, path)) |bytes| {
+        if (bytes.len > 0 and mem.find(u8, bytes, "example.com") != null) break;
+    } else return error.TestUnexpectedResult; // the setup must have put an email on disk
+
+    for (0..2) |_| {
+        var db = try openForWrite(arena, io, path);
+        db.deinit();
+        for (try fileAndLog(arena, io, path)) |bytes| try std.testing.expect(mem.find(u8, bytes, "example.com") == null);
+
+        var accounts = try other.prepare("SELECT account FROM readings ORDER BY t_ms");
+        defer accounts.deinit();
+        try std.testing.expect(try accounts.step());
+        try std.testing.expectEqualStrings("", accounts.columnText(0).?);
+        try std.testing.expect(try accounts.step());
+        try std.testing.expectEqualStrings("Work", accounts.columnText(0).?);
+
+        // The cooldown and timestamps stay; only the cached answer with an email is dropped.
+        var state = try other.prepare("SELECT source_key, retry_after_ms, strikes, last_ok_ms, last_rows_json FROM provider_state ORDER BY source_key");
+        defer state.deinit();
+        try std.testing.expect(try state.step());
+        try std.testing.expectEqualStrings("google-agy.k", state.columnText(0).?);
+        try std.testing.expectEqual(@as(?i64, 999), state.columnOptionalInt(1));
+        try std.testing.expectEqual(@as(i64, 2), state.columnInt(2));
+        try std.testing.expectEqual(@as(?i64, 123), state.columnOptionalInt(3));
+        try std.testing.expect(state.columnText(4) == null);
+        try std.testing.expect(try state.step());
+        try std.testing.expectEqualStrings("[{\"account\":\"Plus\"}]", state.columnText(4).?);
+    }
 }
 
 test "identical readings recorded twice at the same time add nothing" {

@@ -65,7 +65,7 @@ test "fix 2: logins with disjoint windows only see their own messages" {
     try expectApprox(0.1, a.models[0].multiplier.?, 1e-9);
     try std.testing.expectEqual(@as(usize, 1), b.models.len);
     try std.testing.expectEqualStrings("model-b", b.models[0].model_id);
-    // Weekly anchors nominally at 7/30.44 of $20; the 5 h window moved 10x as much.
+    // Weekly anchors nominally at 12/52 (a month is 52/12 weeks) of $20; the 5 h window moved 10x as much.
     try expectApprox(0.092, b.models[0].multiplier.?, 0.001);
 }
 

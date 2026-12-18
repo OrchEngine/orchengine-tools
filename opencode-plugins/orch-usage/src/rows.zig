@@ -162,14 +162,79 @@ pub fn shortTail(key: []const u8, max: usize) []const u8 {
 }
 
 /// A credential label that names the account, or null for the generic labels
-/// OpenCode assigns when the user never named the login.
+/// OpenCode assigns when the user never named the login, and for a label that
+/// holds an email address anywhere in it (`me@example.com (Pro)`): an email is
+/// personal and is never shown or stored.
 pub fn aliasOf(label: []const u8, provider_name: []const u8) ?[]const u8 {
     const alias = mem.trim(u8, label, " \t\r\n");
     if (alias.len == 0) return null;
+    if (containsEmail(alias)) return null;
     const generic = [_][]const u8{ "default", "oauth", "api key", "openai", "anthropic", "claude" };
     for (generic) |name| if (std.ascii.eqlIgnoreCase(alias, name)) return null;
     if (std.ascii.eqlIgnoreCase(alias, provider_name)) return null;
     return alias;
+}
+
+// ---------------------------------------------------------------------------
+// Emails: never shown, never stored
+// ---------------------------------------------------------------------------
+
+/// Text that stands in for an email address.
+pub const email_placeholder = "[email]";
+
+pub const EmailSpan = struct { start: usize, end: usize };
+
+/// Bytes allowed around the `@` of an address. Anything non-ASCII counts, so
+/// internationalised addresses are caught too; over-matching only costs a label.
+fn isEmailByte(byte: u8, in_domain: bool) bool {
+    if (byte >= 0x80 or std.ascii.isAlphanumeric(byte)) return true;
+    return if (in_domain) byte == '.' or byte == '-' else mem.findScalar(u8, "._%+-'", byte) != null;
+}
+
+/// The first `local@domain` at or after `from`: at least one local byte, one
+/// domain byte and a domain that holds a letter or digit.
+pub fn findEmail(text: []const u8, from: usize) ?EmailSpan {
+    var at = from;
+    while (mem.findScalarPos(u8, text, at, '@')) |sign| {
+        at = sign + 1;
+        var start = sign;
+        while (start > from and isEmailByte(text[start - 1], false)) start -= 1;
+        var end = sign + 1;
+        while (end < text.len and isEmailByte(text[end], true)) end += 1;
+        // A sentence's full stop after the address is not part of it.
+        while (end > sign + 1 and (text[end - 1] == '.' or text[end - 1] == '-')) end -= 1;
+        if (start == sign or end == sign + 1) continue;
+        var has_alnum = false;
+        for (text[sign + 1 .. end]) |byte| has_alnum = has_alnum or byte >= 0x80 or std.ascii.isAlphanumeric(byte);
+        if (has_alnum) return .{ .start = start, .end = end };
+    }
+    return null;
+}
+
+pub fn containsEmail(text: []const u8) bool {
+    return findEmail(text, 0) != null;
+}
+
+/// `text` with every email address replaced by `[email]`; `text` itself when it has none.
+pub fn redactEmails(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    var found = findEmail(text, 0) orelse return text;
+    var out: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    while (true) {
+        try out.appendSlice(arena, text[copied..found.start]);
+        try out.appendSlice(arena, email_placeholder);
+        copied = found.end;
+        found = findEmail(text, copied) orelse break;
+    }
+    try out.appendSlice(arena, text[copied..]);
+    return out.toOwnedSlice(arena);
+}
+
+/// The central safeguard for account labels: a label that holds an email is
+/// dropped (null), whoever produced it.
+pub fn safeAccount(account: ?[]const u8) ?[]const u8 {
+    const text = account orelse return null;
+    return if (containsEmail(text)) null else text;
 }
 
 // ---------------------------------------------------------------------------
@@ -206,7 +271,7 @@ pub fn percentRow(arena: Allocator, context: RowContext, spec: PercentSpec) Allo
     return .{
         .id = try rowId(arena, context, spec.key),
         .provider_id = context.provider_id,
-        .account = context.account,
+        .account = safeAccount(context.account),
         .credential_id = context.credential_id,
         .plan = context.plan,
         .pool = spec.pool,
@@ -231,7 +296,7 @@ pub fn textRow(
     return .{
         .id = try rowId(arena, context, key),
         .provider_id = context.provider_id,
-        .account = context.account,
+        .account = safeAccount(context.account),
         .credential_id = context.credential_id,
         .plan = context.plan,
         .label = label,
@@ -245,7 +310,7 @@ pub fn cloneRow(arena: Allocator, row: types.Row) Allocator.Error!types.Row {
     var copy = row;
     copy.id = try arena.dupe(u8, row.id);
     copy.provider_id = try arena.dupe(u8, row.provider_id);
-    if (row.account) |account| copy.account = try arena.dupe(u8, account);
+    copy.account = if (safeAccount(row.account)) |account| try arena.dupe(u8, account) else null;
     if (row.credential_id) |id| copy.credential_id = try arena.dupe(u8, id);
     copy.pool = try arena.dupe(u8, row.pool);
     copy.plan = try arena.dupe(u8, row.plan);
@@ -305,4 +370,42 @@ test "aliasOf drops generic labels" {
     try testing.expect(aliasOf("default", "OpenAI") == null);
     try testing.expect(aliasOf(" OpenAI ", "OpenAI") == null);
     try testing.expectEqualStrings("Work", aliasOf(" Work ", "OpenAI").?);
+}
+
+test "aliasOf never returns an email, alone or inside a longer label" {
+    try testing.expect(aliasOf("me@example.com", "OpenAI") == null);
+    try testing.expect(aliasOf("me@example.com (Pro)", "OpenAI") == null);
+    try testing.expect(aliasOf("Work: first.last+tag@sub.example.com", "OpenAI") == null);
+    try testing.expectEqualStrings("Team @ home", aliasOf("Team @ home", "OpenAI").?);
+}
+
+test "emails are found and redacted wherever they sit in the text" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expect(containsEmail("a@b.co"));
+    try testing.expect(containsEmail("see (me@example.com)."));
+    try testing.expect(!containsEmail("no address here"));
+    try testing.expect(!containsEmail("@scope/pkg and a @ b"));
+    try testing.expectEqualStrings("nothing to do", try redactEmails(arena, "nothing to do"));
+    try testing.expectEqualStrings("[email] (Pro)", try redactEmails(arena, "me@example.com (Pro)"));
+    try testing.expectEqualStrings("a [email] b, [email].", try redactEmails(arena, "a x.y@example.com b, other@example.org."));
+    try testing.expect(safeAccount("me@example.com") == null);
+    try testing.expectEqualStrings("Plus", safeAccount("Plus").?);
+    try testing.expect(safeAccount(null) == null);
+}
+
+test "rows never carry an account that holds an email" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const leaky: RowContext = .{ .id_prefix = "p", .provider_id = "p", .account = "me@example.com (Pro)", .now_ms = 0 };
+    const percent = try percentRow(arena, leaky, .{ .key = "weekly", .label = "Weekly", .window = .weekly, .percent_remaining = 50 });
+    try testing.expect(percent.account == null);
+    const text = try textRow(arena, leaky, "status", "Status", null, "ok");
+    try testing.expect(text.account == null);
+    const copy = try cloneRow(arena, .{ .id = "p.x", .provider_id = "p", .account = "me@example.com", .label = "L", .value_text = "v" });
+    try testing.expect(copy.account == null);
 }

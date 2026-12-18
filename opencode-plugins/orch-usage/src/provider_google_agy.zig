@@ -8,8 +8,8 @@
 //!    `google-agy-auth`, and `google` when `methodID` is `antigravity`. `value`
 //!    fields used: `access`, `expires` (epoch ms), `refresh` (may be packed as
 //!    `refreshToken|projectId|managedProjectId`), `managedProjectId`,
-//!    `quotaProjectId`, `projectId`/`projectID`, `email`/`accountEmail`/`login`.
-//!    The request body is `{"project": <project id>}`.
+//!    `quotaProjectId`, `projectId`/`projectID`. The request body is
+//!    `{"project": <project id>}`. Email and login-name fields are never read.
 //! 2. The Antigravity CLI's own login, read read-only from the desktop secret
 //!    service (`secret-tool lookup service gemini username antigravity`); the
 //!    request body is `{}`.
@@ -20,8 +20,10 @@
 //! `Credential.id` made id-safe (`rows.credentialKey`), or `cli` for the CLI
 //! login. The id depends on that account alone, never on how many others
 //! exist. `Row.pool` is the pool slug (`gemini`, `claude_gpt`, or the slug of a
-//! model-specific group). Rows carry no `credential_id`: the pools are the
-//! provider's shared model-family quota. The endpoint may return several
+//! model-specific group). `Row.credential_id` is the account's `Credential.id`,
+//! or `cli` for the CLI login, so the allowance estimator keeps accounts apart
+//! (several accounts never share one pool). `Row.account` is the user's alias for
+//! the login, `CLI` for the CLI login, else empty: never an email. The endpoint may return several
 //! buckets for one pool and window; the row shows the most constrained one, so
 //! ids are unique by construction.
 //!
@@ -55,7 +57,8 @@ pub const Account = struct {
     key: []const u8,
     /// `Credential.id` of an OpenCode login; null for the CLI login.
     credential_id: ?[]const u8,
-    /// Email or login name, when known.
+    /// The alias the user gave the OpenCode login (never an email, never a login
+    /// name); null for the CLI login and for unnamed logins.
     label: ?[]const u8,
     access: ?[]const u8,
     expires_ms: ?i64,
@@ -100,9 +103,9 @@ pub fn accountsFromCredentials(arena: Allocator, creds: []const types.Credential
             try accounts.append(arena, .{
                 .key = try rows_mod.credentialKey(arena, cred.id),
                 .credential_id = cred.id,
-                .label = http.credentialStr(cred.value, "email") orelse
-                    http.credentialStr(cred.value, "accountEmail") orelse
-                    http.credentialStr(cred.value, "login"),
+                // The credential's `email`, `accountEmail` and `login` fields are personal and
+                // never read: the account is named by the user's alias, else by its key tail.
+                .label = rows_mod.aliasOf(cred.label, provider_name),
                 .access = access,
                 .expires_ms = expires,
                 .project_id = project_id,
@@ -143,6 +146,7 @@ pub fn readCliAccount(arena: Allocator, io: std.Io) Allocator.Error!?Account {
 }
 
 /// Parse the secret-service payload `{"token":{"access_token","refresh_token","expiry"},"id_token_email"}`.
+/// `id_token_email` is never read: an email is not kept or shown.
 pub fn parseCliCredential(arena: Allocator, text: []const u8) Allocator.Error!?Account {
     const root = try http.parseJson(arena, mem.trim(u8, text, " \t\r\n")) orelse return null;
     const token = http.get(root, "token") orelse return null;
@@ -154,7 +158,7 @@ pub fn parseCliCredential(arena: Allocator, text: []const u8) Allocator.Error!?A
     return .{
         .key = "cli",
         .credential_id = null,
-        .label = http.str(root, "id_token_email"),
+        .label = null,
         .access = access,
         .expires_ms = expires_ms,
         .project_id = null,
@@ -204,18 +208,24 @@ pub fn fetchAccount(arena: Allocator, client: *std.http.Client, account: Account
     };
     if (!reply.ok()) return http.failureOutcome(arena, provider_name, reply, now_ms);
 
-    const context: rows_mod.RowContext = .{
-        .id_prefix = provider_id,
-        .provider_id = provider_id,
-        .account = account.label orelse if (account.is_cli) "CLI" else null,
-        .now_ms = now_ms,
-    };
-    const rows = parseQuota(arena, reply.body, context, account.key) catch |err| switch (err) {
+    const rows = parseQuota(arena, reply.body, rowContext(account, now_ms), account.key) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidJson => return .{ .failure = "Google AGY returned a reply that is not JSON" },
         error.NoQuotaData => return .{ .failure = "Quota summary API unavailable" },
     };
     return .{ .rows = rows };
+}
+
+pub fn rowContext(account: Account, now_ms: i64) rows_mod.RowContext {
+    return .{
+        .id_prefix = provider_id,
+        .provider_id = provider_id,
+        .account = account.label orelse if (account.is_cli) "CLI" else null,
+        // The account's stable key tells several accounts apart when estimating; the CLI
+        // login has no credential, so its key ("cli") stands in.
+        .credential_id = account.credential_id orelse account.key,
+        .now_ms = now_ms,
+    };
 }
 
 fn uuidV4(arena: Allocator, io: std.Io) Allocator.Error![]const u8 {
@@ -395,7 +405,7 @@ const testing = std.testing;
 const test_now_ms: i64 = 1_766_000_000_000;
 
 fn testContext() rows_mod.RowContext {
-    return .{ .id_prefix = "google-agy", .provider_id = provider_id, .account = "me@example.com", .now_ms = test_now_ms };
+    return .{ .id_prefix = "google-agy", .provider_id = provider_id, .account = "Work", .now_ms = test_now_ms };
 }
 
 test "grouped summary produces gemini and claude_gpt pools in order" {
@@ -430,8 +440,40 @@ test "grouped summary produces gemini and claude_gpt pools in order" {
     try testing.expectEqualStrings("25% left", rows[2].value_text);
     try testing.expectEqualStrings("google-agy.claude_gpt.acct.five_hour", rows[3].id);
     try testing.expectEqual(@as(i64, 1_766_088_000_000), rows[3].resets_at_ms.?);
-    try testing.expectEqualStrings("me@example.com", rows[3].account.?);
+    try testing.expectEqualStrings("Work", rows[3].account.?);
     try testing.expect(rows[3].credential_id == null);
+}
+
+test "rows carry the account's stable key as credential id, the CLI login's is cli" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const login: Account = .{ .key = "c_1", .credential_id = "c.1", .label = null, .access = "a", .expires_ms = null, .project_id = "p", .is_cli = false };
+    const cli: Account = .{ .key = "cli", .credential_id = null, .label = null, .access = "a", .expires_ms = null, .project_id = null, .is_cli = true };
+    const body = "{\"groups\":[{\"displayName\":\"Gemini\",\"buckets\":[{\"bucketId\":\"g\",\"window\":\"WEEKLY\",\"remainingFraction\":0.8}]}]}";
+    const login_rows = try parseQuota(arena, body, rowContext(login, test_now_ms), login.key);
+    try testing.expectEqualStrings("c.1", login_rows[0].credential_id.?);
+    try testing.expect(login_rows[0].account == null);
+    const cli_rows = try parseQuota(arena, body, rowContext(cli, test_now_ms), cli.key);
+    try testing.expectEqualStrings("cli", cli_rows[0].credential_id.?);
+    try testing.expectEqualStrings("CLI", cli_rows[0].account.?);
+}
+
+test "an email in the account or the error text never reaches a row or a message" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Whatever produced the label, a row never keeps an email.
+    const leaky: rows_mod.RowContext = .{ .id_prefix = "google-agy", .provider_id = provider_id, .account = "me@example.com (Pro)", .now_ms = test_now_ms };
+    const body = "{\"groups\":[{\"displayName\":\"Gemini\",\"buckets\":[{\"bucketId\":\"g\",\"window\":\"WEEKLY\",\"remainingFraction\":0.8}]}]}";
+    const rows = try parseQuota(arena, body, leaky, "acct");
+    try testing.expect(rows[0].account == null);
+    // The CLI's address is in the secret-service payload but never in the account.
+    const cli = (try parseCliCredential(arena, "{\"token\":{\"access_token\":\"at\"},\"id_token_email\":\"cli@example.com\"}")).?;
+    try testing.expect(cli.label == null);
+    try testing.expectEqualStrings("[email]", try http.scrub(arena, "cli@example.com", &.{}, 40));
 }
 
 test "duplicates keep the most constrained; top-level buckets and unknown families" {
@@ -484,7 +526,23 @@ test "accounts: project id sources, google filter, dedupe" {
     try testing.expectEqualStrings("meta-proj", accounts[0].project_id.?);
     try testing.expectEqualStrings("c1", accounts[1].credential_id.?);
     try testing.expectEqualStrings("packed-managed", accounts[1].project_id.?);
-    try testing.expectEqualStrings("me@example.com", accounts[1].label.?);
+    // The credential's `email` field is not an account name; neither is its label when that is an email.
+    try testing.expect(accounts[1].label == null);
+}
+
+test "accounts are named by the user's alias only, never by email, accountEmail or login" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const creds = [_]types.Credential{
+        .{ .id = "c1", .integration_id = "google-agy", .label = "Work", .value = (try http.parseJson(arena, "{\"type\":\"oauth\",\"access\":\"a1\",\"refresh\":\"r1|p\",\"email\":\"me@example.com\",\"login\":\"jdoe\"}")).? },
+        .{ .id = "c2", .integration_id = "google-agy", .label = "me@example.com (Pro)", .value = (try http.parseJson(arena, "{\"type\":\"oauth\",\"access\":\"a2\",\"refresh\":\"r2|p\",\"accountEmail\":\"me@example.com\"}")).? },
+    };
+    const accounts = try accountsFromCredentials(arena, &creds);
+    try testing.expectEqual(@as(usize, 2), accounts.len);
+    try testing.expectEqualStrings("Work", accounts[0].label.?);
+    try testing.expect(accounts[1].label == null);
 }
 
 test "CLI credential parsing" {
@@ -494,7 +552,7 @@ test "CLI credential parsing" {
 
     const account = (try parseCliCredential(arena, "{\"token\":{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expiry\":\"2025-12-18T20:00:00Z\"},\"id_token_email\":\"cli@example.com\"}\n")).?;
     try testing.expect(account.is_cli);
-    try testing.expectEqualStrings("cli@example.com", account.label.?);
+    try testing.expect(account.label == null);
     try testing.expectEqual(@as(i64, 1_766_088_000_000), account.expires_ms.?);
     try testing.expect((try parseCliCredential(arena, "{\"token\":{}}")) == null);
     try testing.expect((try parseCliCredential(arena, "garbage")) == null);

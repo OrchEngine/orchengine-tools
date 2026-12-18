@@ -297,10 +297,10 @@ pub fn credentialMethod(value: std.json.Value) CredentialMethod {
 // Scrubbing
 // ---------------------------------------------------------------------------
 
-/// Make `text` safe to show: each secret replaced by `[redacted]`, control
-/// characters dropped, whitespace collapsed, cut to `max_len` bytes (on a UTF-8
-/// boundary). Secrets shorter than 6 bytes are not matched, to avoid mangling
-/// ordinary words.
+/// Make `text` safe to show: each secret replaced by `[redacted]`, every email
+/// address by `[email]`, control characters dropped, whitespace collapsed, cut
+/// to `max_len` bytes (on a UTF-8 boundary). Secrets shorter than 6 bytes are
+/// not matched, to avoid mangling ordinary words.
 pub fn scrub(arena: Allocator, text: []const u8, secrets: []const []const u8, max_len: usize) Allocator.Error![]const u8 {
     var current: []const u8 = text;
     for (secrets) |secret| {
@@ -308,6 +308,7 @@ pub fn scrub(arena: Allocator, text: []const u8, secrets: []const []const u8, ma
         if (mem.find(u8, current, secret) == null) continue;
         current = try mem.replaceOwned(u8, arena, current, secret, "[redacted]");
     }
+    current = try rows.redactEmails(arena, current);
 
     var out: std.ArrayList(u8) = .empty;
     var pending_space = false;
@@ -340,6 +341,20 @@ test "scrub redacts secrets, controls and long text" {
 
     const cut = try scrub(arena, "héllo wörld", &.{}, 5);
     try std.testing.expectEqualStrings("héll", cut);
+}
+
+test "scrub replaces email addresses, even ones that are not a known secret" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqualStrings(
+        "token for [email] expired, ask [email]",
+        try scrub(arena, "token for cli@example.com expired, ask admin@example.org", &.{}, 100),
+    );
+    // Redacted before the cut, so a long text never leaves half an address behind.
+    const cut = try scrub(arena, "x me@example.com", &.{}, 5);
+    try std.testing.expect(mem.find(u8, cut, "@") == null);
 }
 
 test "json helpers tolerate wrong shapes" {
