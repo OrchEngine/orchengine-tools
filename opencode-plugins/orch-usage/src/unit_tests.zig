@@ -4,6 +4,11 @@ const mem = std.mem;
 test {
     _ = @import("main.zig");
     _ = @import("types.zig");
+    _ = @import("sqlite.zig");
+    _ = @import("paths.zig");
+    _ = @import("opencode_db.zig");
+    _ = @import("history.zig");
+    _ = @import("pricing.zig");
 }
 
 test "every source file with tests is imported by the test root" {

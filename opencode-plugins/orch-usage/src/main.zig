@@ -5,7 +5,8 @@
 //! is stateless apart from the history database; the server plugin calls it
 //! per request. See `DESIGN.md`.
 const std = @import("std");
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const Io = std.Io;
 
 const types = @import("types.zig");
@@ -30,6 +31,9 @@ const usage =
     \\  allowance   per-model subscription multipliers from quota history
     \\              --json  --provider ID  --days N (default 30)
     \\  review      daily usage review (not implemented yet)
+    \\  import-history [PATH]
+    \\              import the PR #145 allowance-history.jsonl into history.sqlite
+    \\              (default PATH: $XDG_STATE_HOME/opencode/opencode-quota/allowance-history.jsonl)
     \\
 ;
 
@@ -40,9 +44,11 @@ pub const Options = struct {
     credentials_stdin: bool = false,
     provider: ?[]const u8 = null,
     days: u32 = 30,
+    /// Positional argument of `import-history`.
+    path: ?[]const u8 = null,
 };
 
-pub const Command = enum { quota, allowance, review, help };
+pub const Command = enum { quota, allowance, review, import_history, help };
 
 pub fn main(init: std.process.Init) !void {
     var arena_state = std.heap.ArenaAllocator.init(init.gpa);
@@ -66,6 +72,7 @@ pub fn main(init: std.process.Init) !void {
         .help => try out.writeAll(usage),
         .quota => try runQuota(arena, io, init.environ_map, options, out),
         .allowance => try runAllowance(arena, io, init.environ_map, options, out),
+        .import_history => try runImportHistory(arena, io, init.environ_map, options, out),
         .review => {
             std.log.err("review is not implemented yet", .{});
             std.process.exit(2);
@@ -76,19 +83,27 @@ pub fn main(init: std.process.Init) !void {
 
 fn parseOptions(args: *std.process.Args.Iterator) !Options {
     const name = args.next() orelse return .{ .command = .help };
+    if (mem.eql(u8, name, "--help") or mem.eql(u8, name, "-h")) return .{ .command = .help };
     var options: Options = .{
-        .command = std.meta.stringToEnum(Command, name) orelse return error.UnknownCommand,
+        .command = if (mem.eql(u8, name, "import-history"))
+            .import_history
+        else
+            std.meta.stringToEnum(Command, name) orelse return error.UnknownCommand,
     };
     while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--json")) {
+        if (mem.eql(u8, arg, "--help") or mem.eql(u8, arg, "-h")) {
+            options.command = .help;
+        } else if (options.command == .import_history and options.path == null and !mem.startsWith(u8, arg, "-")) {
+            options.path = arg;
+        } else if (mem.eql(u8, arg, "--json")) {
             options.json = true;
-        } else if (std.mem.eql(u8, arg, "--record")) {
+        } else if (mem.eql(u8, arg, "--record")) {
             options.record = true;
-        } else if (std.mem.eql(u8, arg, "--credentials-stdin")) {
+        } else if (mem.eql(u8, arg, "--credentials-stdin")) {
             options.credentials_stdin = true;
-        } else if (std.mem.eql(u8, arg, "--provider")) {
+        } else if (mem.eql(u8, arg, "--provider")) {
             options.provider = args.next() orelse return error.MissingFlagValue;
-        } else if (std.mem.eql(u8, arg, "--days")) {
+        } else if (mem.eql(u8, arg, "--days")) {
             const value = args.next() orelse return error.MissingFlagValue;
             options.days = try std.fmt.parseInt(u32, value, 10);
         } else {
@@ -134,6 +149,16 @@ fn runAllowance(arena: Allocator, io: Io, env: *const std.process.Environ.Map, o
     } else {
         try text.allowance(out, report);
     }
+}
+
+fn runImportHistory(arena: Allocator, io: Io, env: *const std.process.Environ.Map, options: Options, out: *Io.Writer) !void {
+    const jsonl_path = options.path orelse try paths.legacyHistoryJsonl(arena, env);
+    const history_path = try paths.historyDb(arena, env);
+    // Credentials only map legacy account names onto login ids; without them
+    // every imported reading simply has no login.
+    const creds = opencode_db.readCredentials(arena, io, try paths.opencodeDb(arena, env)) catch &[_]types.Credential{};
+    const added = try history.importJsonl(arena, io, history_path, jsonl_path, creds);
+    try out.print("imported {d} readings from {s} into {s}\n", .{ added, jsonl_path, history_path });
 }
 
 const StdinCredentials = struct { credentials: []types.Credential };
