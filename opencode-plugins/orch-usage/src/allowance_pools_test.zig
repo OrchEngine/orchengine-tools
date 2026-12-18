@@ -130,6 +130,8 @@ test "pool labels use the account or the plan, never an id or an e-mail address"
     try std.testing.expectEqualStrings("Antigravity · gemini", try format.poolLabel(a, "google-agy", "gemini", "me@example.com", ""));
     try std.testing.expectEqualStrings("OpenCode Go · Go", try format.poolLabel(a, "opencode-go", "", "", "go"));
     try std.testing.expectEqualStrings("OpenAI", try format.poolLabel(a, "openai", "", "", ""));
+    // OpenCode's own name for the Claude login says nothing the provider name does not.
+    try std.testing.expectEqualStrings("Claude · Max 5x", try format.poolLabel(a, "anthropic", "", "Claude Agent", "max_5x"));
 }
 
 test "plan names are spelled for people" {

@@ -116,6 +116,14 @@ fn labelName(provider_id: []const u8) []const u8 {
     return providerName(provider_id);
 }
 
+/// An account name worth showing: not empty, not an e-mail address, and not just the provider's
+/// own name again ("Claude Agent" is how OpenCode names its Claude login).
+fn isNameOf(account: []const u8, provider_name: []const u8) bool {
+    if (account.len == 0 or mem.findScalar(u8, account, '@') != null) return false;
+    const head = account[0..@min(account.len, provider_name.len)];
+    return !std.ascii.eqlIgnoreCase(head, provider_name);
+}
+
 /// "OpenAI · Plus", "Claude · Max 5x · weekly_fable", "Antigravity · gemini": the account name
 /// (or the plan when the login has none; an e-mail address is not shown) and the pool. A
 /// credential id is never printed.
@@ -123,7 +131,7 @@ pub fn poolLabel(arena: Allocator, provider_id: []const u8, pool: []const u8, ac
     var aw: Writer.Allocating = .init(arena);
     const out = &aw.writer;
     try out.writeAll(labelName(provider_id));
-    if (account.len > 0 and mem.findScalar(u8, account, '@') == null) {
+    if (isNameOf(account, labelName(provider_id))) {
         try out.print(" · {s}", .{account});
     } else if (plan.len > 0) {
         try out.print(" · {s}", .{try planName(arena, plan)});
