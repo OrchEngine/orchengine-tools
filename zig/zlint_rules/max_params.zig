@@ -32,7 +32,13 @@ pub fn runOnNode(self: *const MaxParams, wrapper: NodeWrapper, ctx: *LinterConte
     const name_tok = proto.name_token orelse wrapper.node.main_token;
     var count: u32 = 0;
     var it = proto.iterate(ast);
-    while (it.next()) |_| count += 1;
+    while (it.next()) |param| {
+        // A trailing C variadic `...` is not a parameter.
+        if (param.anytype_ellipsis3) |tok| {
+            if (ast.tokenTag(tok) == .ellipsis3) continue;
+        }
+        count += 1;
+    }
     if (count <= self.max_params) return;
 
     ctx.report(ctx.diagnosticf(
@@ -209,13 +215,8 @@ test MaxParams {
 }
 
 test "MaxParams: C variadic `...` is not a parameter" {
-    // KNOWN BUG (to be ticketed): the rule counts the trailing `...` of a C
-    // variadic function as a parameter, so `(a, b, ...)` is reported as
-    // having 3 parameters. The doc comment says "more than `max_params`
-    // parameters", and `...` is not a parameter. Remove the skip once the
-    // rule stops counting it.
-    if (true) return error.SkipZigTest;
-
+    // `...` of a C variadic function is not a parameter, so `(a, b, ...)`
+    // has two.
     const t = std.testing;
     const source =
         \\export fn v(a: c_int, b: c_int, ...) callconv(.c) void {
