@@ -142,6 +142,8 @@ const deprecations = [_]Deprecation{
     .{ .path = "Build.dupe", .note = "Call `b.graph.dupeString(...)`." },
     .{ .path = "Build.dupePath", .note = "Call `b.graph.dupePath(...)`." },
     .{ .path = "Build.dupeStrings", .note = "Call `b.graph.dupeStrings(...)`." },
+    .{ .path = "Build.runAllowFail", .replacement = "Build.runFallible", .note = "`runFallible` returns a `RunResult`, not a string." },
+    .{ .path = "Build.lazyDependency", .replacement = "Build.dependencyLazy", .note = "`dependencyLazy` returns an error union instead of an optional." },
     .{ .path = "Build.LazyPath.getDisplayName", .note = "Use `format`; it writes into a `std.Io.Writer`." },
     .{ .path = "Build.Module.addWin32ResourceFile", .note = "Resource-file support moves to https://codeberg.org/ziglang/rc." },
     .{ .path = "Build.Module.RcSourceFile", .note = "Resource-file support moves to https://codeberg.org/ziglang/rc." },
@@ -218,6 +220,10 @@ const deprecations = [_]Deprecation{
 
     // std.array_hash_map / std.array_list / std.bit_set
     .{ .path = "array_hash_map.ArrayHashMap", .replacement = "array_hash_map.Custom" },
+    // The `Aligned` methods are only reachable through an instance, so these
+    // paths exist for `deprecations-check.ts`; instances match by method name.
+    .{ .path = "array_list.getLast", .note = "Index `items[items.len - 1]` directly." },
+    .{ .path = "array_list.getLastOrNull", .replacement = "last", .is_std_path = false },
     .{ .path = "array_list.Managed", .replacement = "ArrayList", .note = "`std.ArrayList` is unmanaged; pass the allocator explicitly." },
     .{ .path = "array_list.AlignedManaged", .replacement = "array_list.Aligned" },
     .{ .path = "bit_set.StaticBitSet", .replacement = "bit_set.Static" },
@@ -603,6 +609,10 @@ const Resolved = struct {
     path: []const u8,
     /// Number of further deprecation entries followed past `entry`.
     hops: usize,
+    /// Set when the walk ended on a deprecated entry that has no std-path
+    /// replacement, such as `std.lang.Optimize.Debug` (use `.debug`). `path`
+    /// is itself deprecated then, so the suggestion must come from this entry.
+    terminal: ?Deprecation = null,
 };
 
 /// Follow `entry`'s replacement (plus the unmatched `remaining` segments) to a
@@ -611,8 +621,9 @@ const Resolved = struct {
 /// The replacement of one entry can be the key of another, for example
 /// `std.builtin.OptimizeMode` -> `std.lang.OptimizeMode` -> `std.lang.Optimize`.
 /// Suggesting the intermediate name would send the user straight into another
-/// diagnostic. The walk stops at a non-std replacement, at a note-only entry,
-/// and after `max_replacement_hops` so a cycle in the table cannot loop.
+/// diagnostic. The walk stops at a non-std replacement or a note-only entry
+/// (reported through `Resolved.terminal`), and after `max_replacement_hops` so
+/// a cycle in the table cannot loop.
 fn resolveReplacement(
     bufs: *[2][192]u8,
     entry: Deprecation,
@@ -626,9 +637,13 @@ fn resolveReplacement(
     var which: usize = 0;
     var cur = joinSegments(&bufs[which], segments[0 .. remaining.len + 1]) orelse return null;
     var hops: usize = 0;
+    var terminal: ?Deprecation = null;
     while (hops < max_replacement_hops) : (hops += 1) {
         const m = findMatch(cur) orelse break;
-        if (!m.entry.is_std_path or m.entry.replacement.len == 0) break;
+        if (!m.entry.is_std_path or m.entry.replacement.len == 0) {
+            terminal = m.entry;
+            break;
+        }
 
         const rest = cur[m.matched_end..];
         const next_buf = &bufs[1 - which];
@@ -641,7 +656,7 @@ fn resolveReplacement(
         cur = next;
         which = 1 - which;
     }
-    return .{ .path = cur, .hops = hops };
+    return .{ .path = cur, .hops = hops, .terminal = terminal };
 }
 
 fn buildDisplay(
@@ -656,6 +671,10 @@ fn buildDisplay(
 
     var resolve_bufs: [2][192]u8 = undefined;
     const resolved = resolveReplacement(&resolve_bufs, entry, remaining) orelse return null;
+    if (resolved.terminal) |terminal| {
+        // The walk ended on a deprecated name; suggest what it points at.
+        return if (terminal.is_std_path) "" else terminal.replacement;
+    }
     if (resolved.hops > 0) {
         return buildAbsolute(buf, resolved.path, &.{});
     }
@@ -970,6 +989,40 @@ test NoDeprecated {
             .count = 1,
         },
         .{
+            // The walk ends on a deprecated name with a non-std replacement.
+            .source =
+            \\const std = @import("std");
+            \\fn mode() void {
+            \\    _ = std.builtin.OptimizeMode.Debug;
+            \\}
+            \\
+            ,
+            .count = 1,
+        },
+        .{
+            // `lazyDependency` and `runAllowFail` are only methods, but a chain
+            // that resolves to `std.Build` must still be reported.
+            .source =
+            \\const std = @import("std");
+            \\const Build = std.Build;
+            \\fn dep(b: *Build) void {
+            \\    _ = Build.lazyDependency(b, "x", .{});
+            \\}
+            \\
+            ,
+            .count = 1,
+        },
+        .{
+            .source =
+            \\const std = @import("std");
+            \\fn run(b: *std.Build) void {
+            \\    _ = std.Build.runAllowFail(b, &.{"true"}, undefined, .Ignore);
+            \\}
+            \\
+            ,
+            .count = 1,
+        },
+        .{
             // A deprecated method on a receiver of unknown type still matches by
             // name.
             .source =
@@ -1024,13 +1077,65 @@ test "no replacement is itself deprecated" {
         }
     }
 
-    // The walk must also settle for every entry and for every tail segment a
-    // caller can append, e.g. `std.builtin` + `OptimizeMode`.
+    // The walk must settle for every entry.
     var bufs: [2][192]u8 = undefined;
     for (deprecations) |entry| {
         if (!entry.is_std_path or entry.replacement.len == 0) continue;
         const resolved = resolveReplacement(&bufs, entry, &.{}) orelse return error.ReplacementTooLong;
         try testing.expect(resolved.hops < max_replacement_hops);
+    }
+}
+
+test "no displayed suggestion is deprecated for any deprecated tail" {
+    // For every entry whose replacement is a prefix of another deprecated key
+    // (`builtin` -> `lang`, and `lang.OptimizeMode.Debug` is deprecated), append
+    // that key's tail the way a call site would (`std.builtin.OptimizeMode.Debug`)
+    // and check the suggestion that would be shown.
+    var display_buf: [224]u8 = undefined;
+    for (deprecations) |entry| {
+        if (!entry.is_std_path or entry.replacement.len == 0) continue;
+
+        for (deprecations) |other| {
+            if (!mem.startsWith(u8, other.path, entry.replacement)) continue;
+            if (other.path.len == entry.replacement.len or other.path[entry.replacement.len] != '.') continue;
+
+            var tail: [12][]const u8 = undefined;
+            var tail_len: usize = 0;
+            var parts = mem.splitScalar(u8, other.path[entry.replacement.len + 1 ..], '.');
+            while (parts.next()) |part| : (tail_len += 1) tail[tail_len] = part;
+
+            var source_prefix_buf: [128]u8 = undefined;
+            const source_prefix = mem.print(&source_prefix_buf, "std.{s}", .{entry.path}) catch unreachable;
+            const display = buildDisplay(&display_buf, source_prefix, entry.path, entry, tail[0..tail_len]) orelse
+                return error.DisplayTooLong;
+
+            if (mem.startsWith(u8, display, "std.")) {
+                if (findMatch(display["std.".len..])) |m| {
+                    std.debug.print(
+                        "`std.{s}` + `{s}` suggests `{s}`, which is deprecated (`{s}`)\n",
+                        .{ entry.path, other.path[entry.replacement.len + 1 ..], display, m.entry.path },
+                    );
+                    return error.SuggestionIsDeprecated;
+                }
+            }
+        }
+    }
+}
+
+test "every method-name entry has a path entry" {
+    // The method-name table is only a fallback for receivers that do not
+    // resolve to `std`; a chain that resolves to `std` is judged by the path
+    // table alone, so each method name needs a path entry as well.
+    for (members) |member| {
+        var found = false;
+        for (deprecations) |entry| {
+            const dot = mem.findScalarLast(u8, entry.path, '.') orelse continue;
+            if (mem.eql(u8, entry.path[dot + 1 ..], member.name)) found = true;
+        }
+        if (!found) {
+            std.debug.print("method `{s}` has no path entry\n", .{member.name});
+            return error.MethodWithoutPathEntry;
+        }
     }
 }
 
@@ -1043,6 +1148,16 @@ test "replacements are resolved transitively" {
     const resolved = resolveReplacement(&bufs, builtin_entry, &.{"OptimizeMode"}).?;
     try testing.expectEqualStrings("lang.Optimize", resolved.path);
     try testing.expectEqual(@as(usize, 1), resolved.hops);
+
+    // `std.lang.Optimize.Debug` is deprecated too, but its replacement `.debug`
+    // is not a std path: the walk ends there and reports it as the terminal.
+    const tail = [_][]const u8{ "OptimizeMode", "Debug" };
+    const debug = resolveReplacement(&bufs, builtin_entry, &tail).?;
+    try testing.expectEqualStrings("lang.Optimize.Debug", debug.path);
+    try testing.expectEqualStrings(".debug", debug.terminal.?.replacement);
+    var display_buf: [224]u8 = undefined;
+    const display = buildDisplay(&display_buf, "std.builtin.OptimizeMode.Debug", "builtin", builtin_entry, &tail).?;
+    try testing.expectEqualStrings(".debug", display);
 
     // A replacement that is already final is returned unchanged.
     const bufprint_entry = deprecation_map.get("fmt.bufPrint").?;

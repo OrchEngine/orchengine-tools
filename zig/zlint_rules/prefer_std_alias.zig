@@ -53,8 +53,10 @@
 //!
 //! The alias suggestion is only made where it can be followed. A call such as
 //! `const log = std.log.scoped(.worker);` (the scoped logger idiom) is not
-//! reported, and neither is a use of `std.log` when the file already declares
-//! a different `log` of its own, since `const log = std.log;` would collide.
+//! reported, and neither is a use of `std.log` when the file already binds a
+//! different `log` of its own (a top-level `const`/`fn`, a parameter or a
+//! local), since `const log = std.log;` would collide. The same applies to the
+//! "name this alias" suggestion.
 //! Other call initializers (`var tmp = std.testing.tmpDir(.{});`) are ordinary
 //! uses and are still reported.
 //!
@@ -228,39 +230,32 @@ fn declaredName(ctx: *LinterContext, node: Node.Index) ?[]const u8 {
     return null;
 }
 
-/// Is `node` the callee of a call that directly initializes a declaration
-/// named `name`, as in `const log = std.log.scoped(.foo);`? Such a declaration
-/// takes the alias name itself, so `const log = std.log;` cannot be added.
-/// Other call initializers, such as `var tmp = std.testing.tmpDir(.{});`, are
-/// ordinary uses of the namespace.
-fn isCalleeOfDeclInit(ctx: *LinterContext, node: Node.Index, name: []const u8) bool {
-    const call = ctx.links().getParent(node) orelse return false;
-    var buffer: [1]Node.Index = undefined;
-    const full = ctx.ast().fullCall(&buffer, call) orelse return false;
-    if (full.ast.fn_expr != node) return false;
-
-    const decl = ctx.links().getParent(call) orelse return false;
+/// Is `decl` the canonical `const <alias.name> = std.<alias.path>;`?
+fn isCanonicalAlias(ctx: *LinterContext, decl: Node.Index, alias: Alias) bool {
     const var_decl = ctx.ast().fullVarDecl(decl) orelse return false;
     const init = var_decl.ast.init_node.unwrap() orelse return false;
-    if (init != call) return false;
-    return mem.eql(u8, ctx.semantic.tokenSlice(var_decl.ast.mut_token + 1), name);
+    const chain = getChain(ctx, init) orelse return false;
+    const resolution = resolve(ctx, chain) orelse return false;
+    const match = matchAlias(resolution.rel) orelse return false;
+    return match.exact and mem.eql(u8, match.alias.path, alias.path);
 }
 
-/// Does the file declare `alias.name` at the top level as something other than
-/// the canonical `const <name> = std.<path>;`? If so the suggested alias
-/// declaration would collide with it.
+/// Does the file already bind `alias.name` to something other than the
+/// canonical `const <name> = std.<path>;`?
+///
+/// The suggested `const log = std.log;` would collide with it: a top-level
+/// `const`, `var` or `fn`, a parameter, or a local anywhere in the file (Zig
+/// rejects a local that shadows a container-level declaration, and a local
+/// would shadow the new alias). Container fields are not bindings.
 fn nameTakenByOther(ctx: *LinterContext, alias: Alias) bool {
-    const ast = ctx.ast();
-    for (ast.rootDecls()) |decl| {
-        const var_decl = ast.fullVarDecl(decl) orelse continue;
-        const name = ctx.semantic.tokenSlice(var_decl.ast.mut_token + 1);
+    const symbols = ctx.symbols().symbols;
+    const names = symbols.items(.name);
+    const decls = symbols.items(.decl);
+    const flags = symbols.items(.flags);
+    for (names, decls, flags) |name, decl, flag| {
+        if (flag.s_member) continue;
         if (!mem.eql(u8, name, alias.name)) continue;
-
-        const init = var_decl.ast.init_node.unwrap() orelse return true;
-        const chain = getChain(ctx, init) orelse return true;
-        const resolution = resolve(ctx, chain) orelse return true;
-        const match = matchAlias(resolution.rel) orelse return true;
-        if (!match.exact or !mem.eql(u8, match.alias.path, alias.path)) return true;
+        if (!isCanonicalAlias(ctx, decl, alias)) return true;
     }
     return false;
 }
@@ -306,9 +301,8 @@ pub fn runOnNode(_: *const PreferStdAlias, wrapper: NodeWrapper, ctx: *LinterCon
     const match = matchAlias(resolution.rel) orelse return;
 
     if (!match.exact) {
-        // `const log = std.log.scoped(.foo);` is not a plain path to the
-        // namespace, and declares the alias name itself.
-        if (isCalleeOfDeclInit(ctx, node, match.alias.name)) return;
+        // `const log = std.log.scoped(.foo);` declares the alias name itself
+        // with something that is not a plain path to the namespace.
         if (nameTakenByOther(ctx, match.alias)) return;
         ctx.report(aliasDiagnostic(ctx, chain, match.alias));
         return;
@@ -318,6 +312,8 @@ pub fn runOnNode(_: *const PreferStdAlias, wrapper: NodeWrapper, ctx: *LinterCon
     // reported once at the declaration instead of at every call site.
     if (declaredName(ctx, node)) |name| {
         if (mem.eql(u8, name, match.alias.name)) return;
+        // Renaming to a name that is already taken would not compile.
+        if (nameTakenByOther(ctx, match.alias)) return;
         ctx.report(renameDiagnostic(ctx, chain, match.alias, name));
         return;
     }
@@ -379,6 +375,37 @@ test PreferStdAlias {
         \\fn run() void {
         \\    const log = std.log.scoped(.worker);
         \\    log.info("x", .{});
+        \\}
+        \\
+        ,
+        // A top-level fn named like the alias takes the name.
+        \\const std = @import("std");
+        \\fn assert(ok: bool) void {
+        \\    _ = ok;
+        \\}
+        \\fn run(ok: bool) void {
+        \\    std.debug.assert(ok);
+        \\}
+        \\
+        ,
+        // A name declared in the enclosing function body takes the name too:
+        // the suggested top-level alias would be shadowed.
+        \\const std = @import("std");
+        \\fn run() void {
+        \\    const log = std.log.scoped(.w);
+        \\    std.log.info("x", .{});
+        \\    _ = log;
+        \\}
+        \\
+        ,
+        // The scoped logger and a differently named alias of `std.log`: the
+        // rename suggestion would collide with the scoped logger.
+        \\const std = @import("std");
+        \\const log = std.log.scoped(.x);
+        \\const base_log = std.log;
+        \\fn run() void {
+        \\    log.info("x", .{});
+        \\    base_log.info("y", .{});
         \\}
         \\
         ,
