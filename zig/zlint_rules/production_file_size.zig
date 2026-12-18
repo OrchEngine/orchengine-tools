@@ -31,7 +31,10 @@ pub fn runOnce(self: *const ProductionFileSize, ctx: *LinterContext) void {
         if (tag != .test_decl) continue;
         const node: Ast.Node.Index = @fromBackingInt(@intCast(raw));
         const span = ctx.semantic.nodeSpan(node);
-        test_ranges.append(ctx.gpa, .{ .start = span.start, .end = span.end }) catch return;
+        // An indented `test` starts after its line start; count its header
+        // line as test code too.
+        const start = lineStartIfIndent(source, span.start);
+        test_ranges.append(ctx.gpa, .{ .start = start, .end = span.end }) catch return;
     }
 
     var prod_lines: u32 = 0;
@@ -65,6 +68,77 @@ pub fn runOnce(self: *const ProductionFileSize, ctx: *LinterContext) void {
     ));
 }
 
+/// The start of the line containing `offset` when only whitespace precedes
+/// `offset` on that line, else `offset`.
+fn lineStartIfIndent(source: []const u8, offset: u32) u32 {
+    var start: u32 = offset;
+    while (start > 0) : (start -= 1) {
+        switch (source[start - 1]) {
+            '\n' => return start,
+            ' ', '\t' => {},
+            else => return offset,
+        }
+    }
+    return 0;
+}
+
 pub fn rule(self: *ProductionFileSize) Rule {
     return Rule.init(self);
+}
+
+const support = @import("tests/production_file_size_support.zig");
+
+test ProductionFileSize {
+    const t = std.testing;
+
+    // Two production lines (the struct braces), then a nested test.
+    const nested_test =
+        \\const S = struct {
+        \\    test "a" {
+        \\        _ = 1;
+        \\    }
+        \\};
+        \\
+    ;
+
+    // The header, body and closing brace of the test are not production code.
+    var at_limit = ProductionFileSize{ .max_lines = 2 };
+    try support.expectPass(t.allocator, at_limit.rule(), nested_test);
+
+    var below_limit = ProductionFileSize{ .max_lines = 1 };
+    try support.expectFailCount(t.allocator, below_limit.rule(), nested_test, 1);
+
+    // A top-level test is excluded as well.
+    const top_test =
+        \\const a = 1;
+        \\test "a" {
+        \\    _ = a;
+        \\}
+        \\
+    ;
+    var one_line = ProductionFileSize{ .max_lines = 1 };
+    try support.expectPass(t.allocator, one_line.rule(), top_test);
+
+    // Production lines still count; blank and comment lines do not.
+    const production =
+        \\const a = 1;
+        \\
+        \\// Comment.
+        \\const b = 2;
+        \\const c = 3;
+        \\
+    ;
+    var three = ProductionFileSize{ .max_lines = 3 };
+    try support.expectPass(t.allocator, three.rule(), production);
+    var two = ProductionFileSize{ .max_lines = 2 };
+    try support.expectFailCount(t.allocator, two.rule(), production, 1);
+
+    // Code before a `test` on the same line stays production code.
+    const same_line =
+        \\const a = 1; test "a" {}
+        \\const b = 2;
+        \\
+    ;
+    var same = ProductionFileSize{ .max_lines = 1 };
+    try support.expectFailCount(t.allocator, same.rule(), same_line, 1);
 }

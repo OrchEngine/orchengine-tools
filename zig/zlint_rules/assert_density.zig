@@ -103,6 +103,8 @@ pub fn runOnce(self: *const AssertDensity, ctx: *LinterContext) void {
     var non_trivial: u32 = 0;
     var total_checks: u32 = 0;
     var first_function: ?Ast.Node.Index = null;
+    var nested: std.ArrayList(TokenRange) = .empty;
+    defer nested.deinit(ctx.gpa);
 
     for (0..nodes.len) |i| {
         const idx: Ast.Node.Index = @fromBackingInt(@intCast(i));
@@ -116,8 +118,11 @@ pub fn runOnce(self: *const AssertDensity, ctx: *LinterContext) void {
 
         const first = ast.firstToken(idx);
         const last = ast.lastToken(idx);
-        const check_count = countChecks(ast, first, last);
-        const complexity = complexityOf(ast, first, last);
+        // A function's checks and branches exclude the functions nested in it.
+        nested.clearRetainingCapacity();
+        collectNestedFns(ctx, idx, &nested) catch nested.clearRetainingCapacity();
+        const check_count = countChecks(ast, first, last, nested.items);
+        const complexity = complexityOf(ast, first, last, nested.items);
         const lines = linesOf(ctx, first, last);
 
         if (complexity < self.min_complexity) continue;
@@ -174,11 +179,52 @@ fn isBaselined(
 
 const capture_max = 16;
 
-fn countChecks(ast: *const Ast, first: Ast.TokenIndex, last: Ast.TokenIndex) u32 {
+const TokenRange = struct { first: Ast.TokenIndex, last: Ast.TokenIndex };
+
+/// Token ranges of the functions declared inside `outer`, such as methods of a
+/// struct returned from a generic function. Their checks and branches belong
+/// to those functions, not to `outer`.
+fn collectNestedFns(
+    ctx: *LinterContext,
+    outer: Ast.Node.Index,
+    ranges: *std.ArrayList(TokenRange),
+) mem.Allocator.Error!void {
+    const ast = ctx.ast();
+    const outer_first = ast.firstToken(outer);
+    const outer_last = ast.lastToken(outer);
+    for (ast.nodes.items(.tag), 0..) |tag, raw| {
+        if (tag != .fn_decl) continue;
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(raw));
+        if (node == outer) continue;
+        const first = ast.firstToken(node);
+        const last = ast.lastToken(node);
+        if (first < outer_first or last > outer_last) continue;
+        try ranges.append(ctx.gpa, .{ .first = first, .last = last });
+    }
+}
+
+/// The last token of the nested function containing `tok`, if any.
+fn nestedEnd(ranges: []const TokenRange, tok: Ast.TokenIndex) ?Ast.TokenIndex {
+    for (ranges) |range| {
+        if (tok >= range.first and tok <= range.last) return range.last;
+    }
+    return null;
+}
+
+fn countChecks(
+    ast: *const Ast,
+    first: Ast.TokenIndex,
+    last: Ast.TokenIndex,
+    nested: []const TokenRange,
+) u32 {
     var captures: [capture_max][]const u8 = undefined;
     var capture_count: usize = 0;
     var tok = first;
     while (tok <= last) : (tok += 1) {
+        if (nestedEnd(nested, tok)) |end| {
+            tok = end;
+            continue;
+        }
         if (!isErrorCaptureDecl(ast, tok, last) or capture_count == capture_max) continue;
         captures[capture_count] = ast.tokenSlice(tok + 2);
         capture_count += 1;
@@ -187,6 +233,10 @@ fn countChecks(ast: *const Ast, first: Ast.TokenIndex, last: Ast.TokenIndex) u32
     var count: u32 = 0;
     tok = first;
     while (tok <= last) : (tok += 1) {
+        if (nestedEnd(nested, tok)) |end| {
+            tok = end;
+            continue;
+        }
         if (isAssertCall(ast, tok, last) or
             isErrorValue(ast, tok, last) or
             isErrorSetValue(ast, tok, last) or
@@ -297,10 +347,19 @@ fn isFailureStatus(ast: *const Ast, tok: Ast.TokenIndex, last: Ast.TokenIndex) b
     return false;
 }
 
-fn complexityOf(ast: *const Ast, first: Ast.TokenIndex, last: Ast.TokenIndex) u32 {
+fn complexityOf(
+    ast: *const Ast,
+    first: Ast.TokenIndex,
+    last: Ast.TokenIndex,
+    nested: []const TokenRange,
+) u32 {
     var complexity: u32 = 1;
     var tok = first;
     while (tok <= last) : (tok += 1) {
+        if (nestedEnd(nested, tok)) |end| {
+            tok = end;
+            continue;
+        }
         switch (ast.tokenTag(tok)) {
             .keyword_if,
             .keyword_while,
@@ -485,6 +544,22 @@ test AssertDensity {
         \\}
         \\
         ,
+        // A generic wrapper: the nested methods are non-trivial on their own and
+        // checked, and `Wrap` itself is trivial (complexity one).
+        \\fn Wrap(comptime T: type) type {
+        \\    _ = T;
+        \\    return struct {
+        \\        pub fn a(x: u32) !u32 {
+        \\            if (x == 1) return 1;
+        \\            if (x == 2) return 2;
+        \\            if (x == 3) return 3;
+        \\            if (x == 4) return 4;
+        \\            return error.Invalid;
+        \\        }
+        \\    };
+        \\}
+        \\
+        ,
         // Test-local functions are skipped.
         \\test "pick" {
         \\    const S = struct {
@@ -519,6 +594,47 @@ test AssertDensity {
 
     var fail_impl = AssertDensity{};
     try support.expectFailCount(t.allocator, fail_impl.rule(), failing, 1);
+
+    // Nested methods are counted on their own: an unchecked method is the
+    // only finding, and the checks inside a checked method do not make the
+    // unchecked enclosing function look checked.
+    const nested_unchecked =
+        \\fn Wrap(comptime T: type) type {
+        \\    _ = T;
+        \\    return struct {
+        \\        pub fn a(x: u32) u32 {
+        \\            if (x == 1) return 1;
+        \\            if (x == 2) return 2;
+        \\            if (x == 3) return 3;
+        \\            if (x == 4) return 4;
+        \\            return 0;
+        \\        }
+        \\    };
+        \\}
+        \\
+    ;
+    try support.expectFailCount(t.allocator, fail_impl.rule(), nested_unchecked, 1);
+
+    // A non-trivial function with no checks of its own is still reported when
+    // a nested method has checks.
+    const outer_unchecked =
+        \\fn outer(x: u32) u32 {
+        \\    const S = struct {
+        \\        fn inner(y: u32) !u32 {
+        \\            if (y == 0) return error.Zero;
+        \\            return y;
+        \\        }
+        \\    };
+        \\    _ = S;
+        \\    if (x == 1) return 1;
+        \\    if (x == 2) return 2;
+        \\    if (x == 3) return 3;
+        \\    if (x == 4) return 4;
+        \\    return 0;
+        \\}
+        \\
+    ;
+    try support.expectFailCount(t.allocator, fail_impl.rule(), outer_unchecked, 1);
 
     // The two-per-function average is opt-in.
     var density_impl = AssertDensity{ .min_density = 2 };
