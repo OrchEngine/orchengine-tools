@@ -199,6 +199,9 @@ pub const QuotaLine = struct {
     row_id: []const u8,
     /// `Weekly`, `5h`, ... with the plan or pool in front when there is one.
     label: []const u8,
+    /// Which login the line belongs to, when its provider has more than one
+    /// (the account name, or `login 2`); "" otherwise. Never an id.
+    account: []const u8 = "",
     window: ?types.Window = null,
     percent_remaining: f64,
     resets_at_ms: ?i64 = null,

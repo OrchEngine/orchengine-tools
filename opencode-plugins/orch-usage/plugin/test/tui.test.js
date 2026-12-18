@@ -48,6 +48,8 @@ test("allowance pools and models are drawn from the report", () => {
 test("review options draw the server's texts: quota, at a glance, top sessions, models, outcomes, ranges", () => {
   const options = reviewOptions(fixture("review.json"));
   const by = (/** @type {string} */ value) => options.find((option) => option.value === value);
+  assert.equal(by("quota:openai.weekly")?.title, "Plus Weekly · Work", "the login is shown when the report names one");
+  assert.match(by("note:0")?.title ?? "", /^⚠ Labels could not be read/);
   assert.equal(by("quota:openai.weekly")?.footer, "18% left ⚠");
   assert.equal(by("quota:openai.weekly")?.description, "resets Dec 19, 15:04");
   assert.deepEqual(by("totals"), {

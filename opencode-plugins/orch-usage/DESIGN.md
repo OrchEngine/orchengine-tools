@@ -133,6 +133,11 @@ JS with `// @ts-check` + JSDoc, checked by `tsc --noEmit` (`allowJs`,
   slash command posts the Markdown report. The TUI "Usage review" dialog and the Rune Review tab draw
   its `*_text` fields; the labels flow of the old TypeScript TUI is not wired yet.
 
+Every quota run the plugin makes passes `--record`, the `/quota` command included: a live
+fetch moves the binary's minimum fetch spacing forward, so an unrecorded one would leave the
+next timed sample stale (stale rows are never recorded) and lose the reading. A reading equal to
+the row's latest stored one is skipped, so recording more often never adds duplicate points.
+
 A timer (default 10 min, `ORCH_USAGE_INTERVAL_MS`) runs `refresh`; the binary
 also enforces a per-provider minimum spacing (Anthropic 5 min). `/quota` and `/allowance` slash
 commands post the text output into the session (works in every client). The

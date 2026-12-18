@@ -11,18 +11,20 @@ const ui = require("@opencode/ui");
 
 /**
  * @typedef {{ id: string, provider_id: string, account?: string | null, credential_id?: string | null,
- *   pool?: string, label: string, window?: string | null, percent_remaining?: number | null,
+ *   pool?: string, plan?: string, label: string, window?: string | null, percent_remaining?: number | null,
  *   resets_at_ms?: number | null, value_text: string, detail_text?: string, stale?: boolean }} Row
  * @typedef {{ id: string, name: string, ok: boolean, error_text?: string | null, rows: Row[] }} ProviderResult
  * @typedef {{ version: number, generated_at_ms: number, providers: ProviderResult[] }} Snapshot
  * @typedef {{ snapshot: Snapshot | null, error: string | null, refreshing: boolean }} UsageState
  * @typedef {{ provider_id: string, model_id: string, multiplier?: number | null, relative?: number | null,
- *   samples: number, confidence: string, api_usd: number, value_text: string }} ModelMultiplier
+ *   samples: number, confidence: string, api_usd: number, cap_multiplier?: number | null, cap_usd_month?: number | null,
+ *   range?: number | null, clean_multiplier?: number | null, value_text: string }} ModelMultiplier
  * @typedef {{ id: string, label: string, plan_usd_month?: number | null, baseline_model?: string | null,
- *   models: ModelMultiplier[], unattributed_share: number, unattributed_text?: string, summary_text?: string, note: string }} AllowancePool
+ *   models: ModelMultiplier[], unattributed_share: number, cap_multiplier?: number | null, cap_usd_month?: number | null,
+ *   unattributed_text?: string, summary_text?: string, note: string }} AllowancePool
  * @typedef {{ version: number, generated_at_ms: number, pools: AllowancePool[] }} AllowanceReport
  * @typedef {{ report: AllowanceReport | null, error: string | null }} AllowanceState
- * @typedef {{ provider_id: string, row_id: string, label: string, percent_remaining: number,
+ * @typedef {{ provider_id: string, row_id: string, label: string, account?: string, percent_remaining: number,
  *   value_text: string, detail_text?: string, low?: boolean }} ReviewQuotaLine
  * @typedef {{ session_id: string, title: string, is_subagent: boolean, list_usd: number, active_text: string,
  *   list_text: string, flags: string[], outcome?: string | null }} ReviewSession
@@ -31,7 +33,7 @@ const ui = require("@opencode/ui");
  *   categories_text: string,
  *   sessions: ReviewSession[], models: Array<{ key: string, list_text: string }>,
  *   label_summary: Array<{ outcome: string, sessions: number, list_text: string }>, unlabeled_sessions: number,
- *   experiments: string[] }} ReviewReport
+ *   experiments: string[], notes?: string[] }} ReviewReport
  * @typedef {{ report: ReviewReport | null, error: string | null }} ReviewState
  */
 
@@ -449,12 +451,13 @@ module.exports = plugin.defineWindow((ctx) => {
         /** @type {UiTextProps} */
         const weak = { color: "text-weak", size: 12 };
         kids.push(ui.text(report.day + " (" + report.timezone + ")", { size: 13, weight: "semibold" }));
+        (report.notes || []).forEach((n) => kids.push(ui.text("⚠ " + n, { color: "status-warning", size: 12 })));
         // Every text below is the server's, drawn as given.
         if (report.quota.length) {
             const group = [ui.text("Quota", { size: 13, weight: "semibold" })];
             report.quota.forEach((q) => {
                 group.push(ui.row({ gap: 8, w: "full" }, [
-                    ui.text(q.label, { size: 12 }),
+                    ui.text(q.account ? q.label + " · " + q.account : q.label, { size: 12 }),
                     ui.text(q.value_text + (q.low ? " ⚠" : ""), { size: 12, weight: "semibold", color: q.low ? "status-danger" : undefined }),
                     ui.text(q.detail_text || "", weak),
                 ]));

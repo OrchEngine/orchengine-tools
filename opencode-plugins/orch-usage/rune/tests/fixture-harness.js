@@ -288,7 +288,8 @@ async function main() {
         let text = a.text();
         assert(text.includes("[● Review]") || text.includes("[Review]"), text);
         assert(text.includes("2025-12-17 (Europe/Lisbon)"), text);
-        assert(text.includes("Plus Weekly") && text.includes("18% left ⚠") && text.includes("resets Dec 19, 15:04"), "quota lines");
+        assert(text.includes("Labels could not be read"), "notes about unreadable state files");
+        assert(text.includes("Plus Weekly · Work") && text.includes("18% left ⚠") && text.includes("resets Dec 19, 15:04"), "quota lines");
         assert(text.includes("3 sessions (+1 subagents) · $12.50"), "at a glance");
         assert(text.includes("Active 1.5h · inactive 1h"), text);
         assert(text.includes("13.04M input · 3075K output · 454.8M cache read"), "token split");

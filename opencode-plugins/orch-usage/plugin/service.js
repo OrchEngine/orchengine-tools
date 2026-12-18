@@ -285,7 +285,9 @@ export function createUsageService(options) {
         })
       ).trimEnd();
     }
-    if (command === "quota") return (await runQuota([], true)).trimEnd();
+    // A live fetch moves the binary's minimum fetch spacing forward: the next timed sample inside
+    // it is served stale (and never recorded), so this one must record what it read.
+    if (command === "quota") return (await runQuota(["--record"], true)).trimEnd();
     return (
       await runBinary({
         bin: options.bin,

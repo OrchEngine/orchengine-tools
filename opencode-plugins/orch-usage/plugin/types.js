@@ -16,6 +16,7 @@
  * @property {string | null} [account]
  * @property {string | null} [credential_id]
  * @property {string} [pool] Quota pool inside the provider (`gemini`, `claude_gpt`, ...), "" for the whole quota.
+ * @property {string} [plan] Subscription plan behind the row, lower-case (`plus`, `max_5x`, ...), "" when unknown.
  * @property {string} label
  * @property {Window | null} [window]
  * @property {number | null} [percent_remaining] Percent left, 0..100 (may be below 0).
@@ -51,6 +52,10 @@
  * @property {number} samples
  * @property {Confidence} confidence
  * @property {number} api_usd
+ * @property {number | null} [cap_multiplier] List-price dollars the plan buys per plan dollar (`1 / multiplier`).
+ * @property {number | null} [cap_usd_month] List-price dollars of this model the plan allows per month.
+ * @property {number | null} [range] Half-width of the 68% interval around `multiplier`, as a fraction of it.
+ * @property {number | null} [clean_multiplier] `multiplier` from intervals this model dominated alone.
  * @property {string} value_text
  */
 
@@ -62,6 +67,8 @@
  * @property {string | null} [baseline_model]
  * @property {ModelMultiplier[]} models
  * @property {number} unattributed_share 0..1, for sorting and meters only
+ * @property {number | null} [cap_multiplier] Blended list-price dollars per plan dollar for the pool's own model mix.
+ * @property {number | null} [cap_usd_month] Blended list-price dollars the plan allows per month.
  * @property {string} [unattributed_text] Ready to show, "" when none.
  * @property {string} [summary_text] Ready to show, for example "Plus · $20/mo · baseline gpt-5".
  * @property {string} note
@@ -115,6 +122,7 @@
  * @property {string} provider_id
  * @property {string} row_id
  * @property {string} label
+ * @property {string} [account] Which login, when the provider has more than one; "" otherwise.
  * @property {number} percent_remaining
  * @property {string} value_text
  * @property {string} [detail_text]
@@ -162,6 +170,7 @@
  * @property {number} unlabeled_sessions
  * @property {Array<{ id: string, text: string }>} done
  * @property {string[]} experiments
+ * @property {string[]} [notes] Things to tell the reader, such as a state file that could not be read.
  */
 
 /**

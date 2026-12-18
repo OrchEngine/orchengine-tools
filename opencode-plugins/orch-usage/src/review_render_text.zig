@@ -41,7 +41,7 @@ fn quota(w: *Io.Writer, report: Report) Error!void {
     try w.writeAll("Quota\n");
     if (report.quota.len == 0) try w.writeAll("  unavailable (run orch-usage quota --record)\n");
     for (report.quota) |line| {
-        try w.print("  {s}: {s}", .{ line.label, line.value_text });
+        try w.print("  {s}{s}{s}: {s}", .{ line.label, if (line.account.len > 0) " · " else "", line.account, line.value_text });
         if (line.detail_text.len > 0) try w.print("  {s}", .{line.detail_text});
         try w.writeAll(if (line.low) "  ⚠\n" else "\n");
     }

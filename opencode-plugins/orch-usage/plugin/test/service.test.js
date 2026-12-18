@@ -195,13 +195,13 @@ test("allowance refuses bad arguments before spawning", async () => {
   });
 });
 
-test("text reports run without --json", async () => {
+test("text reports run without --json; /quota records, as every live fetch must", async () => {
   await withFake({}, async (calls) => {
     const { service } = makeService();
     assert.equal(await service.text("quota"), "quota text report");
     assert.equal(await service.text("allowance", { days: 3 }), "allowance text report");
     const [quota, allowance] = calls();
-    assert.deepEqual(quota?.args, ["quota", "--credentials-stdin"]);
+    assert.deepEqual(quota?.args, ["quota", "--record", "--credentials-stdin"]);
     assert.deepEqual(allowance?.args, ["allowance", "--days", "3"]);
   });
 });

@@ -50,7 +50,7 @@ fn quotaSection(w: *Io.Writer, report: review_types.ReviewReport) Error!void {
             try w.print("**{s}**\n", .{line.provider_id});
             provider = line.provider_id;
         }
-        try w.print("- {s}: {s}", .{ line.label, line.value_text });
+        try w.print("- {s}{s}{s}: {s}", .{ line.label, if (line.account.len > 0) " · " else "", line.account, line.value_text });
         if (line.detail_text.len > 0) try w.print(" · {s}", .{line.detail_text});
         try w.writeAll(if (line.low) " ⚠\n" else "\n");
     }

@@ -10,6 +10,7 @@
       "provider_id": "openai",
       "row_id": "openai.weekly",
       "label": "Plus Weekly",
+      "account": "Work",
       "window": "weekly",
       "percent_remaining": 18,
       "resets_at_ms": null,
@@ -95,6 +96,9 @@
       "created_at_ms": 1765990000000,
       "text": "Shipped the parser fix"
     }
+  ],
+  "notes": [
+    "Labels could not be read: labels.json is not valid JSON of the expected shape. They are left out of this report and the file was not changed."
   ],
   "experiments": [
     "Try range reads before full-file reads"

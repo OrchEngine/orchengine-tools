@@ -48,6 +48,7 @@ test {
     _ = @import("review_cli.zig");
     _ = @import("review_cli_test.zig");
     _ = @import("review_history_test.zig");
+    _ = @import("integration_ids_test.zig");
 }
 
 test "every source file with tests is imported by the test root" {

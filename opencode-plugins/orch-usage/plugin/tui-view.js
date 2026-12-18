@@ -111,12 +111,15 @@ export function reviewOptions(report) {
   const options = [];
   for (const line of report.quota) {
     options.push({
-      title: line.label,
+      title: line.account ? `${line.label} · ${line.account}` : line.label,
       value: `quota:${line.row_id}`,
       description: line.detail_text || undefined,
       footer: line.low ? `${line.value_text} ⚠` : line.value_text,
       category: "Quota",
     });
+  }
+  for (const [index, item] of (report.notes ?? []).entries()) {
+    options.push({ title: `⚠ ${item}`, value: `note:${index}`, category: "Notes" });
   }
   const totals = report.totals;
   options.push({

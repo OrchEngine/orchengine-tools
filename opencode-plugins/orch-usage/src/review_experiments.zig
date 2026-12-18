@@ -8,6 +8,8 @@ const review_types = @import("review_types.zig");
 
 const max_suggestions = 5;
 const day_ms: i64 = 24 * 60 * 60 * 1000;
+/// The provider whose weekly allowance the "low allowance" advice is about.
+const go_provider_id = "opencode-go";
 
 pub fn reasoningShare(totals: review_types.Totals) f64 {
     const completion = totals.tokens.output + totals.tokens.reasoning;
@@ -28,6 +30,7 @@ fn facts(report: review_types.ReviewReport) Facts {
         if (!session.is_subagent and session.span_ms >= day_ms) result.long_lived = true;
     }
     for (report.quota) |line| {
+        if (!mem.eql(u8, line.provider_id, go_provider_id)) continue;
         if (line.window == .weekly and line.percent_remaining <= 20) result.low_weekly = true;
     }
     return result;
@@ -97,4 +100,20 @@ test "suggestions are topped up to three" {
     const items = try suggest(arena, report);
     try std.testing.expectEqual(@as(usize, 3), items.len);
     try std.testing.expect(mem.startsWith(u8, items[0], "Label the top three"));
+}
+
+test "only the Go weekly allowance triggers the Go advice" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var report: review_types.ReviewReport = .{ .day = "d", .timezone = "UTC", .from_ms = 0, .to_ms = 1, .generated_at_ms = 1 };
+    const other = [_]review_types.QuotaLine{.{ .provider_id = "openai", .row_id = "openai.a.weekly", .label = "Weekly", .window = .weekly, .percent_remaining = 5, .read_at_ms = 1, .value_text = "5% left", .low = true }};
+    report.quota = &other;
+    for (try suggest(arena, report)) |item| try std.testing.expect(mem.find(u8, item, "Go allowance") == null);
+
+    const go = [_]review_types.QuotaLine{.{ .provider_id = "opencode-go", .row_id = "opencode-go.weekly", .label = "Weekly", .window = .weekly, .percent_remaining = 5, .read_at_ms = 1, .value_text = "5% left", .low = true }};
+    report.quota = &go;
+    var found = false;
+    for (try suggest(arena, report)) |item| found = found or mem.find(u8, item, "Go allowance") != null;
+    try std.testing.expect(found);
 }

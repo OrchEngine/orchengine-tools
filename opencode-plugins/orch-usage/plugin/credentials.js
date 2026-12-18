@@ -10,6 +10,7 @@
  * The integration ids to read when the binary cannot say (`orch-usage integrations --json`
  * failed or is not built yet). The binary owns the real list, because which logins matter is
  * provider knowledge; see `integrations.js`.
+ * `src/integration_ids_test.zig` keeps it equal to `providers.integration_ids`.
  * TODO(#167): delete this list once every shipped binary answers `integrations --json`.
  */
 export const FALLBACK_INTEGRATION_IDS = [
@@ -17,9 +18,12 @@ export const FALLBACK_INTEGRATION_IDS = [
   "codex",
   "chatgpt",
   "anthropic",
+  "claude-code",
+  "claude-agent",
   "google",
   "google-agy",
   "opencode-agy-auth",
+  "google-agy-auth",
   "opencode-go",
   "opencode",
 ];
