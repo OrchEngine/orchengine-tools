@@ -14,6 +14,14 @@ pub const Outcome = union(enum) {
     skip,
     /// Scrubbed, user-facing reason.
     failure: []const u8,
+    /// The provider answered 429 (or 503 with `Retry-After`). `providers.zig`
+    /// turns this into a cooldown and cached rows.
+    rate_limited: RateLimit,
+
+    pub const RateLimit = struct {
+        /// The server's `Retry-After`, as a delay; null when it gave none.
+        delay_ms: ?i64 = null,
+    };
 };
 
 // ---------------------------------------------------------------------------
@@ -30,21 +38,26 @@ pub fn percentLeftText(arena: Allocator, percent_remaining: f64) Allocator.Error
     return arena.print("{d}% left", .{rounded});
 }
 
-/// "resets in 3h 12m" relative to `now_ms`; "" without a reset time.
-pub fn resetsInText(arena: Allocator, resets_at_ms: ?i64, now_ms: i64) Allocator.Error![]const u8 {
-    const at = resets_at_ms orelse return "";
-    const remaining_ms = at - now_ms;
-    if (remaining_ms <= 0) return "resets now";
-    const total_minutes = @divTrunc(remaining_ms + std.time.ms_per_min - 1, std.time.ms_per_min);
+/// A span as "3h 12m", "2d 5h", "42m" or "<1m"; rounded up to the minute.
+pub fn durationText(arena: Allocator, span_ms: i64) Allocator.Error![]const u8 {
+    if (span_ms <= 0) return "<1m";
+    const total_minutes = @divTrunc(span_ms + std.time.ms_per_min - 1, std.time.ms_per_min);
     const days = @divTrunc(total_minutes, 24 * 60);
     const hours = @divTrunc(@mod(total_minutes, 24 * 60), 60);
     const minutes = @mod(total_minutes, 60);
-    if (days > 0) return arena.print("resets in {d}d {d}h", .{ days, hours });
-    if (hours > 0) return arena.print("resets in {d}h {d}m", .{ hours, minutes });
-    return arena.print("resets in {d}m", .{minutes});
+    if (days > 0) return arena.print("{d}d {d}h", .{ days, hours });
+    if (hours > 0) return arena.print("{d}h {d}m", .{ hours, minutes });
+    return arena.print("{d}m", .{minutes});
 }
 
-fn daysFromCivil(year: i64, month: i64, day: i64) i64 {
+/// "resets in 3h 12m" relative to `now_ms`; "" without a reset time.
+pub fn resetsInText(arena: Allocator, resets_at_ms: ?i64, now_ms: i64) Allocator.Error![]const u8 {
+    const at = resets_at_ms orelse return "";
+    if (at - now_ms <= 0) return "resets now";
+    return arena.print("resets in {s}", .{try durationText(arena, at - now_ms)});
+}
+
+pub fn daysFromCivil(year: i64, month: i64, day: i64) i64 {
     const y = if (month <= 2) year - 1 else year;
     const era = @divFloor(y, 400);
     const yoe = y - era * 400;

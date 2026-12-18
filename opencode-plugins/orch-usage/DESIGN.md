@@ -45,7 +45,9 @@ any terminal  ------------------------------------------>  orch-usage (Zig)  <- 
 
 `--credentials-stdin` reads `{"credentials":[Credential...]}`. `--record`
 appends one `Reading` per percent row to the history database (equal to the
-row's latest stored reading → skipped).
+row's latest stored reading → skipped). Rows of a provider with `ok = false` are
+recorded too (a multi-login provider fails when one login does, yet the other
+logins' rows are good); `stale` rows are never recorded.
 
 ## Paths
 
@@ -63,6 +65,28 @@ Only the providers in use: `openai` (ChatGPT plans, one row set per login),
 `anthropic`, `google-agy` (Antigravity: `gemini` and `claude_gpt` pools),
 `opencode-go`. Reference implementations: `opencode-plugins/opencode-quota/src/providers/*.ts`
 and `src/lib/*.ts`.
+
+### Rate limits: cooldown and last-good rows
+
+The binary is stateless, but the server plugin samples every few minutes, so a
+provider that answers 429 would be hit again and again. The history database
+therefore also holds `provider_state(source_key, retry_after_ms, strikes,
+last_ok_ms, last_rows_json)`, one row per fetch unit (`<provider_id>.<credential
+key | account key>`, never a secret; `strikes` counts consecutive rate limits
+and is the one column beyond the four first sketched).
+
+- Every success stores the unit's rows as JSON and clears the cooldown.
+- A 429, or a 503 with `Retry-After`, sets `retry_after_ms`: the `Retry-After`
+  delay (seconds or HTTP date, kept within 1 s..24 h) or, without one, 5, 10,
+  20, 40 then 60 minutes for each consecutive rate limit. A success resets it.
+- A unit still in cooldown makes no request. It returns its last good rows
+  with `Row.stale = true` and `detail_text` "cached 12m ago · rate limited,
+  retry in 8m", and its provider stays `ok = true`; with no cache it is
+  `ok = false` ("Claude is rate limiting quota checks, retry in 8m").
+- `stale` rows are display-only: `--record` skips them, so a cached value never
+  makes a fake flat interval in the history.
+- If the database cannot be opened, quota checks run without cooldown; it never
+  fails the command.
 
 ## Server plugin (`plugin/`)
 

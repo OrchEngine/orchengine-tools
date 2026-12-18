@@ -20,6 +20,7 @@ test {
     _ = @import("text.zig");
     _ = @import("rows.zig");
     _ = @import("providers.zig");
+    _ = @import("provider_state.zig");
     _ = @import("provider_openai.zig");
     _ = @import("provider_anthropic.zig");
     _ = @import("provider_google_agy.zig");

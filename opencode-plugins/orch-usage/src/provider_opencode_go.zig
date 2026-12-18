@@ -69,7 +69,7 @@ pub fn selectConsole(creds: []const types.Credential) ?Console {
     }
     const cred = chosen orelse return null;
     if (http.credentialMethod(cred.value) != .oauth) return null;
-    const expires: ?i64 = if (http.credentialNum(cred.value, "expires")) |e| @intFromFloat(e) else null;
+    const expires: ?i64 = if (http.credentialNum(cred.value, "expires")) |e| http.checkedInt(e) else null;
     return .{
         .access = http.credentialStr(cred.value, "access"),
         .expires_ms = expires,
@@ -119,6 +119,7 @@ pub fn fetch(arena: Allocator, client: *std.http.Client, creds: []const types.Cr
         switch (try fetchConsole(arena, client, console, now_ms)) {
             .rows => |rows| return .{ .rows = rows },
             .skip => return .skip,
+            .rate_limited => |limit| return .{ .rate_limited = limit },
             .failure => |text| console_failure = text,
         }
     }
@@ -129,6 +130,7 @@ pub fn fetch(arena: Allocator, client: *std.http.Client, creds: []const types.Cr
         switch (try fetchKey(arena, client, key, now_ms)) {
             .rows => |rows| return .{ .rows = rows },
             .skip => {},
+            .rate_limited => |limit| return .{ .rate_limited = limit },
             .failure => |text| first_failure = first_failure orelse text,
         }
     }
@@ -154,7 +156,7 @@ fn fetchConsole(arena: Allocator, client: *std.http.Client, console: Console, no
     // 404 on this member-scoped route is read as "no Go subscription"; 403 stays
     // an ordinary failure (it may be a permission problem, not a plan state).
     if (reply.status == 404) return .skip;
-    if (!reply.ok()) return .{ .failure = try http.failureText(arena, "OpenCode Console", reply.status) };
+    if (!reply.ok()) return http.failureOutcome(arena, "OpenCode Console", reply, now_ms);
 
     const context = rowContext(console.account, now_ms);
     const rows = parseConsole(arena, reply.body, context) catch |err| switch (err) {
@@ -178,7 +180,7 @@ fn fetchKey(arena: Allocator, client: *std.http.Client, key: ApiKey, now_ms: i64
     };
     if (!reply.ok()) {
         if (try isNotSubscribed(arena, reply)) return .skip;
-        return .{ .failure = try http.failureText(arena, provider_name, reply.status) };
+        return http.failureOutcome(arena, provider_name, reply, now_ms);
     }
     const context = rowContext(key.alias, now_ms);
     const rows = parseUsage(arena, reply.body, context) catch |err| switch (err) {
@@ -406,4 +408,15 @@ test "not subscribed detection and expired console" {
     defer client.deinit();
     const outcome = try fetch(arena, &client, &creds, test_now_ms);
     try testing.expect(mem.find(u8, outcome.failure, "expired") != null);
+}
+
+test "absurd expiry numbers never panic" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const creds = [_]types.Credential{
+        .{ .id = "c2", .integration_id = "opencode", .active = true, .value = (try http.parseJson(arena, "{\"type\":\"oauth\",\"access\":\"tok\",\"expires\":1e300}")).? },
+    };
+    try testing.expectEqual(@as(?i64, null), selectConsole(&creds).?.expires_ms);
 }

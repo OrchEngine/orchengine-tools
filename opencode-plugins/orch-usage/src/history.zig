@@ -1,5 +1,7 @@
 //! The sampled quota history: orch-usage's own SQLite database (WAL mode).
 //!
+//! The `provider_state` table (see `provider_state.zig`) lives in the same file.
+//!
 //! One table, `readings`, holds one row per sampled percent. A series is a
 //! `(row_id, credential_id)` pair. `credential_id`, `pool` and `plan` are stored as `''`
 //! when absent (NOT NULL), because SQLite treats NULLs as distinct in a unique
@@ -39,15 +41,25 @@ const schema_sql =
     \\);
     \\CREATE UNIQUE INDEX IF NOT EXISTS readings_series_time ON readings(row_id, credential_id, t_ms);
     \\CREATE INDEX IF NOT EXISTS readings_time ON readings(t_ms);
+    \\CREATE TABLE IF NOT EXISTS provider_state (
+    \\  source_key TEXT PRIMARY KEY,
+    \\  retry_after_ms INTEGER,
+    \\  strikes INTEGER NOT NULL DEFAULT 0,
+    \\  last_ok_ms INTEGER,
+    \\  last_rows_json TEXT
+    \\);
 ;
 
 /// One reading per row that has a percent (carrying the row's `pool` and `plan`), stamped
-/// with the snapshot's `generated_at_ms`. Providers that failed (`ok = false`) contribute nothing.
+/// with the snapshot's `generated_at_ms`. A provider with `ok = false` still
+/// contributes the rows it has (a multi-login provider fails when one login
+/// does, yet the other logins' rows are good); stale (cached) rows contribute nothing.
 pub fn readingsFromSnapshot(arena: Allocator, snapshot: types.Snapshot) Allocator.Error![]types.Reading {
     var list: std.ArrayList(types.Reading) = .empty;
     for (snapshot.providers) |provider| {
-        if (!provider.ok) continue;
         for (provider.rows) |row| {
+            // A cached row is not a new sample: recording it would make a fake flat interval.
+            if (row.stale) continue;
             const percent = row.percent_remaining orelse continue;
             if (!std.math.isFinite(percent)) continue;
             try list.append(arena, .{
@@ -274,7 +286,7 @@ fn daysFromCivil(year: i64, month: i64, day: i64) i64 {
 
 // --- database --------------------------------------------------------------
 
-fn openForWrite(arena: Allocator, io: Io, db_path: []const u8) Error!sqlite.Db {
+pub fn openForWrite(arena: Allocator, io: Io, db_path: []const u8) Error!sqlite.Db {
     if (Io.Dir.path.dirname(db_path)) |dir| try Io.Dir.cwd().createDirPath(io, dir);
     var db = try sqlite.Db.open(try arena.dupeSentinel(u8, db_path, 0), .read_write_create);
     errdefer db.deinit();
@@ -294,10 +306,10 @@ fn ensureSchema(db: *sqlite.Db) Error!void {
         break :blk stmt.columnInt(0);
     };
     if (current > schema_version) return error.UnsupportedSchemaVersion;
-    if (current < schema_version) {
-        try db.exec(schema_sql);
-        try db.exec("PRAGMA user_version = 1");
-    }
+    // Every statement is IF NOT EXISTS, so a version-1 file made before
+    // `provider_state` existed gains the table without a version bump.
+    try db.exec(schema_sql);
+    if (current < schema_version) try db.exec("PRAGMA user_version = 1");
     try db.commit();
 }
 
@@ -353,7 +365,7 @@ fn testPath(arena: Allocator, io: Io, tmp: *std.testing.TmpDir, name: []const u8
     return arena.print("{s}/{s}", .{ dir, name });
 }
 
-test "readingsFromSnapshot keeps percent rows of providers that answered" {
+test "readingsFromSnapshot keeps percent rows of every provider" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -370,7 +382,10 @@ test "readingsFromSnapshot keeps percent rows of providers that answered" {
         },
     };
     const readings = try readingsFromSnapshot(arena, snapshot);
-    try std.testing.expectEqual(@as(usize, 1), readings.len);
+    // The failed provider's good row counts too (B2): a multi-login provider
+    // is `ok = false` as soon as one login fails.
+    try std.testing.expectEqual(@as(usize, 2), readings.len);
+    try std.testing.expectEqualStrings("anthropic.weekly", readings[1].row_id);
     try std.testing.expectEqual(@as(i64, 5000), readings[0].t_ms);
     try std.testing.expectEqualStrings("openai.weekly", readings[0].row_id);
     try std.testing.expectEqualStrings("cred_plus", readings[0].credential_id.?);
@@ -642,4 +657,26 @@ test "legacy plan comes from the last parenthesised text of the account" {
     try std.testing.expectEqualStrings("", try legacyPlan(arena, "Plus (Plus) extra"));
     try std.testing.expectEqualStrings("", try legacyPlan(arena, ""));
     try std.testing.expectEqualStrings("", try legacyPlan(arena, "()"));
+}
+
+test "a provider with one failed login still records its good rows; stale rows are not recorded" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const snapshot: types.Snapshot = .{
+        .generated_at_ms = 7000,
+        .providers = &.{
+            .{ .id = "openai", .name = "OpenAI", .ok = false, .error_text = "bbbb: login expired", .rows = &.{
+                .{ .id = "openai.a.weekly", .provider_id = "openai", .credential_id = "a", .label = "Weekly", .window = .weekly, .percent_remaining = 61, .value_text = "61% left" },
+            } },
+            .{ .id = "anthropic", .name = "Claude", .ok = true, .rows = &.{
+                .{ .id = "anthropic.c.weekly", .provider_id = "anthropic", .credential_id = "c", .label = "Weekly", .window = .weekly, .percent_remaining = 30, .value_text = "30% left", .detail_text = "cached 12m ago · rate limited, retry in 8m", .stale = true },
+                .{ .id = "anthropic.c.five_hour", .provider_id = "anthropic", .credential_id = "c", .label = "5h", .window = .five_hour, .percent_remaining = 90, .value_text = "90% left" },
+            } },
+        },
+    };
+    const readings = try readingsFromSnapshot(arena, snapshot);
+    try std.testing.expectEqual(@as(usize, 2), readings.len);
+    try std.testing.expectEqualStrings("openai.a.weekly", readings[0].row_id);
+    try std.testing.expectEqualStrings("anthropic.c.five_hour", readings[1].row_id);
 }

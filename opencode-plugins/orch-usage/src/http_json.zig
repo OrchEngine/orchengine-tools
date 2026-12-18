@@ -9,6 +9,7 @@ const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const Io = std.Io;
+const rows = @import("rows.zig");
 
 /// Largest reply body read. Quota replies are a few KiB; anything bigger is
 /// not a quota reply and is refused instead of buffered.
@@ -26,6 +27,8 @@ pub const Request = struct {
 pub const Reply = struct {
     status: u16,
     body: []const u8,
+    /// The raw `Retry-After` header, when the reply has one.
+    retry_after: ?[]const u8 = null,
 
     pub fn ok(reply: Reply) bool {
         return reply.status >= 200 and reply.status < 300;
@@ -35,30 +38,100 @@ pub const Reply = struct {
 pub const SendError = error{ Network, TooLarge, OutOfMemory };
 
 /// One request on the shared `client` (its connection pool and CA bundle are
-/// thread safe; `fetch` is documented as thread safe). `arena` owns the
-/// returned body and must be confined to the calling task. A non-2xx status is
-/// a normal `Reply`, not an error.
+/// thread safe). `arena` owns the returned body and header text and must be
+/// confined to the calling task. A non-2xx status is a normal `Reply`, not an
+/// error. Redirects are never followed (every request carries a credential).
 ///
-/// There is no per-request timeout here: `std.http.Client.fetch` takes none
-/// (only the TCP connect has one internally). The deadline lives in
+/// There is no per-request timeout here: `std.http.Client` takes none (only
+/// the TCP connect has one internally). The deadline lives in
 /// `providers.runAll`, which cancels stragglers.
 pub fn send(arena: Allocator, client: *std.http.Client, request: Request) SendError!Reply {
-    const buffer = try arena.alloc(u8, max_body_bytes);
-    var body: Io.Writer = .fixed(buffer);
-    const result = client.fetch(.{
-        .location = .{ .url = request.url },
-        .method = request.method,
-        .payload = request.payload,
+    const uri = std.Uri.parse(request.url) catch return error.Network;
+    var req = client.request(request.method, uri, .{
         .redirect_behavior = .not_allowed,
         .extra_headers = request.headers,
-        .response_writer = &body,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
+    }) catch |err| return mapError(err);
+    defer req.deinit();
+
+    if (request.payload) |payload| {
+        req.transfer_encoding = .{ .content_length = payload.len };
+        var payload_writer = req.sendBodyUnflushed(&.{}) catch |err| return mapError(err);
+        payload_writer.writer.writeAll(payload) catch |err| return mapError(err);
+        payload_writer.end() catch |err| return mapError(err);
+        req.connection.?.flush() catch |err| return mapError(err);
+    } else {
+        req.sendBodiless() catch |err| return mapError(err);
+    }
+
+    const redirect_buffer = try arena.alloc(u8, 8 * 1024);
+    var response = req.receiveHead(redirect_buffer) catch |err| return mapError(err);
+    const status: u16 = @backingInt(response.head.status);
+    // The head's bytes are invalidated by reading the body, so copy what we keep.
+    var retry_after: ?[]const u8 = null;
+    var headers = response.head.iterateHeaders();
+    while (headers.next()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "retry-after")) retry_after = try arena.dupe(u8, header.value);
+    }
+
+    const buffer = try arena.alloc(u8, max_body_bytes);
+    var body: Io.Writer = .fixed(buffer);
+    const decompress_buffer: []u8 = switch (response.head.content_encoding) {
+        .identity => &.{},
+        .zstd => try arena.alloc(u8, std.compress.zstd.default_window_len),
+        .deflate, .gzip => try arena.alloc(u8, std.compress.flate.max_window_len),
+        .compress => return error.Network,
+    };
+    var transfer_buffer: [64]u8 = undefined;
+    // SAFETY: `readerDecompressing` initialises `decompress` before the reader uses it.
+    var decompress: std.http.Decompress = undefined;
+    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+    _ = reader.streamRemaining(&body) catch |err| switch (err) {
         // A fixed writer reports a full buffer as WriteFailed.
         error.WriteFailed => return error.TooLarge,
         else => return error.Network,
     };
-    return .{ .status = @backingInt(result.status), .body = body.buffered() };
+    return .{ .status = status, .body = body.buffered(), .retry_after = retry_after };
+}
+
+fn mapError(err: anyerror) SendError {
+    return if (err == error.OutOfMemory) error.OutOfMemory else error.Network;
+}
+
+/// A `Retry-After` value as a delay in milliseconds from `now_ms`: whole
+/// seconds, or an HTTP date (`Wed, 21 Oct 2026 07:28:00 GMT`). Null when it is
+/// missing, unreadable, or not in the future.
+pub fn parseRetryAfter(text: ?[]const u8, now_ms: i64) ?i64 {
+    const value = mem.trim(u8, text orelse return null, " \t");
+    if (value.len == 0) return null;
+    if (std.fmt.parseInt(u32, value, 10)) |seconds| {
+        return if (seconds == 0) null else @as(i64, seconds) * 1000;
+    } else |_| {}
+    const at_ms = parseHttpDate(value) orelse return null;
+    const delay = at_ms - now_ms;
+    return if (delay > 0) delay else null;
+}
+
+/// `Wed, 21 Oct 2026 07:28:00 GMT` (IMF-fixdate) to epoch milliseconds.
+fn parseHttpDate(text: []const u8) ?i64 {
+    var parts = mem.tokenizeAny(u8, text, " ,");
+    _ = parts.next() orelse return null; // weekday
+    const day = std.fmt.parseInt(i64, parts.next() orelse return null, 10) catch return null;
+    const month_name = parts.next() orelse return null;
+    const year = std.fmt.parseInt(i64, parts.next() orelse return null, 10) catch return null;
+    const clock = parts.next() orelse return null;
+    const zone = parts.next() orelse return null;
+    if (!mem.eql(u8, zone, "GMT") or parts.next() != null) return null;
+    const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    const month: i64 = for (months, 1..) |name, number| {
+        if (std.ascii.eqlIgnoreCase(name, month_name)) break @intCast(number);
+    } else return null;
+    var fields = mem.splitScalar(u8, clock, ':');
+    const hour = std.fmt.parseInt(i64, fields.next() orelse return null, 10) catch return null;
+    const minute = std.fmt.parseInt(i64, fields.next() orelse return null, 10) catch return null;
+    const second = std.fmt.parseInt(i64, fields.next() orelse return null, 10) catch return null;
+    if (day < 1 or day > 31 or hour > 23 or minute > 59 or second > 60) return null;
+    const days = rows.daysFromCivil(year, month, day);
+    return ((days * 24 + hour) * 60 + minute) * 60_000 + second * 1000;
 }
 
 /// Parse a reply body as JSON, or null when it is not JSON.
@@ -80,6 +153,17 @@ pub fn failureText(arena: Allocator, name: []const u8, status: u16) Allocator.Er
         429 => arena.print("{s} is rate limiting quota checks, try again later", .{name}),
         else => arena.print("{s} API error {d}", .{ name, status }),
     };
+}
+
+/// The outcome of a non-2xx reply: a rate limit (429, or 503 with `Retry-After`)
+/// becomes `.rate_limited` so the caller can back off; anything else is a
+/// `.failure` with words from `failureText`.
+pub fn failureOutcome(arena: Allocator, name: []const u8, reply: Reply, now_ms: i64) Allocator.Error!rows.Outcome {
+    const delay = parseRetryAfter(reply.retry_after, now_ms);
+    if (reply.status == 429 or (reply.status == 503 and delay != null)) {
+        return .{ .rate_limited = .{ .delay_ms = delay } };
+    }
+    return .{ .failure = try failureText(arena, name, reply.status) };
 }
 
 pub fn sendFailureText(err: SendError) []const u8 {
@@ -131,6 +215,17 @@ pub fn asNumber(value: std.json.Value) ?f64 {
         else => return null,
     };
     return if (std.math.isFinite(number)) number else null;
+}
+
+/// A JSON number as a whole `i64`, rounded; null when it is not finite or is
+/// outside +-4.6e18 (leaving room to add to it). `@intFromFloat` on such a
+/// value would panic, and reply and credential numbers are untrusted.
+pub fn checkedInt(value: f64) ?i64 {
+    if (!std.math.isFinite(value)) return null;
+    const rounded = @round(value);
+    const limit: f64 = 4.6e18;
+    if (rounded > limit or rounded < -limit) return null;
+    return @intFromFloat(rounded);
 }
 
 pub fn num(value: std.json.Value, key: []const u8) ?f64 {
@@ -269,6 +364,38 @@ test "json helpers tolerate wrong shapes" {
     try std.testing.expect((try parseJson(arena, "not json")) == null);
 }
 
+test "Retry-After as seconds or HTTP date" {
+    const now: i64 = 1_796_995_200_000; // 2026-12-11T13:20:00Z
+    try std.testing.expectEqual(@as(?i64, 120_000), parseRetryAfter("120", now));
+    try std.testing.expectEqual(@as(?i64, 30_000), parseRetryAfter(" 30 ", now));
+    try std.testing.expectEqual(@as(?i64, null), parseRetryAfter("0", now));
+    try std.testing.expectEqual(@as(?i64, null), parseRetryAfter(null, now));
+    try std.testing.expectEqual(@as(?i64, null), parseRetryAfter("soon", now));
+    try std.testing.expectEqual(@as(?i64, null), parseRetryAfter("-5", now));
+    // 2026-12-11T13:25:00Z is five minutes later.
+    try std.testing.expectEqual(@as(?i64, 300_000), parseRetryAfter("Fri, 11 Dec 2026 13:25:00 GMT", now));
+    // A date in the past gives no delay.
+    try std.testing.expectEqual(@as(?i64, null), parseRetryAfter("Fri, 11 Dec 2026 13:00:00 GMT", now));
+    try std.testing.expectEqual(@as(?i64, null), parseRetryAfter("Fri, 11 Dec 2026 13:25:00 PST", now));
+    try std.testing.expectEqual(@as(?i64, null), parseRetryAfter("Fri, 11 Foo 2026 13:25:00 GMT", now));
+}
+
+test "rate limits become outcomes with a delay, other statuses failures" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const limited = try failureOutcome(arena, "Anthropic", .{ .status = 429, .body = "", .retry_after = "90" }, 0);
+    try std.testing.expectEqual(@as(?i64, 90_000), limited.rate_limited.delay_ms);
+    const bare = try failureOutcome(arena, "Anthropic", .{ .status = 429, .body = "" }, 0);
+    try std.testing.expectEqual(@as(?i64, null), bare.rate_limited.delay_ms);
+    const unavailable = try failureOutcome(arena, "OpenAI", .{ .status = 503, .body = "", .retry_after = "10" }, 0);
+    try std.testing.expectEqual(@as(?i64, 10_000), unavailable.rate_limited.delay_ms);
+    // A 503 without Retry-After is an ordinary failure.
+    const down = try failureOutcome(arena, "OpenAI", .{ .status = 503, .body = "" }, 0);
+    try std.testing.expectEqualStrings("OpenAI API error 503", down.failure);
+}
+
 test "failure text never carries a body" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -277,4 +404,14 @@ test "failure text never carries a body" {
     try std.testing.expectEqualStrings(login_expired_text, try failureText(arena, "OpenAI", 401));
     try std.testing.expectEqualStrings("OpenAI refused the quota request (403)", try failureText(arena, "OpenAI", 403));
     try std.testing.expectEqualStrings("OpenAI API error 500", try failureText(arena, "OpenAI", 500));
+}
+
+test "checkedInt rejects what an i64 cannot hold" {
+    try std.testing.expectEqual(@as(?i64, 1500), checkedInt(1500.4));
+    try std.testing.expectEqual(@as(?i64, -3), checkedInt(-3.0));
+    try std.testing.expectEqual(@as(?i64, null), checkedInt(1e300));
+    try std.testing.expectEqual(@as(?i64, null), checkedInt(-1e300));
+    try std.testing.expectEqual(@as(?i64, null), checkedInt(9.3e18));
+    try std.testing.expectEqual(@as(?i64, null), checkedInt(std.math.nan(f64)));
+    try std.testing.expectEqual(@as(?i64, null), checkedInt(std.math.inf(f64)));
 }
