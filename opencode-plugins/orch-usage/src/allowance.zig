@@ -104,7 +104,7 @@ fn buildPool(arena: Allocator, context: Context, pool: series.Pool) !types.Allow
     const cap_multiplier = capMultiplier(cap_usd, price);
     return .{
         .id = try poolId(arena, key, login),
-        .label = try format.poolLabel(arena, key.provider_id, key.pool, login),
+        .label = try format.poolLabel(arena, key.provider_id, key.pool, pool.account, pool.plan),
         .plan_usd_month = if (price) |p| p.usd else null,
         .baseline_model = if (models.baseline(stats)) |b| b.model_id else null,
         .models = try modelRows(arena, stats, if (price) |p| p.usd else null),

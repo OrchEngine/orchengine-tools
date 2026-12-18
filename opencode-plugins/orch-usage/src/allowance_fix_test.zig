@@ -285,7 +285,7 @@ test "Plus and Go logins of one provider are priced by their plan" {
     try std.testing.expectEqual(@as(f64, 8), go.plan_usd_month.?);
     try expectApprox(0.1, plus.models[0].multiplier.?, 1e-9);
     try expectApprox(0.04, go.models[0].multiplier.?, 1e-9);
-    try std.testing.expect(contains(go.note, "Priced as ChatGPT go at $8/mo."));
+    try std.testing.expect(contains(go.note, "Priced as ChatGPT Go at $8/mo."));
     try std.testing.expect(mem.startsWith(u8, go.summary_text, "Go · $8/mo"));
 }
 
@@ -295,7 +295,7 @@ test "an unpriced plan falls back to the provider default and says so" {
     const readings = loginTicks("a", "go", "go");
     const report = try t.run(arena.allocator(), &readings, &.{}, t.default_plans);
     try std.testing.expectEqual(@as(f64, 20), report.pools[0].plan_usd_month.?);
-    try std.testing.expect(contains(report.pools[0].note, "No price for ChatGPT go; using the provider default $20/mo (set plans.openai.go in plans.json)."));
+    try std.testing.expect(contains(report.pools[0].note, "No price for ChatGPT Go; using the provider default $20/mo (set plans.openai.go in plans.json)."));
 }
 
 test "the latest non-empty plan of a pool wins" {
