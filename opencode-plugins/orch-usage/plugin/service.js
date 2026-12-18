@@ -12,7 +12,12 @@ import { runBinary, scrub, secretStrings } from "./binary.js";
 /** @typedef {import("./types.js").AllowanceOutput} AllowanceOutput */
 /** @typedef {import("./types.js").Credential} Credential */
 
-export const DEFAULT_INTERVAL_MS = 5 * 60_000;
+/**
+ * Ten minutes: dense enough to give the allowance estimator short intervals, sparse enough for
+ * Anthropic's quota endpoint, which rate-limits faster polling. The binary also enforces a
+ * per-provider minimum spacing, so a shorter `ORCH_USAGE_INTERVAL_MS` cannot hammer it.
+ */
+export const DEFAULT_INTERVAL_MS = 10 * 60_000;
 export const DEFAULT_QUOTA_TIMEOUT_MS = 60_000;
 export const DEFAULT_ALLOWANCE_TIMEOUT_MS = 30_000;
 const MIN_INTERVAL_MS = 1_000;
