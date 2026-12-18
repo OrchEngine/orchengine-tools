@@ -182,6 +182,7 @@ fn collectContainers(model_ptr: *Model, ast: *const Ast, source: []const u8, fil
             .in_test = insideNamedTestSpan(test_spans, start),
         });
         try model_ptr.files.items[file_idx].type_names.put(gpa, name, type_id);
+        try model_ptr.files.items[file_idx].types.append(gpa, type_id);
         try list.append(gpa, .{
             .node = node,
             .name = name,
@@ -190,6 +191,19 @@ fn collectContainers(model_ptr: *Model, ast: *const Ast, source: []const u8, fil
             .end = model.spanEnd(ast, node),
             .type_id = type_id,
         });
+    }
+
+    // Qualified identity: link each type to its innermost enclosing named
+    // container so same-named types in different parents stay distinct.
+    for (list.items) |c| {
+        var best: ?*const Container = null;
+        for (list.items) |*other| {
+            if (other.type_id == c.type_id) continue;
+            if (c.start < other.start or c.end > other.end) continue;
+            if (other.end - other.start <= c.end - c.start) continue;
+            if (best == null or (other.end - other.start) < (best.?.end - best.?.start)) best = other;
+        }
+        model_ptr.types.items[c.type_id].parent = if (best) |b| b.type_id else null;
     }
 
     // Effective visibility: a syntactic `pub` nested inside a non-pub
@@ -280,6 +294,83 @@ fn collectContainers(model_ptr: *Model, ast: *const Ast, source: []const u8, fil
     }
 
     return list.toOwnedSlice(gpa);
+}
+
+const ContainerSpan = struct { start: u32, end: u32 };
+
+/// Spans of every container node, named or anonymous. A function outside all
+/// of them is declared at file scope.
+fn collectContainerSpans(gpa: Gpa, ast: *const Ast) ![]ContainerSpan {
+    var list: std.ArrayList(ContainerSpan) = .empty;
+    for (ast.nodes.items(.tag), 0..) |tag, raw| {
+        if (!isContainerTag(tag)) continue;
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(raw));
+        try list.append(gpa, .{ .start = model.spanStart(ast, node), .end = model.spanEnd(ast, node) });
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+fn insideAnyContainer(spans: []const ContainerSpan, start: u32, end: u32) bool {
+    for (spans) |span| {
+        if (start >= span.start and end <= span.end) return true;
+    }
+    return false;
+}
+
+/// Records whether the file is itself a struct (top-level fields or a
+/// file-scope `const Self = @This();`) and every `@This()` alias with the
+/// container it names. Aliases declared inside anonymous containers are
+/// skipped: their type has no name to resolve calls against.
+fn collectRootInfo(
+    model_ptr: *Model,
+    ast: *const Ast,
+    file_idx: u32,
+    containers: []const Container,
+    spans: []const ContainerSpan,
+) !void {
+    const gpa = model_ptr.gpa;
+    const file = &model_ptr.files.items[file_idx];
+
+    for (ast.rootDecls()) |decl| {
+        switch (ast.nodeTag(decl)) {
+            .container_field_init, .container_field_align, .container_field => file.root_is_struct = true,
+            else => {},
+        }
+    }
+
+    for (ast.nodes.items(.tag), 0..) |tag, raw| {
+        switch (tag) {
+            .simple_var_decl, .global_var_decl, .local_var_decl, .aligned_var_decl => {},
+            else => continue,
+        }
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(raw));
+        const vd = ast.fullVarDecl(node) orelse continue;
+        const init = vd.ast.init_node.unwrap() orelse continue;
+        switch (ast.nodeTag(init)) {
+            .builtin_call_two, .builtin_call_two_comma => {},
+            else => continue,
+        }
+        if (!mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(init)), "@This")) continue;
+
+        const start = model.spanStart(ast, node);
+        const end = model.spanEnd(ast, node);
+        var innermost: ?ContainerSpan = null;
+        for (spans) |span| {
+            if (start < span.start or end > span.end) continue;
+            if (innermost == null or (span.end - span.start) < (innermost.?.end - innermost.?.start)) innermost = span;
+        }
+
+        var scope: ?u32 = null;
+        if (innermost) |span| {
+            for (containers) |c| {
+                if (c.start == span.start and c.end == span.end) scope = c.type_id;
+            }
+            if (scope == null) continue;
+        } else {
+            file.root_is_struct = true;
+        }
+        try file.this_aliases.append(gpa, .{ .name = ast.tokenSlice(vd.ast.mut_token + 1), .scope = scope });
+    }
 }
 
 fn parentOf(containers: []const Container, start: u32, end: u32) ?[]const u8 {
@@ -1268,6 +1359,11 @@ fn parseFile(model_ptr: *Model, io: Io, path: []const u8, rel_path: []const u8) 
         .of(u8),
         0,
     );
+    try extractSource(model_ptr, path, rel_path, source);
+}
+
+pub fn extractSource(model_ptr: *Model, path: []const u8, rel_path: []const u8, source: [:0]const u8) !void {
+    const gpa = model_ptr.gpa;
     const generated_reason = detectGenerated(model_ptr, source, rel_path);
     const generated = generated_reason != null;
 
@@ -1298,6 +1394,9 @@ fn parseFile(model_ptr: *Model, io: Io, path: []const u8, rel_path: []const u8) 
 
     var fbuf: [1]Ast.Node.Index = undefined;
     const containers = try collectContainers(model_ptr, &ast, source, file_idx, test_spans);
+    const container_spans = try collectContainerSpans(gpa, &ast);
+    defer gpa.free(container_spans);
+    try collectRootInfo(model_ptr, &ast, file_idx, containers, container_spans);
 
     // Functions.
     for (ast.nodes.items(.tag), 0..) |tag, raw| {
@@ -1409,6 +1508,8 @@ fn parseFile(model_ptr: *Model, io: Io, path: []const u8, rel_path: []const u8) 
         try model_ptr.fns.append(gpa, .{
             .name = name,
             .parent = if (parent_container) |c| c.name else null,
+            .parent_type = if (parent_container) |c| c.type_id else null,
+            .in_container = insideAnyContainer(container_spans, start, end),
             .parent_allocator = if (parent_container) |c| c.has_allocator_field else false,
             .parent_io = if (parent_container) |c| c.has_io_field else false,
             .file = file_idx,

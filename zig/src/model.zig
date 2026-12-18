@@ -108,6 +108,9 @@ pub const TypeInfo = struct {
     has_init: bool = false,
     has_deinit: bool = false,
     is_pub: bool = false,
+    /// Innermost enclosing named container; null when declared at file scope.
+    /// Together with the name this is the type's qualified identity.
+    parent: ?u32 = null,
     /// Declared inside a named test (for example a local struct in a test body).
     in_test: bool = false,
     /// Identifier references to this type name in its file, split by
@@ -224,6 +227,12 @@ pub const Call = struct {
 pub const FnInfo = struct {
     name: []const u8,
     parent: ?[]const u8 = null,
+    /// Type id of the innermost enclosing named container (the qualified form
+    /// of `parent`); null for file-scope functions.
+    parent_type: ?u32 = null,
+    /// Enclosed by some container, named or anonymous. False means the
+    /// function is declared at file scope.
+    in_container: bool = false,
     parent_allocator: bool = false,
     parent_io: bool = false,
     file: u32,
@@ -278,6 +287,13 @@ pub const FnInfo = struct {
     }
 };
 
+/// `const Self = @This();` declared directly in a container (or at file scope).
+pub const ThisAlias = struct {
+    name: []const u8,
+    /// Type id of the container the alias names; null for the file root.
+    scope: ?u32,
+};
+
 pub const FileInfo = struct {
     path: []const u8,
     dir: []const u8,
@@ -287,7 +303,18 @@ pub const FileInfo = struct {
     generated_reason: ?[]const u8 = null,
     fns: std.ArrayList(u32) = .empty,
     imports: std.ArrayList(Import) = .empty,
+    /// All functions by name, including methods of nested types.
     fn_names: std.StringHashMapUnmanaged(u32) = .empty,
+    /// File-scope functions only: the members reachable as `alias.name()`
+    /// through `@import`.
+    root_fn_names: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Type ids declared in this file.
+    types: std.ArrayList(u32) = .empty,
+    /// The file is itself a struct: it declares top-level fields or
+    /// `const Self = @This();` at file scope, so its file-scope functions are
+    /// methods of the file's root type.
+    root_is_struct: bool = false,
+    this_aliases: std.ArrayList(ThisAlias) = .empty,
     type_names: std.StringHashMapUnmanaged(u32) = .empty,
     aliases: std.StringHashMapUnmanaged(u32) = .empty,
     todo_count: u32 = 0,
