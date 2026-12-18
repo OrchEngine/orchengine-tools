@@ -16,6 +16,7 @@ const opencode_db = @import("opencode_db.zig");
 const paths = @import("paths.zig");
 const pricing = @import("pricing.zig");
 const providers = @import("providers.zig");
+const review_cli = @import("review_cli.zig");
 const text = @import("text.zig");
 const types = @import("types.zig");
 
@@ -31,7 +32,8 @@ const usage =
     \\              --json  --provider ID  --days N (default 30)
     \\  integrations  OpenCode integration ids the providers read
     \\              --json ({"integration_ids":[...]}); else one id per line
-    \\  review      daily usage review (not implemented yet)
+    \\  review      daily usage review: report, week, labels, done, history, doctor
+    \\              (`orch-usage review --help` lists its options)
     \\  import-history [PATH]
     \\              import the PR #145 allowance-history.jsonl into history.sqlite
     \\              (default PATH: $XDG_STATE_HOME/opencode/opencode-quota/allowance-history.jsonl)
@@ -47,6 +49,8 @@ pub const Options = struct {
     days: u32 = 30,
     /// Positional argument of `import-history`.
     path: ?[]const u8 = null,
+    /// Everything after `review`, parsed by `review_cli`.
+    rest: []const []const u8 = &.{},
 };
 
 pub const Command = enum { quota, allowance, integrations, review, import_history, help };
@@ -60,7 +64,7 @@ pub fn main(init: std.process.Init) !void {
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, arena);
     defer args.deinit();
     _ = args.next();
-    const options = parseOptions(&args) catch |err| {
+    const options = parseOptions(arena, &args) catch |err| {
         std.log.err("{t}\n{s}", .{ err, usage });
         std.process.exit(2);
     };
@@ -75,15 +79,18 @@ pub fn main(init: std.process.Init) !void {
         .allowance => try runAllowance(arena, io, init.environ_map, options, out),
         .import_history => try runImportHistory(arena, io, init.environ_map, options, out),
         .integrations => try runIntegrations(options, out),
-        .review => {
-            std.log.err("review is not implemented yet", .{});
-            std.process.exit(2);
-        },
+        .review => try review_cli.run(.{
+            .arena = arena,
+            .io = io,
+            .env = init.environ_map,
+            .now_ms = nowMs(io),
+            .out = out,
+        }, options.rest),
     }
     try out.flush();
 }
 
-fn parseOptions(args: *std.process.Args.Iterator) !Options {
+fn parseOptions(arena: Allocator, args: *std.process.Args.Iterator) !Options {
     const name = args.next() orelse return .{ .command = .help };
     if (mem.eql(u8, name, "--help") or mem.eql(u8, name, "-h")) return .{ .command = .help };
     var options: Options = .{
@@ -92,6 +99,12 @@ fn parseOptions(args: *std.process.Args.Iterator) !Options {
         else
             std.meta.stringToEnum(Command, name) orelse return error.UnknownCommand,
     };
+    if (options.command == .review) {
+        var rest: std.ArrayList([]const u8) = .empty;
+        while (args.next()) |arg| try rest.append(arena, arg);
+        options.rest = try rest.toOwnedSlice(arena);
+        return options;
+    }
     while (args.next()) |arg| {
         if (mem.eql(u8, arg, "--help") or mem.eql(u8, arg, "-h")) {
             options.command = .help;

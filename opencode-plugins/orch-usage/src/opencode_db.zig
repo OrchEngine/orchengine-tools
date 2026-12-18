@@ -168,7 +168,7 @@ const ForkCopies = struct {
     }
 };
 
-fn openReadOnly(arena: Allocator, io: Io, db_path: []const u8) Error!sqlite.Db {
+pub fn openReadOnly(arena: Allocator, io: Io, db_path: []const u8) Error!sqlite.Db {
     if (mem.eql(u8, db_path, ":memory:")) return error.OpenCodeDbInMemory;
     Io.Dir.cwd().access(io, db_path, .{}) catch return error.OpenCodeDbNotFound;
     return sqlite.Db.open(try arena.dupeSentinel(u8, db_path, 0), .read_only);

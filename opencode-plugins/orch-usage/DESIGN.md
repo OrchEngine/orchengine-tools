@@ -41,7 +41,12 @@ any terminal  ------------------------------------------>  orch-usage (Zig)  <- 
 | `orch-usage allowance [--json] [--provider ID] [--days N]` | `types.AllowanceReport` |
 | `orch-usage integrations [--json]` | `{"integration_ids":[...]}`: the OpenCode logins the providers use; the server plugin resolves only these |
 | `orch-usage import-history [PATH]` | imports the PR #145 `allowance-history.jsonl` |
-| `orch-usage review ...` | phase 2 (usage-review port) |
+| `orch-usage review [report] [--day today\|yesterday\|YYYY-MM-DD \| --days N] [--json] [--text] [--out FILE] [--no-save] [--no-quota] [--db PATH]` | Markdown report; `--json` is `review_types.ReviewReport`, `--text` a compact summary |
+| `orch-usage review week` | `report --days 7` |
+| `orch-usage review labels list \| set ID useful\|rework\|abandoned\|explore [--note T] [--task T] \| remove ID` | outcome labels |
+| `orch-usage review done add TEXT... [--session ID] [--tag T] \| list [--days N]` | done items |
+| `orch-usage review history list \| show KEY \| compare [CURRENT [PREVIOUS]]` | saved report snapshots |
+| `orch-usage review doctor` | database health check |
 
 `--credentials-stdin` reads `{"credentials":[Credential...]}`. `--record`
 appends one `Reading` per percent row to the history database (equal to the
@@ -58,6 +63,29 @@ logins' rows are good); `stale` rows are never recorded.
   `{"plans": {"<provider_id>": {"<plan>": USD}}, "providers": {"<provider_id>": USD}, "pools": {"<provider_id>[.<pool>]": USD},
   "credentials": {"<credential_id>": USD}}`; a credential price beats a pool price,
   which beats the price of the pool's plan (latest non-empty `Reading.plan`), which beats the provider default. Override entries replace embedded ones key by key.
+
+## Usage review (`orch-usage review`)
+
+Port of `opencode-usage-review` (TypeScript, same sections: quota, at a glance,
+activity attribution, agent economics, exploration, rework hotspots, top
+sessions, model mix, leaks, outcome labels, done, experiments, appendix).
+
+- Reads `opencode.db` read-only (`opencode_review_db.zig`): sessions
+  (`session_v2`), messages in the range, and tool calls from `session_part`
+  rows (OpenCode 2) or from the assistant message's `content` array (older
+  rows). Fork copies are skipped by `seq` against `fork_boundary`.
+- List value = `pricing.apiCostUsd` (free models cost 0; unpriced steps are
+  counted and excluded). Quota lines are the latest stored reading of each row
+  from `history.sqlite` (`orch-usage quota --record`); no network.
+- One model: `review_types.ReviewReport` is what the metrics code builds and what
+  `--json` prints (snake_case; `*_text` fields are display-ready).
+- State, in the TypeScript review's directory so existing files carry over:
+  `$XDG_STATE_HOME/opencode-usage-review/{labels.json,done.json,history/,daily/,weekly/,latest.md,latest-week.md,logs/}`.
+  `labels.json` and `done.json` keep the TypeScript format (camelCase,
+  `version: 1`). New snapshots in `history/<key>.json` are
+  `{"version":2,"key":...,"report":<ReviewReport>}`; version 1 snapshots written
+  by the TypeScript review still list and compare (not `history show`).
+- `systemd/` has the daily timer and `daily-report.sh` (not installed by the build).
 
 ## Providers (phase 1)
 
