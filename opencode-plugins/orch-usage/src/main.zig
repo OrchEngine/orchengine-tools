@@ -14,12 +14,10 @@ const allowance_plans = @import("allowance_plans.zig");
 const history = @import("history.zig");
 const opencode_db = @import("opencode_db.zig");
 const paths = @import("paths.zig");
+const pricing = @import("pricing.zig");
 const providers = @import("providers.zig");
 const text = @import("text.zig");
 const types = @import("types.zig");
-comptime {
-    _ = @import("pricing.zig");
-}
 
 const usage =
     \\usage: orch-usage <command> [options]
@@ -31,6 +29,8 @@ const usage =
     \\              instead of opencode.db; how the server plugin passes logins)
     \\  allowance   per-model subscription multipliers from quota history
     \\              --json  --provider ID  --days N (default 30)
+    \\  integrations  OpenCode integration ids the providers read
+    \\              --json ({"integration_ids":[...]}); else one id per line
     \\  review      daily usage review (not implemented yet)
     \\  import-history [PATH]
     \\              import the PR #145 allowance-history.jsonl into history.sqlite
@@ -49,7 +49,7 @@ pub const Options = struct {
     path: ?[]const u8 = null,
 };
 
-pub const Command = enum { quota, allowance, review, import_history, help };
+pub const Command = enum { quota, allowance, integrations, review, import_history, help };
 
 pub fn main(init: std.process.Init) !void {
     var arena_state = std.heap.ArenaAllocator.init(init.gpa);
@@ -74,6 +74,7 @@ pub fn main(init: std.process.Init) !void {
         .quota => try runQuota(arena, io, init.environ_map, options, out),
         .allowance => try runAllowance(arena, io, init.environ_map, options, out),
         .import_history => try runImportHistory(arena, io, init.environ_map, options, out),
+        .integrations => try runIntegrations(options, out),
         .review => {
             std.log.err("review is not implemented yet", .{});
             std.process.exit(2);
@@ -125,7 +126,7 @@ fn runQuota(arena: Allocator, io: Io, env: *const std.process.Environ.Map, optio
     else
         try opencode_db.readCredentials(arena, io, try paths.opencodeDb(arena, env));
 
-    const snapshot = try providers.fetchAll(arena, io, creds, now_ms, options.provider);
+    const snapshot = try providers.fetchAll(arena, io, env, creds, now_ms, options.provider);
     if (options.record) {
         const readings = try history.readingsFromSnapshot(arena, snapshot);
         try history.record(arena, io, try paths.historyDb(arena, env), readings);
@@ -138,13 +139,23 @@ fn runQuota(arena: Allocator, io: Io, env: *const std.process.Environ.Map, optio
     }
 }
 
+fn runIntegrations(options: Options, out: *Io.Writer) !void {
+    if (options.json) {
+        try std.json.Stringify.value(.{ .integration_ids = providers.integration_ids }, .{}, out);
+        try out.writeByte('\n');
+    } else {
+        for (providers.integration_ids) |id| try out.print("{s}\n", .{id});
+    }
+}
+
 fn runAllowance(arena: Allocator, io: Io, env: *const std.process.Environ.Map, options: Options, out: *Io.Writer) !void {
     const now_ms = nowMs(io);
     const since_ms = now_ms - @as(i64, options.days) * std.time.ms_per_day;
     const readings = try history.load(arena, io, try paths.historyDb(arena, env), since_ms);
     const messages = try opencode_db.readMessages(arena, io, try paths.opencodeDb(arena, env), since_ms, now_ms);
     const plans = try allowance_plans.load(arena, io, env);
-    const report = try allowance.estimate(arena, readings, messages, plans, now_ms, options.provider);
+    const table = try pricing.PriceTable.loadLeaky(arena);
+    const report = try allowance.estimate(arena, readings, messages, &table, plans, now_ms, options.provider);
     if (options.json) {
         try std.json.Stringify.value(report, .{}, out);
         try out.writeByte('\n');

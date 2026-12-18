@@ -16,6 +16,14 @@ test {
     _ = @import("allowance_models.zig");
     _ = @import("allowance_test.zig");
     _ = @import("allowance_fix_test.zig");
+    _ = @import("http_json.zig");
+    _ = @import("text.zig");
+    _ = @import("rows.zig");
+    _ = @import("providers.zig");
+    _ = @import("provider_openai.zig");
+    _ = @import("provider_anthropic.zig");
+    _ = @import("provider_google_agy.zig");
+    _ = @import("provider_opencode_go.zig");
 }
 
 test "every source file with tests is imported by the test root" {
