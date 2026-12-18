@@ -227,10 +227,17 @@ fn writeNote(out: *Writer, arena: Allocator, facts: NoteFacts) Writer.Error!void
         if (share >= 0.05) try out.print(" {d:.0}% of the burn is not explained by local messages (other clients?).", .{share * 100});
     }
     if (facts.unassigned_messages > 0) {
-        try out.print(
-            " {d:.0}% of the burn could not be attributed: {d} messages carry no login id and this provider has several logins.",
-            .{ facts.unassigned_burn * 100, facts.unassigned_messages },
-        );
+        if (facts.unassigned_burn >= 0.005) {
+            try out.print(
+                " {d:.0}% of the burn could not be attributed: {d} messages carry no login id and this provider has several logins.",
+                .{ facts.unassigned_burn * 100, facts.unassigned_messages },
+            );
+        } else {
+            try out.print(
+                " {d} messages carry no login id and this provider has several logins, so they were left out.",
+                .{facts.unassigned_messages},
+            );
+        }
     }
     try writeChanges(out, arena, facts);
 }
