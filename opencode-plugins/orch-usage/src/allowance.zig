@@ -10,6 +10,7 @@ const mem = std.mem;
 const Allocator = mem.Allocator;
 const calibrate = @import("allowance_calibrate.zig");
 const format = @import("allowance_format.zig");
+const joint = @import("allowance_joint.zig");
 const models = @import("allowance_models.zig");
 const observe = @import("allowance_observe.zig");
 const plans_mod = @import("allowance_plans.zig");
@@ -82,7 +83,7 @@ fn baseId(arena: Allocator, key: series.PoolKey) ![]u8 {
 
 fn buildPool(arena: Allocator, context: Context, pool: series.Pool) !types.AllowancePool {
     const key = pool.key;
-    const accounts = series.accountCount(context.readings, key.provider_id);
+    const accounts = pool.accounts;
     const login = if (accounts > 1) key.credential_id else null;
     const scope: route.Scope = .{
         .provider_id = key.provider_id,
@@ -97,7 +98,10 @@ fn buildPool(arena: Allocator, context: Context, pool: series.Pool) !types.Allow
     const intervals = if (calibration) |c| calibrate.intervalsOf(pool.windows, c.observe) else &[_]calibrate.Interval{};
     const share = if (calibration) |c| c.share else 0;
     const stats = try models.buildStats(arena, try observe.collect(arena, messages, intervals, share));
+    if (try joint.fit(arena, messages, intervals, share)) |fitted| models.applyJoint(stats, fitted);
     const residual = try models.residual(arena, messages, intervals, share, stats);
+    const cap_usd = if (models.blendedRate(stats)) |rate| 1 / rate else null;
+    const cap_multiplier = capMultiplier(cap_usd, price);
     return .{
         .id = try poolId(arena, key, login),
         .label = try format.poolLabel(arena, key.provider_id, key.pool, login),
@@ -106,7 +110,9 @@ fn buildPool(arena: Allocator, context: Context, pool: series.Pool) !types.Allow
         .models = try modelRows(arena, stats, if (price) |p| p.usd else null),
         .unattributed_share = if (residual) |r| r.unattributed else 0,
         .unattributed_text = try format.unattributedText(arena, if (residual) |r| r.unattributed else 0),
-        .summary_text = try format.summaryText(arena, price, pool.plan, if (models.baseline(stats)) |b| b.model_id else null, calibration),
+        .cap_usd_month = cap_usd,
+        .cap_multiplier = cap_multiplier,
+        .summary_text = try format.summaryText(arena, price, pool.plan, cap_multiplier, if (models.baseline(stats)) |b| b.model_id else null, calibration),
         .note = try format.poolNote(arena, .{
             .calibration = calibration,
             .price = price,
@@ -119,6 +125,13 @@ fn buildPool(arena: Allocator, context: Context, pool: series.Pool) !types.Allow
             .stats = stats,
         }),
     };
+}
+
+fn capMultiplier(cap_usd: ?f64, price: ?plans_mod.Price) ?f64 {
+    const usd = cap_usd orelse return null;
+    const plan = price orelse return null;
+    if (plan.usd <= 0) return null;
+    return usd / plan.usd;
 }
 
 fn countUnassigned(messages: []const route.PoolMessage) usize {
@@ -136,7 +149,11 @@ fn modelRows(arena: Allocator, stats: []const models.ModelStat, plan_usd: ?f64) 
         row.* = .{
             .provider_id = stat.provider_id,
             .model_id = stat.model_id,
-            .multiplier = if (stat.rate) |rate| if (plan_usd) |usd| usd * rate else null else null,
+            .multiplier = multiplierOf(stat.rate, plan_usd),
+            .cap_multiplier = capOf(multiplierOf(stat.rate, plan_usd)),
+            .cap_usd_month = capOf(stat.rate),
+            .range = format.rangeOf(stat),
+            .clean_multiplier = multiplierOf(stat.clean_rate orelse if (stat.low == null) stat.rate else null, plan_usd),
             .relative = relativeTo(stat.rate, base_rate),
             .samples = stat.samples,
             .confidence = format.confidenceOf(stat),
@@ -145,6 +162,19 @@ fn modelRows(arena: Allocator, stats: []const models.ModelStat, plan_usd: ?f64) 
         };
     }
     return rows;
+}
+
+fn multiplierOf(rate: ?f64, plan_usd: ?f64) ?f64 {
+    const value = rate orelse return null;
+    const usd = plan_usd orelse return null;
+    return usd * value;
+}
+
+/// The reciprocal of a positive value: a cap from a rate or a cap multiplier from a multiplier.
+fn capOf(value: ?f64) ?f64 {
+    const positive = value orelse return null;
+    if (positive <= 0) return null;
+    return 1 / positive;
 }
 
 fn relativeTo(rate: ?f64, base: ?f64) ?f64 {

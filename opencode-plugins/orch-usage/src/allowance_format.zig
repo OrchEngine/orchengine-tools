@@ -31,19 +31,34 @@ pub fn number(arena: Allocator, value: f64) ![]u8 {
     return arena.print("{d:.3}", .{value});
 }
 
-fn samplesText(arena: Allocator, samples: u32) ![]u8 {
-    return arena.print("{d} sample{s}", .{ samples, if (samples == 1) "" else "s" });
+/// List-price dollars per month: $420, $4.2k, $12k.
+pub fn usdCap(arena: Allocator, usd: f64) ![]u8 {
+    if (usd >= 10_000) return arena.print("${d:.0}k", .{usd / 1000});
+    if (usd >= 1000) return arena.print("${d:.1}k", .{usd / 1000});
+    if (usd >= 10) return arena.print("${d:.0}", .{usd});
+    return arena.print("${d:.1}", .{usd});
 }
 
-/// "×1.8 plan $/API $ (12 samples)", the percent-of-a-month rate when the plan has no price,
-/// or "not enough data yet".
+/// "≈42× list ($4.2k/mo cap) ±8%": how many list-price dollars one plan dollar buys, the
+/// monthly list-price cap and the uncertainty. Without a plan price only the cap is known;
+/// before any sample, "not enough data yet".
 pub fn modelValue(arena: Allocator, stat: models.ModelStat, plan_usd: ?f64) ![]u8 {
     const rate = stat.rate orelse return arena.dupe(u8, "not enough data yet");
-    const count = try samplesText(arena, stat.samples);
+    if (rate <= 0) return arena.dupe(u8, "not enough data yet");
+    const cap = try usdCap(arena, 1 / rate);
+    const range = if (rangeOf(stat)) |fraction| try arena.print(" ±{d:.0}%", .{fraction * 100}) else "";
     if (plan_usd) |usd| {
-        return arena.print("×{s} plan $/API $ ({s})", .{ try number(arena, usd * rate), count });
+        return arena.print("≈{s}× list ({s}/mo cap){s}", .{ try number(arena, 1 / (usd * rate)), cap, range });
     }
-    return arena.print("{s}% of a month per API $ ({s})", .{ try number(arena, rate * 100), count });
+    return arena.print("{s}/mo list-price cap{s}", .{ cap, range });
+}
+
+/// Half-width of the 68% interval over the rate when the joint fit produced one from at least
+/// two intervals (one cannot be resampled).
+pub fn rangeOf(stat: models.ModelStat) ?f64 {
+    const rate = stat.rate orelse return null;
+    if (stat.low == null or stat.high == null or rate <= 0 or stat.samples < 2) return null;
+    return stat.spread;
 }
 
 pub fn providerName(provider_id: []const u8) []const u8 {
@@ -97,6 +112,7 @@ pub fn summaryText(
     arena: Allocator,
     price: ?plans_mod.Price,
     plan: []const u8,
+    cap_multiplier: ?f64,
     baseline_model: ?[]const u8,
     calibration: ?calibrate.Calibration,
 ) ![]const u8 {
@@ -105,6 +121,7 @@ pub fn summaryText(
     if (plan.len > 0) try out.print("{c}{s} · ", .{ std.ascii.toUpper(plan[0]), plan[1..] });
     const cost = if (price) |known| try priceText(arena, known.usd) else "no plan price";
     try out.writeAll(cost);
+    if (cap_multiplier) |cap| try out.print(" · ≈{s}× list blended", .{try number(arena, cap)});
     if (baseline_model) |model| try out.print(" · baseline {s}", .{model});
     if (calibration) |c| try out.print(" · observed on the {s} window", .{windowName(c.observe)});
     return aw.toOwnedSlice();
@@ -199,4 +216,21 @@ fn writeChanges(out: *Writer, arena: Allocator, facts: NoteFacts) Writer.Error!v
         const to = number(arena, change.to * scale) catch return error.WriteFailed;
         try out.print(" {s} {s} from {s} to {s} lately.", .{ stat.model_id, if (change.up) "rose" else "fell", from, to });
     }
+}
+
+test "model values read as a cap multiplier with its range" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // $100 plan, 42x list: 1/42 plan dollar per API dollar, a rate of 1/4200 of a month.
+    const rate = 1.0 / 4200.0;
+    const stat: models.ModelStat = .{ .provider_id = "p", .model_id = "m", .rate = rate, .low = rate * 0.92, .high = rate * 1.08, .samples = 9, .spread = 0.08 };
+    try std.testing.expectEqualStrings("≈42× list ($4.2k/mo cap) ±8%", try modelValue(arena.allocator(), stat, 100));
+    try std.testing.expectEqualStrings("$4.2k/mo list-price cap ±8%", try modelValue(arena.allocator(), stat, null));
+    var single = stat;
+    single.samples = 1;
+    try std.testing.expectEqualStrings("≈42× list ($4.2k/mo cap)", try modelValue(arena.allocator(), single, 100));
+    try std.testing.expectEqualStrings("not enough data yet", try modelValue(arena.allocator(), .{ .provider_id = "p", .model_id = "m" }, 100));
+    try std.testing.expectEqualStrings("$420", try usdCap(arena.allocator(), 420.4));
+    try std.testing.expectEqualStrings("$12k", try usdCap(arena.allocator(), 12_300));
+    try std.testing.expectEqualStrings("$4.6", try usdCap(arena.allocator(), 4.6));
 }

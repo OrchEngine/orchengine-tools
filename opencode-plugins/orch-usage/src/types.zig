@@ -103,6 +103,9 @@ pub const Tokens = struct {
     reasoning: u64 = 0,
     cache_read: u64 = 0,
     cache_write: u64 = 0,
+    /// Part of `cache_write` written to Anthropic's 1-hour cache (billed at twice the input
+    /// rate instead of 1.25x); only the Claude Code logs report the split. 0 when unknown.
+    cache_write_1h: u64 = 0,
 };
 
 /// One assistant message from `opencode.db`.
@@ -133,6 +136,19 @@ pub const ModelMultiplier = struct {
     confidence: Confidence = .low,
     /// API-priced spend in the report range.
     api_usd: f64 = 0,
+    /// List-price dollars the plan buys per plan dollar for this model ("cap multiplier",
+    /// `1 / multiplier`); null until observed or without a plan price.
+    cap_multiplier: ?f64 = null,
+    /// List-price dollars of this model the plan allows per month (`plan_usd_month / multiplier`;
+    /// independent of the plan price); null until observed.
+    cap_usd_month: ?f64 = null,
+    /// Half-width of the 68% interval around `multiplier` as a fraction of it (0.08 is ±8%),
+    /// from bootstrapping the joint fit; null when the multiplier did not come from it.
+    range: ?f64 = null,
+    /// `multiplier` from intervals dominated by this model alone (no joint fit), to cross-check
+    /// the joint one; null without such intervals.
+    clean_multiplier: ?f64 = null,
+    /// Ready to show, e.g. "≈42× list ($4.2k/mo cap) ±8%".
     value_text: []const u8,
 };
 
@@ -148,7 +164,11 @@ pub const AllowancePool = struct {
     unattributed_share: f64 = 0,
     /// Ready to show, e.g. "12% of burn unattributed"; "" when none.
     unattributed_text: []const u8 = "",
-    /// Ready to show, e.g. "Plus · $20/mo · baseline gpt-5.5".
+    /// List-price dollars per plan dollar and per month for the pool's own mix of models (each
+    /// weighted by its API spend); null until some model has a multiplier.
+    cap_multiplier: ?f64 = null,
+    cap_usd_month: ?f64 = null,
+    /// Ready to show, e.g. "Plus · $20/mo · ≈14× list blended · baseline gpt-5.5".
     summary_text: []const u8 = "",
     note: []const u8 = "",
 };

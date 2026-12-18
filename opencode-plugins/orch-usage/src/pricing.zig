@@ -139,10 +139,20 @@ pub fn isFree(provider_id: []const u8, model_id: []const u8) bool {
     return endsWithIgnoreCase(model_id, "-free") or endsWithIgnoreCase(model_id, ":free");
 }
 
+/// Extra cost of cache writes that went to the 1-hour cache: Anthropic bills them at twice the
+/// input rate, while the list carries the 5-minute rate (1.25x). Zero without a 1h split or a
+/// cache write rate to correct.
+fn longCacheSurcharge(rates: Rates, tokens: types.Tokens) f64 {
+    const write_rate = rates.cache_write orelse return 0;
+    const input_rate = rates.input orelse return 0;
+    const extra_rate = @max(0, 2 * input_rate - write_rate);
+    return @as(f64, @floatFromInt(@min(tokens.cache_write_1h, tokens.cache_write))) * extra_rate;
+}
+
 fn costOf(rates: Rates, tokens: types.Tokens) f64 {
     const input_rate = rates.input orelse 0;
     const output_rate = rates.output orelse 0;
-    const total = @as(f64, @floatFromInt(tokens.input)) * input_rate +
+    const total = longCacheSurcharge(rates, tokens) + @as(f64, @floatFromInt(tokens.input)) * input_rate +
         @as(f64, @floatFromInt(tokens.output)) * output_rate +
         @as(f64, @floatFromInt(tokens.reasoning)) * (rates.reasoning orelse output_rate) +
         @as(f64, @floatFromInt(tokens.cache_read)) * (rates.cache_read orelse input_rate) +
@@ -414,6 +424,16 @@ test "known models are priced at their vendor list price" {
     try expectUsd(4.0, apiCostUsd(&table, "antigravity", "antigravity-claude-opus-5-5", million, 0));
     // A missing cache write rate costs as input (gemini-4-neon has none).
     try expectUsd(3.0, apiCostUsd(&table, "google", "gemini-4-neon", .{ .cache_write = 1_000_000 }, 0));
+}
+
+test "1h cache writes are billed at twice the input rate" {
+    const rates: Rates = .{ .input = 3, .output = 15, .cache_write = 3.75 };
+    try expectUsd(3.75, costOf(rates, .{ .cache_write = 1_000_000 }));
+    try expectUsd(6.0, costOf(rates, .{ .cache_write = 1_000_000, .cache_write_1h = 1_000_000 }));
+    try expectUsd(4.875, costOf(rates, .{ .cache_write = 1_000_000, .cache_write_1h = 500_000 }));
+    // The split never exceeds the writes, and a list without a write rate is left alone.
+    try expectUsd(6.0, costOf(rates, .{ .cache_write = 1_000_000, .cache_write_1h = 9_000_000 }));
+    try expectUsd(3.0, costOf(.{ .input = 3 }, .{ .cache_write = 1_000_000, .cache_write_1h = 1_000_000 }));
 }
 
 test "id fallbacks" {

@@ -14,11 +14,19 @@ pub const Interval = struct {
     from_ms: i64,
     to_ms: i64,
     delta: f64,
+    /// True when a reading bounding the interval carried decimals, so the provider reports
+    /// more than whole percents and `delta` is trustworthy to far better than half a point.
+    precise: bool = false,
 };
 
+/// One window's burn: `intervals` are the spans a model can be credited with (only where the
+/// percent fell, duplicates collapsed to the earliest), `tracked` are the spans the window was
+/// actually watched inside one reset epoch, idle ones (delta 0) included. Calibration compares
+/// windows over `tracked`, so a window that went quiet is not treated as unobserved.
 pub const WindowIntervals = struct {
     window: types.Window,
     intervals: []const Interval,
+    tracked: []const Interval,
 };
 
 pub const Calibration = struct {
@@ -44,6 +52,23 @@ pub fn windowRank(window: types.Window) ?u8 {
         .monthly => 4,
         .other => null,
     };
+}
+
+/// How long one reset epoch of the window lasts, and how far a measured gap between two resets
+/// may differ from it and still count as one epoch (calendar months vary by a few days).
+pub fn windowLengthMs(window: types.Window) ?i64 {
+    const hour_ms: i64 = 3_600_000;
+    return switch (window) {
+        .five_hour => 5 * hour_ms,
+        .daily => 24 * hour_ms,
+        .weekly => 7 * 24 * hour_ms,
+        .monthly => 30 * 24 * hour_ms + 10 * hour_ms,
+        .other => null,
+    };
+}
+
+pub fn lengthToleranceMs(window: types.Window) i64 {
+    return if (window == .monthly) 3 * 24 * 3_600_000 else 120_000;
 }
 
 /// Share of a monthly plan one whole window represents when nothing longer calibrates it.
@@ -92,7 +117,7 @@ fn commonBurn(a: []const Interval, b: []const Interval) Common {
 fn anchorOf(windows: []const WindowIntervals) ?WindowIntervals {
     var best: ?WindowIntervals = null;
     for (windows) |entry| {
-        if (totalDelta(entry.intervals) <= 0) continue;
+        if (totalDelta(entry.tracked) <= 0) continue;
         const rank = windowRank(entry.window) orelse continue;
         if (best == null or rank > windowRank(best.?.window).?) best = entry;
     }
@@ -112,7 +137,7 @@ pub fn calibrate(windows: []const WindowIntervals) ?Calibration {
     var found_window: ?WindowIntervals = null;
     for (windows) |entry| {
         if (entry.window == anchor.window or !shorter(entry, found_window)) continue;
-        const common = commonBurn(anchor.intervals, entry.intervals);
+        const common = commonBurn(anchor.tracked, entry.tracked);
         if (common.a_burn <= 0 or common.b_burn <= 0) continue;
         found_window = entry;
         found = .{
@@ -148,8 +173,8 @@ test "calibration compares windows only where both were tracked" {
     };
     const weekly = [_]Interval{.{ .from_ms = 2 * 3_600_000, .to_ms = 4 * 3_600_000, .delta = 8 }};
     const windows = [_]WindowIntervals{
-        .{ .window = .monthly, .intervals = &monthly },
-        .{ .window = .weekly, .intervals = &weekly },
+        .{ .window = .monthly, .intervals = &monthly, .tracked = &monthly },
+        .{ .window = .weekly, .intervals = &weekly, .tracked = &weekly },
     };
     const result = calibrate(&windows).?;
     try std.testing.expectEqual(types.Window.weekly, result.observe);
@@ -160,7 +185,7 @@ test "calibration compares windows only where both were tracked" {
 
 test "a lone weekly window anchors nominally and is estimated" {
     const weekly = [_]Interval{.{ .from_ms = 0, .to_ms = 10, .delta = 5 }};
-    const windows = [_]WindowIntervals{.{ .window = .weekly, .intervals = &weekly }};
+    const windows = [_]WindowIntervals{.{ .window = .weekly, .intervals = &weekly, .tracked = &weekly }};
     const result = calibrate(&windows).?;
     try std.testing.expect(result.estimated);
     try std.testing.expectApproxEqAbs(7.0 / 30.44, result.share, 1e-12);
