@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Regression tests for the zlint helper scripts. Hermetic: throwaway git
+# repositories and stub zig/bun binaries, no network and no real zlint build.
+set -euo pipefail
+
+src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+unset ZLINT_DIR ZLINT_SRC_DIR ZLINT_VERSION ZLINT_RELEASE_TAG
+
+fail() {
+    echo "zlint-scripts-test: $1" >&2
+    if [ -f "$tmp/log" ]; then
+        cat "$tmp/log" >&2
+    fi
+    exit 1
+}
+
+commit() {
+    git -C "$1" -c user.name=test -c user.email=test@example.invalid \
+        -c commit.gpgsign=false commit --quiet --allow-empty -m "$2"
+    git -C "$1" rev-parse HEAD
+}
+
+# Each script reads its neighbours, so run copies next to stubbed inputs.
+mkdir -p "$tmp/tools/zlint_rules" "$tmp/tools/tasks" "$tmp/path"
+cp "$src/zlint-src" "$src/zlint-rules-test" "$src/zlint-release" \
+    "$src/zlint-release.env" "$tmp/tools/"
+touch "$tmp/tools/zlint_rules/rule.zig"
+
+git init --quiet "$tmp/origin"
+pinned="$(commit "$tmp/origin" pinned)"
+commit "$tmp/origin" tip >/dev/null
+git clone --quiet "$tmp/origin" "$tmp/checkout"
+printf '%s\n' "$pinned" >"$tmp/tools/zlint.lock"
+
+zlint_src() {
+    ZLINT_SRC_DIR="$tmp/checkout" "$tmp/tools/zlint-src" >"$tmp/log" 2>&1
+}
+
+git -C "$tmp/checkout" remote set-url origin "$tmp/missing"
+zlint_src || fail "zlint-src needs the network although the pin is present"
+[ "$(git -C "$tmp/checkout" rev-parse HEAD)" = "$pinned" ] ||
+    fail "zlint-src did not check out the pin"
+[ "$(cat "$tmp/log")" = "$tmp/checkout" ] ||
+    fail "zlint-src printed more than the checkout path"
+
+reflog="$(git -C "$tmp/checkout" reflog | wc -l)"
+zlint_src || fail "zlint-src failed on a checkout already at the pin"
+[ "$(git -C "$tmp/checkout" reflog | wc -l)" -eq "$reflog" ] ||
+    fail "zlint-src checked out the pin again"
+
+added="$(commit "$tmp/origin" added)"
+printf '%s\n' "$added" >"$tmp/tools/zlint.lock"
+git -C "$tmp/checkout" remote set-url origin "$tmp/origin"
+zlint_src || fail "zlint-src did not fetch a missing pin"
+[ "$(git -C "$tmp/checkout" rev-parse HEAD)" = "$added" ] ||
+    fail "zlint-src did not check out the fetched pin"
+
+# A version manager shim: on PATH, but it cannot run.
+printf '#!/bin/sh\nexit 1\n' >"$tmp/path/bun"
+printf '#!/bin/sh\necho "$@" >>"%s"\n' "$tmp/zig.args" >"$tmp/path/zig"
+printf '#!/usr/bin/env bun\n' >"$tmp/tools/tasks/deprecations-check.ts"
+chmod +x "$tmp/path/bun" "$tmp/path/zig" "$tmp/tools/tasks/deprecations-check.ts"
+mkdir "$tmp/zlint"
+touch "$tmp/zlint/build.zig"
+
+PATH="$tmp/path:$PATH" ZLINT_DIR="$tmp/zlint" \
+    "$tmp/tools/zlint-rules-test" >"$tmp/log" 2>&1 ||
+    fail "zlint-rules-test aborts when bun cannot run"
+grep -q 'skipping tasks/deprecations-check.ts' "$tmp/log" ||
+    fail "zlint-rules-test did not report the skipped check"
+grep -q '^build test-custom-rules ' "$tmp/zig.args" ||
+    fail "zlint-rules-test did not run the rule tests"
+
+# Stop zlint-release at its first build; only the version matters here.
+printf '#!/bin/sh\necho "%s"\n' "$tmp/zlint" >"$tmp/tools/zlint-src"
+printf '#!/bin/sh\necho "$@" >"%s"\nexit 1\n' "$tmp/zig.args" >"$tmp/path/zig"
+
+release_version() {
+    rm -f "$tmp/zig.args"
+    PATH="$tmp/path:$PATH" "$tmp/tools/zlint-release" >"$tmp/log" 2>&1 || true
+    grep -o -- '-Dversion=[^ ]*' "$tmp/zig.args"
+}
+
+tag="$(
+    # shellcheck source=/dev/null
+    . "$src/zlint-release.env"
+    printf '%s\n' "$ZLINT_RELEASE_TAG"
+)"
+[ "$(release_version)" = "-Dversion=${tag#zlint-v}" ] ||
+    fail "zlint-release version does not follow the pinned tag $tag"
+[ "$(ZLINT_VERSION=1.2.3 release_version)" = "-Dversion=1.2.3" ] ||
+    fail "zlint-release ignores ZLINT_VERSION"
+
+echo "zlint-scripts-test: OK"

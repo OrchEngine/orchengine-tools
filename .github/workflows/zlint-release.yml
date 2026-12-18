@@ -31,6 +31,22 @@ jobs:
           path: .zlint
           fetch-depth: 0
 
+      - uses: oven-sh/setup-bun@v2
+
+      # Nothing is published unless the rules match this Zig and pass their tests.
+      - name: Check the deprecation table
+        run: zig/tasks/deprecations-check.ts
+
+      - name: Test OrchEngine rules
+        run: |
+          set -euo pipefail
+          args=()
+          for rule in "$PWD"/zig/zlint_rules/*.zig; do
+            args+=("-Dcustom_rules=$rule")
+          done
+          cd .zlint
+          zig build test-custom-rules "${args[@]}"
+
       - name: Build with OrchEngine rules
         run: |
           set -euo pipefail

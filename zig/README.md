@@ -129,7 +129,8 @@ to gate the projects it lints.
 deprecations. `tasks/deprecations-check.ts` re-reads the deprecation comments
 in the installed Zig's `lib/std` and fails on any declaration the table does
 not cover (or names that are no longer deprecated). `zlint-rules-test` runs it
-when `bun` is available, so a Zig bump surfaces the gap:
+when `bun` works, and the release workflow always does, so a Zig bump surfaces
+the gap:
 
 ```bash
 cd zig

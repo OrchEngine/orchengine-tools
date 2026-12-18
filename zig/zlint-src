@@ -17,8 +17,12 @@ if [ ! -d "$dir/.git" ]; then
     git clone --filter=blob:none https://github.com/OrchEngine/zlint.git "$dir"
 fi
 
-git -C "$dir" fetch --quiet origin
-if ! git -C "$dir" checkout --quiet --detach "$sha"; then
+# Stay offline when the pin is already present.
+if ! git -C "$dir" cat-file -e "$sha^{commit}" 2>/dev/null; then
+    git -C "$dir" fetch --quiet origin
+fi
+if [ "$(git -C "$dir" rev-parse HEAD)" != "$sha" ] &&
+    ! git -C "$dir" checkout --quiet --detach "$sha"; then
     echo "zlint-src: cannot check out $sha in $dir" >&2
     echo "remove it or set ZLINT_SRC_DIR" >&2
     exit 1

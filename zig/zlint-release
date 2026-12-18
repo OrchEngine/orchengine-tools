@@ -3,7 +3,9 @@
 set -euo pipefail
 
 src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-version="${ZLINT_VERSION:-0.10.0-orche.1}"
+# shellcheck source=/dev/null
+. "$src/zlint-release.env"
+version="${ZLINT_VERSION:-${ZLINT_RELEASE_TAG#zlint-v}}"
 out="$src/out/release"
 
 case "$(uname -s)-$(uname -m)" in

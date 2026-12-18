@@ -21,7 +21,8 @@ for rule in "$src"/zlint_rules/*.zig; do
 done
 
 # The rule table must match the installed Zig's deprecation comments.
-if command -v bun >/dev/null 2>&1; then
+# A version manager shim can be on PATH without being able to run bun.
+if bun --version >/dev/null 2>&1; then
     "$src/tasks/deprecations-check.ts"
 else
     echo "zlint-rules-test: bun not found; skipping tasks/deprecations-check.ts" >&2
