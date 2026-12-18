@@ -40,9 +40,9 @@
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
-const types = @import("types.zig");
 const http = @import("http_json.zig");
 const rows_mod = @import("rows.zig");
+const types = @import("types.zig");
 
 pub const provider_id = "anthropic";
 pub const provider_name = "Claude";
@@ -200,6 +200,7 @@ fn subscriptionLabel(arena: Allocator, subscription: ?[]const u8) Allocator.Erro
 
 /// Check one login.
 pub fn fetchLogin(arena: Allocator, client: *std.http.Client, login: Login, now_ms: i64) Allocator.Error!rows_mod.Outcome {
+    // SAFETY: every branch below either assigns `token` or returns before it is read.
     var token: Token = undefined;
     var expired_text: []const u8 = http.login_expired_text;
     if (login.file_path) |path| {

@@ -124,6 +124,7 @@ const Scratch = [max_model_len + 16]u8;
 /// normally `Message.time_ms`) selects time-dependent rates such as DeepSeek's
 /// peak hours.
 pub fn apiCostUsd(table: *const PriceTable, provider_id: []const u8, model_id: []const u8, tokens: types.Tokens, at_ms: i64) ?f64 {
+    // SAFETY: normalizeModel writes the bytes it returns before they are read.
     var buf: Scratch = undefined;
     const model = splitModel(model_id);
     const normalized = normalizeModel(&buf, claudeAliasTarget(provider_id, model.name)) orelse return null;
@@ -251,8 +252,11 @@ fn normalizeProvider(raw: ?[]const u8, buf: *[64]u8) ?[]const u8 {
 }
 
 fn resolveRates(table: *const PriceTable, provider_id: []const u8, hint: ?[]const u8, model: []const u8) ?Rates {
+    // SAFETY: each buffer is only read through the slice its writer returns.
     var source_buf: [64]u8 = undefined;
+    // SAFETY: as above.
     var hint_buf: [64]u8 = undefined;
+    // SAFETY: as above.
     var scratch: Scratch = undefined;
 
     if (normalizeProvider(provider_id, &source_buf)) |provider| {

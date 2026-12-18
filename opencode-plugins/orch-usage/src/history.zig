@@ -16,8 +16,8 @@ const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const Io = std.Io;
-const types = @import("types.zig");
 const sqlite = @import("sqlite.zig");
+const types = @import("types.zig");
 
 pub const schema_version: i64 = 1;
 

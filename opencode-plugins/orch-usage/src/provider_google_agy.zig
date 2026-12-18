@@ -33,9 +33,9 @@
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
-const types = @import("types.zig");
 const http = @import("http_json.zig");
 const rows_mod = @import("rows.zig");
+const types = @import("types.zig");
 
 pub const provider_id = "google-agy";
 pub const provider_name = "Google AGY";

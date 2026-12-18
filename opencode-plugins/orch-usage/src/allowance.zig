@@ -28,20 +28,21 @@ pub fn estimate(
     arena: Allocator,
     readings: []const types.Reading,
     messages: []const types.Message,
+    table: *const pricing.PriceTable,
     plans: Plans,
     now_ms: i64,
     only: ?[]const u8,
 ) !types.AllowanceReport {
     const priced = try arena.alloc(PricedMessage, messages.len);
-    for (messages, priced) |message, *slot| slot.* = priceMessage(message);
+    for (messages, priced) |message, *slot| slot.* = priceMessage(table, message);
     return estimateCore(arena, readings, priced, plans, now_ms, only);
 }
 
-/// INTEGRATION: the only place that touches `pricing.zig`; see the report for the exact edits.
-fn priceMessage(message: types.Message) PricedMessage {
+/// The only place that touches `pricing.zig`.
+fn priceMessage(table: *const pricing.PriceTable, message: types.Message) PricedMessage {
     return .{
         .message = message,
-        .api_usd = pricing.apiCostUsd(message.provider_id, message.model_id, message.tokens),
+        .api_usd = pricing.apiCostUsd(table, message.provider_id, message.model_id, message.tokens, message.time_ms),
         .free = pricing.isFree(message.provider_id, message.model_id),
     };
 }
