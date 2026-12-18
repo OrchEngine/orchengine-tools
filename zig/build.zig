@@ -111,6 +111,10 @@ pub fn build(b: *std.Build) void {
         .root_module = test_mod,
     });
     const run_tests = b.addRunArtifact(tests);
+    // The import guard in unit_tests.zig reads src/, which the Run step cache does
+    // not track, so a cached result could hide a newly added, unimported file.
+    run_tests.setCwd(b.path("."));
+    run_tests.has_side_effects = true;
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_tests.step);
 }
