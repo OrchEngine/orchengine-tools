@@ -52,8 +52,9 @@ pub const Plans = struct {
     fn planPrice(self: Plans, key: Key) ?f64 {
         if (key.plan.len == 0) return null;
         var buffer: [128]u8 = undefined;
-        const name = std.fmt.bufPrint(&buffer, "{s}/{s}", .{ key.provider_id, key.plan }) catch return null;
-        return valid(self.plans.get(name));
+        var writer: Io.Writer = .fixed(&buffer);
+        writer.print("{s}/{s}", .{ key.provider_id, key.plan }) catch return null;
+        return valid(self.plans.get(writer.buffered()));
     }
 };
 
