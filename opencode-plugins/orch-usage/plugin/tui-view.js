@@ -126,6 +126,8 @@ export function reviewOptions(report) {
     footer: totals.list_text,
     category: "At a glance",
   });
+  if (totals.tokens_text) options.push({ title: totals.tokens_text, value: "tokens", description: "tokens", category: "At a glance" });
+  if (report.categories_text) options.push({ title: report.categories_text, value: "categories", description: "share of list value", category: "At a glance" });
   for (const session of report.sessions.filter((one) => one.list_usd > 0).slice(0, TOP_SESSIONS)) {
     options.push({
       title: session.title,

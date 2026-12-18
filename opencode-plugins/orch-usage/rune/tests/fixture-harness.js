@@ -291,6 +291,8 @@ async function main() {
         assert(text.includes("Plus Weekly") && text.includes("18% left ⚠") && text.includes("resets Dec 19, 15:04"), "quota lines");
         assert(text.includes("3 sessions (+1 subagents) · $12.50"), "at a glance");
         assert(text.includes("Active 1.5h · inactive 1h"), text);
+        assert(text.includes("13.04M input · 3075K output · 454.8M cache read"), "token split");
+        assert(text.includes("Understanding 66% · Writing 2% · Fix+verify 2% · Planning 12% · Other 18%"), "category split");
         assert(text.includes("Refactor the parser") && text.includes("$9.10") && text.includes("1.1h · 3 redundant reads"), "top sessions");
         assert(text.includes("Fix CI") && text.includes("0.4h · useful"), "outcome on a session");
         assert(!text.includes("Free chat"), "sessions without value are not top sessions");

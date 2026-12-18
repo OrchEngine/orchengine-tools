@@ -57,6 +57,8 @@ test("review options draw the server's texts: quota, at a glance, top sessions, 
     footer: "$12.50",
     category: "At a glance",
   });
+  assert.equal(by("tokens")?.title, "13.04M input · 3075K output · 454.8M cache read");
+  assert.equal(by("categories")?.title, "Understanding 66% · Writing 2% · Fix+verify 2% · Planning 12% · Other 18%");
   assert.equal(by("session:ses_a")?.description, "1.1h · 3 redundant reads");
   assert.equal(by("session:ses_b")?.footer, "$3.40 · useful");
   assert.equal(by("session:ses_free"), undefined, "sessions without value are not top sessions");

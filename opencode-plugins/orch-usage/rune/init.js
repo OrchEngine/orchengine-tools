@@ -27,7 +27,8 @@ const ui = require("@opencode/ui");
  * @typedef {{ session_id: string, title: string, is_subagent: boolean, list_usd: number, active_text: string,
  *   list_text: string, flags: string[], outcome?: string | null }} ReviewSession
  * @typedef {{ version: number, day: string, timezone: string, generated_at_ms: number, quota: ReviewQuotaLine[],
- *   totals: { sessions: number, subagent_sessions: number, active_text: string, idle_text: string, list_text: string },
+ *   totals: { sessions: number, subagent_sessions: number, active_text: string, idle_text: string, list_text: string, tokens_text: string, rates_text: string },
+ *   categories_text: string,
  *   sessions: ReviewSession[], models: Array<{ key: string, list_text: string }>,
  *   label_summary: Array<{ outcome: string, sessions: number, list_text: string }>, unlabeled_sessions: number,
  *   experiments: string[] }} ReviewReport
@@ -465,7 +466,10 @@ module.exports = plugin.defineWindow((ctx) => {
             ui.text("At a glance", { size: 13, weight: "semibold" }),
             ui.text(t.sessions + " sessions" + (t.subagent_sessions > 0 ? " (+" + t.subagent_sessions + " subagents)" : "") + " · " + t.list_text, { size: 12 }),
             ui.text("Active " + t.active_text + " · inactive " + t.idle_text, weak),
-        ]));
+        ].concat(
+            t.tokens_text ? [ui.text(t.tokens_text, weak)] : [],
+            report.categories_text ? [ui.text(report.categories_text, weak)] : [],
+        )));
         const top = report.sessions.filter((x) => x.list_usd > 0).slice(0, TOP_SESSIONS);
         if (top.length) {
             const group = [ui.text("Top sessions", { size: 13, weight: "semibold" })];

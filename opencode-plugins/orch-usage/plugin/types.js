@@ -154,7 +154,8 @@
  * @property {string} timezone
  * @property {number} generated_at_ms
  * @property {ReviewQuotaLine[]} quota
- * @property {{ sessions: number, subagent_sessions: number, active_text: string, idle_text: string, list_text: string }} totals
+ * @property {{ sessions: number, subagent_sessions: number, active_text: string, idle_text: string, list_text: string, tokens_text: string, rates_text: string }} totals
+ * @property {string} categories_text Activity split of list value; "" when nothing was attributed.
  * @property {ReviewSession[]} sessions
  * @property {ReviewModel[]} models
  * @property {ReviewLabelSummary[]} label_summary
