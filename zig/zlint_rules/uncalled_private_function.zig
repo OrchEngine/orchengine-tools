@@ -3,11 +3,17 @@
 //! Reports private, container-level free functions with no semantic
 //! references. Test references count as uses. Off by default.
 //!
-//! zlint does not resolve member calls, so a root-scope function that is
-//! reached as `x.name(...)` (a method of a file-as-struct such as
-//! `self.add(1)`) would look unused. A function is therefore skipped when the
-//! file contains any member access `.name`, or an enum literal `.name`, with
-//! the same identifier. Truly unused functions are still reported.
+//! zlint does not resolve member calls, so a root-scope function of a
+//! file-as-struct that is reached as `self.add(1)`, `Self.add()` or a decl
+//! literal `.init()` would look unused. When the root container behaves like a
+//! type, that is, it has top-level fields or a root-level `const X = @This();`
+//! alias, a function is skipped if the file contains a member access `.name` or
+//! an enum literal `.name` with the same identifier. Plain files of free
+//! functions keep the strict check, so `x.open()` there does not hide an unused
+//! `fn open()`. Truly unused functions are still reported.
+//!
+//! Limitation: string reflection such as `@field(self, "name")` or
+//! `@hasDecl(@This(), "name")` is not seen.
 
 const std = @import("std");
 const mem = std.mem;
@@ -49,7 +55,7 @@ pub fn runOnSymbol(self: *const UncalledPrivateFunction, symbol: Symbol.Id, ctx:
 
     // Root-scope functions of a file-as-struct are methods called through a
     // member access, which is not a resolved reference.
-    if (hasMemberAccess(ctx, name)) return;
+    if (isFileAsStruct(ctx) and hasMemberAccess(ctx, name)) return;
 
     const token = symbols.items(.token)[s].unwrap() orelse return;
     ctx.report(ctx.diagnosticf(
@@ -57,6 +63,32 @@ pub fn runOnSymbol(self: *const UncalledPrivateFunction, symbol: Symbol.Id, ctx:
         .{name},
         .{ctx.spanT(token.int())},
     ));
+}
+
+/// Whether the root container behaves like a type: it has top-level fields or
+/// a root-level `const X = @This();` alias.
+fn isFileAsStruct(ctx: *LinterContext) bool {
+    const ast = ctx.ast();
+    for (ast.rootDecls()) |decl| {
+        switch (ast.nodeTag(decl)) {
+            .container_field_init, .container_field_align, .container_field => return true,
+            .simple_var_decl, .global_var_decl => {
+                const init_node = ast.fullVarDecl(decl).?.ast.init_node.unwrap() orelse continue;
+                if (isThisCall(ctx, init_node)) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn isThisCall(ctx: *LinterContext, node: Ast.Node.Index) bool {
+    const ast = ctx.ast();
+    switch (ast.nodeTag(node)) {
+        .builtin_call_two, .builtin_call_two_comma => {},
+        else => return false,
+    }
+    return mem.eql(u8, ctx.semantic.tokenSlice(ast.nodeMainToken(node)), "@This");
 }
 
 /// Whether the file has `x.name` or an enum literal `.name` anywhere.
@@ -103,11 +135,31 @@ test UncalledPrivateFunction {
         \\pub fn api() void {}
         \\
         ,
-        // Method called through an inferred-type enum literal.
+        // Decl literal in a file-as-struct.
+        \\count: u32,
         \\const Counter = @This();
-        \\pub fn bump() void { call(.add); }
+        \\pub fn make() Counter { const c: Counter = .init(); return c; }
+        \\fn init() Counter { return .{ .count = 0 }; }
+        \\
+        ,
+        // `Self.add()` without `self`.
+        \\count: u32,
+        \\const Self = @This();
+        \\pub fn run() void { Self.add(); }
         \\fn add() void {}
-        \\fn call(_: anytype) void {}
+        \\
+        ,
+        // `@This().add()` without `self`.
+        \\count: u32,
+        \\const Self = @This();
+        \\pub fn run() void { @This().add(); }
+        \\fn add() void {}
+        \\
+        ,
+        // `@This()` alias without fields.
+        \\const Self = @This();
+        \\pub fn run() void { Self.add(); }
+        \\fn add() void {}
         \\
         ,
     };
@@ -131,6 +183,15 @@ test UncalledPrivateFunction {
             \\pub fn bump(self: *Counter) void { self.add(1); }
             \\fn add(self: *Counter, n: u32) void { self.count += n; }
             \\fn orphan(self: *Counter) void { self.count = 0; }
+            \\
+            ,
+            .count = 1,
+        },
+        .{
+            // Plain non-struct file: `x.open()` does not hide an unused fn.
+            .source =
+            \\fn open() void {}
+            \\pub fn f(x: anytype) void { x.open(); }
             \\
             ,
             .count = 1,
