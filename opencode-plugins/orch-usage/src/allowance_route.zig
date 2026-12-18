@@ -45,7 +45,13 @@ pub const Scope = struct {
 };
 
 const antigravity_pools = [_][]const u8{ "gemini", "claude_gpt" };
-const anthropic_pools = [_][]const u8{"weekly_fable"};
+const anthropic_pools = [_][]const u8{ "weekly_fable", "weekly_opus", "weekly_sonnet" };
+/// Model families Anthropic limits separately: the family name is also the pool's `weekly_` suffix.
+const anthropic_families = [_]struct { family: []const u8, pool: []const u8 }{
+    .{ .family = "fable", .pool = "weekly_fable" },
+    .{ .family = "opus", .pool = "weekly_opus" },
+    .{ .family = "sonnet", .pool = "weekly_sonnet" },
+};
 
 const antigravity_providers = [_][]const u8{ "antigravity", "antigravity-acp", "opencode-agy-auth", "google-agy" };
 const anthropic_providers = [_][]const u8{ "anthropic", "claude-agent", "claude-code" };
@@ -60,8 +66,8 @@ fn isOneOf(provider_id: []const u8, names: []const []const u8) bool {
 
 /// The subscription pool a message burns from, by its provider and model. `claude-agent` and
 /// `claude-code` are the Claude subscription (models `opus`, `sonnet`, `haiku`, `fable`), so they
-/// burn the Anthropic quota; `antigravity-acp` is Antigravity. A Fable model additionally burns
-/// the Fable-only pool, named here; the general pool sees every message of the provider.
+/// burn the Anthropic quota; `antigravity-acp` is Antigravity. A Fable, Opus or Sonnet model additionally burns
+/// its family's weekly pool, named here; the general pool sees every message of the provider.
 pub fn poolOfModel(provider_id: []const u8, model_id: []const u8) Route {
     if (isOneOf(provider_id, &antigravity_providers)) {
         const pool = if (mem.startsWith(u8, model_id, "gemini")) "gemini" else "claude_gpt";
@@ -70,10 +76,18 @@ pub fn poolOfModel(provider_id: []const u8, model_id: []const u8) Route {
     if (eql(provider_id, "github-copilot")) return .{ .provider_id = "copilot", .pool = "" };
     if (isOneOf(provider_id, &openai_providers)) return .{ .provider_id = "openai", .pool = "" };
     if (isOneOf(provider_id, &anthropic_providers)) {
-        const pool = if (mem.find(u8, model_id, "fable") != null) "weekly_fable" else "";
-        return .{ .provider_id = "anthropic", .pool = pool };
+        return .{ .provider_id = "anthropic", .pool = anthropicPool(model_id) };
     }
     return .{ .provider_id = provider_id, .pool = "" };
+}
+
+/// The per-family weekly pool of a Claude model (real ids and the `claude-agent` aliases alike);
+/// "" for a family without its own limit, such as Haiku.
+fn anthropicPool(model_id: []const u8) []const u8 {
+    for (anthropic_families) |entry| {
+        if (mem.find(u8, model_id, entry.family) != null) return entry.pool;
+    }
+    return "";
 }
 
 fn eql(a: []const u8, b: []const u8) bool {
@@ -165,7 +179,7 @@ test "antigravity models route by pool and unknown providers pass through" {
 test "Claude and Antigravity client providers route to their quota providers" {
     const sonnet = poolOfModel("claude-agent", "sonnet");
     try std.testing.expectEqualStrings("anthropic", sonnet.provider_id);
-    try std.testing.expectEqualStrings("", sonnet.pool);
+    try std.testing.expectEqualStrings("weekly_sonnet", sonnet.pool);
     try std.testing.expectEqualStrings("anthropic", poolOfModel("claude-code", "opus").provider_id);
     try std.testing.expectEqualStrings("anthropic", poolOfModel("claude-agent", "haiku").provider_id);
     // The bare alias and the full id both reach the Fable-only pool.
@@ -176,4 +190,33 @@ test "Claude and Antigravity client providers route to their quota providers" {
     try std.testing.expectEqualStrings("gemini", acp.pool);
     try std.testing.expectEqualStrings("claude_gpt", poolOfModel("antigravity-acp", "claude-sonnet-5-5").pool);
     try std.testing.expectEqualStrings("openrouter", poolOfModel("openrouter", "x:free").provider_id);
+}
+
+test "Opus, Sonnet and Fable models route to their weekly pool, Haiku to none" {
+    try std.testing.expectEqualStrings("weekly_opus", poolOfModel("anthropic", "claude-opus-5-5").pool);
+    try std.testing.expectEqualStrings("weekly_opus", poolOfModel("claude-agent", "opus").pool);
+    try std.testing.expectEqualStrings("weekly_sonnet", poolOfModel("claude-code", "claude-sonnet-5-5").pool);
+    try std.testing.expectEqualStrings("weekly_sonnet", poolOfModel("claude-agent", "sonnet").pool);
+    try std.testing.expectEqualStrings("weekly_fable", poolOfModel("claude-agent", "fable").pool);
+    try std.testing.expectEqualStrings("", poolOfModel("claude-agent", "haiku").pool);
+    try std.testing.expectEqualStrings("", poolOfModel("anthropic", "claude-haiku-5-5").pool);
+}
+
+fn scopeFor(pool: []const u8) Scope {
+    return .{ .provider_id = "anthropic", .pool = pool, .credential_id = null, .accounts_in_provider = 1 };
+}
+
+fn anthropicMessage(model: []const u8) PricedMessage {
+    return .{ .message = .{ .id = "m", .session_id = "s", .time_ms = 0, .provider_id = "claude-agent", .model_id = model } };
+}
+
+test "a Claude model burns the general pool and its own weekly pool only" {
+    const opus = anthropicMessage("opus");
+    try std.testing.expectEqual(Relation.own, relation(scopeFor(""), opus));
+    try std.testing.expectEqual(Relation.own, relation(scopeFor("weekly_opus"), opus));
+    try std.testing.expectEqual(Relation.skip, relation(scopeFor("weekly_sonnet"), opus));
+    try std.testing.expectEqual(Relation.skip, relation(scopeFor("weekly_fable"), opus));
+    const haiku = anthropicMessage("haiku");
+    try std.testing.expectEqual(Relation.own, relation(scopeFor(""), haiku));
+    try std.testing.expectEqual(Relation.skip, relation(scopeFor("weekly_opus"), haiku));
 }
