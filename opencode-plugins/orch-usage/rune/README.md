@@ -11,7 +11,8 @@ plugin's RPC `orchengine.usage` returns and computes nothing:
   `unattributed_text` when non-empty.
 - **Review view** (`/review-panel`, or the *Review* tab, in the panel and the usage window): a
   Today / Yesterday / 7 days picker over `review` RPC answers: quota lines, "at a glance"
-  totals, top sessions, models, outcomes and experiments, all as the server's `*_text` fields.
+  totals, top sessions, models, outcomes and experiments, all as the server's `*_text` fields,
+  with the report's `notes` (for example an unreadable labels file) shown first.
 - **Composer pill**: the lowest row's `value_text` (the session provider's when the host says
   which), with a warning tone under 25% and danger under 10%.
 - **Model picker meter**: `Models.SetGoUsage` from the `opencode-go` rows, when all three windows exist.

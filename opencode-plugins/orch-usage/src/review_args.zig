@@ -10,6 +10,7 @@ pub const Args = struct {
     positional: []const []const u8 = &.{},
     day: ?[]const u8 = null,
     days: ?[]const u8 = null,
+    week: ?[]const u8 = null,
     out: ?[]const u8 = null,
     db: ?[]const u8 = null,
     note: ?[]const u8 = null,
@@ -37,6 +38,7 @@ const ValueFlag = struct { name: []const u8, field: []const u8 };
 const value_flags = [_]ValueFlag{
     .{ .name = "day", .field = "day" },
     .{ .name = "days", .field = "days" },
+    .{ .name = "week", .field = "week" },
     .{ .name = "out", .field = "out" },
     .{ .name = "db", .field = "db" },
     .{ .name = "note", .field = "note" },

@@ -24,7 +24,8 @@ LOG="$STATE_DIR/logs/$DATE.log"
   if [ "$(date -d "$DATE" +%u)" = "7" ]; then
     WEEK="$(date -d "$DATE" +%G-W%V)"
     echo "generating weekly $WEEK"
-    "$ORCH_USAGE" review report --days 7 --out "$STATE_DIR/weekly/$WEEK.md" >/dev/null
+    # The ISO week named by $WEEK: Monday to Sunday, the week $DATE (a Sunday) ends.
+    "$ORCH_USAGE" review report --week "$DATE" --out "$STATE_DIR/weekly/$WEEK.md" >/dev/null
     ln -sfn "$STATE_DIR/weekly/$WEEK.md" "$STATE_DIR/latest-week.md"
   fi
 

@@ -41,8 +41,8 @@ any terminal  ------------------------------------------>  orch-usage (Zig)  <- 
 | `orch-usage allowance [--json] [--provider ID] [--days N]` | `types.AllowanceReport` |
 | `orch-usage integrations [--json]` | `{"integration_ids":[...]}`: the OpenCode logins the providers use; the server plugin resolves only these |
 | `orch-usage import-history [PATH]` | imports the PR #145 `allowance-history.jsonl` |
-| `orch-usage review [report] [--day today\|yesterday\|YYYY-MM-DD \| --days N] [--json] [--text] [--out FILE] [--no-save] [--no-quota] [--db PATH]` | Markdown report; `--json` is `review_types.ReviewReport`, `--text` a compact summary |
-| `orch-usage review week` | `report --days 7` |
+| `orch-usage review [report] [--day today\|yesterday\|YYYY-MM-DD \| --days N \| --week DAY] [--json] [--text] [--out FILE] [--no-save] [--no-quota] [--db PATH]` | Markdown report; `--json` is `review_types.ReviewReport`, `--text` a compact summary |
+| `orch-usage review week` | `report --days 7` (the last seven days up to now) |
 | `orch-usage review labels list \| set ID useful\|rework\|abandoned\|explore [--note T] [--task T] \| remove ID` | outcome labels |
 | `orch-usage review done add TEXT... [--session ID] [--tag T] \| list [--days N]` | done items |
 | `orch-usage review history list \| show KEY \| compare [CURRENT [PREVIOUS]]` | saved report snapshots |
@@ -85,7 +85,22 @@ sessions, model mix, leaks, outcome labels, done, experiments, appendix).
   `version: 1`). New snapshots in `history/<key>.json` are
   `{"version":2,"key":...,"report":<ReviewReport>}`; version 1 snapshots written
   by the TypeScript review still list and compare (not `history show`).
-- `systemd/` has the daily timer and `daily-report.sh` (not installed by the build).
+- `--week DAY` is the ISO week (Monday to Sunday, local days, so a daylight-saving week is
+  still seven calendar days) containing `DAY`, labelled `week YYYY-Www` like `date +%G-W%V`; a week
+  that has not ended stops at now.
+- `systemd/` has the daily timer and `daily-report.sh` (not installed by the build). It runs at
+  00:10 for yesterday; when yesterday was a Sunday it also writes `weekly/<YYYY-Www>.md` with
+  `--week <that Sunday>`, the full Monday-to-Sunday week the file name says.
+- Quota lines name the login (`QuotaLine.account`: the account name, `Plus 2` when two logins share
+  a name, `login 2` without one; never an id) when the provider has more than one login.
+- **Only a missing state file is empty.** A `labels.json` or `done.json` that cannot be read, is not
+  valid, or has another `version` is a problem, not "no labels": the writers (`labels set|remove`,
+  `done add`) refuse with an error naming the file and leave it byte-for-byte unchanged; the readers
+  (reports, `labels list`, `done list`) carry on without those items and show a note
+  (`ReviewReport.notes`, drawn by the Markdown, `--text` and both UIs). Writers hold an exclusive
+  `flock` on `<file>.lock` for their whole read-modify-write, so two processes never lose each
+  other's update (the lock dies with the process; the empty `.lock` file stays).
+- The "Weekly Go allowance is low" experiment looks at the `opencode-go` quota lines only.
 
 ## Providers (phase 1)
 

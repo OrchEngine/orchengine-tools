@@ -31,7 +31,7 @@ pub const usage =
     \\usage: orch-usage review [command] [options]
     \\
     \\commands:
-    \\  report [--day today|yesterday|YYYY-MM-DD | --days N]   (default command)
+    \\  report [--day today|yesterday|YYYY-MM-DD | --days N | --week DAY]   (default command)
     \\  week                                       same as report --days 7
     \\  labels list | set <session-id> useful|rework|abandoned|explore [--note TEXT] [--task TYPE]
     \\         | remove <session-id>
@@ -40,6 +40,7 @@ pub const usage =
     \\  doctor
     \\
     \\options:
+    \\  --week DAY    the ISO week (Monday to Sunday) containing DAY, as for `report`
     \\  --db PATH     OpenCode database (default: the OpenCode data directory)
     \\  --json        structured JSON (the ReviewReport) instead of Markdown
     \\  --text        compact plain-text summary
@@ -69,6 +70,7 @@ fn describe(err: anyerror) []const u8 {
         error.InvalidDay => "--day must be today, yesterday or YYYY-MM-DD",
         error.InvalidDays => "--days must be an integer from 1 to 366",
         error.DayAndDays => "use either --day or --days, not both",
+        error.WeekAndRange => "--week cannot be combined with --day or --days",
         error.DaysNotInteger => "--days must be an integer",
         error.UnknownFlag => "unknown option; run `orch-usage review --help`",
         error.MissingFlagValue => "an option is missing its value",
@@ -112,6 +114,10 @@ pub fn dbPath(ctx: Context, args: review_args.Args) ![]const u8 {
 fn rangeFor(ctx: Context, args: review_args.Args, days_override: ?[]const u8) !review_time.Range {
     const days_text = days_override orelse args.days;
     if (days_text != null and args.day != null) return error.DayAndDays;
+    if (args.week) |day| {
+        if (days_text != null or args.day != null) return error.WeekAndRange;
+        return review_time.isoWeekRange(ctx.arena, day, ctx.now_ms);
+    }
     if (days_text) |text| {
         const days = std.fmt.parseInt(i64, text, 10) catch return error.DaysNotInteger;
         return review_time.lastDaysRange(ctx.arena, days, ctx.now_ms);

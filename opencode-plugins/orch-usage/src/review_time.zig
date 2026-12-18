@@ -95,6 +95,20 @@ pub fn lastDaysRange(arena: Allocator, days: i64, now_ms: i64) Error!Range {
     return .{ .from = start, .to = @min(end, now_ms + 1), .label = label };
 }
 
+/// The ISO week (Monday to Sunday, local days) containing `day` (`today`,
+/// `yesterday` or `YYYY-MM-DD`), labelled like `date +%G-W%V` (`week 2026-W13`).
+/// A week that has not ended stops at `now_ms`. Days are added to the calendar
+/// date, so a week with a daylight-saving change is still seven local days.
+pub fn isoWeekRange(arena: Allocator, day: []const u8, now_ms: i64) Error!Range {
+    const start = (try localDayRange(arena, day, now_ms)).from;
+    const days_since_monday: i32 = @intCast(@mod(localTm(start).tm_wday + 6, 7));
+    const monday = addLocalDays(start, -days_since_monday);
+    // The ISO year and week number are those of the week's Thursday.
+    const thursday = localTm(addLocalDays(monday, 3));
+    const label = try arena.print("week {d:0>4}-W{d:0>2}", .{ unsigned(thursday.tm_year + 1900), unsigned(@divFloor(thursday.tm_yday, 7) + 1) });
+    return .{ .from = monday, .to = @min(addLocalDays(monday, 7), now_ms + 1), .label = label };
+}
+
 /// IANA zone name: `TZ` (without a leading `:`), else the `/etc/localtime`
 /// symlink target below `zoneinfo/`, else the libc abbreviation.
 pub fn timezoneName(arena: Allocator, env: *const std.process.Environ.Map, now_ms: i64) Allocator.Error![]const u8 {
@@ -251,4 +265,39 @@ test "zone name comes from TZ" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     try std.testing.expectEqualStrings("America/Sao_Paulo", try timezoneName(arena_state.allocator(), &env, 0));
+}
+
+fn isoWeekTest() !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const now = try parseDay("2026-06-01");
+
+    // 2026-03-29 is a Sunday and the day Central Europe moves its clocks forward.
+    const dst = try isoWeekRange(arena, "2026-03-29", now);
+    try std.testing.expectEqualStrings("week 2026-W13", dst.label);
+    try std.testing.expectEqualStrings("2026-03-23", try localDayKey(arena, dst.from));
+    try std.testing.expectEqual(dst.from, startOfLocalDay(dst.from));
+    try std.testing.expectEqualStrings("2026-03-29", try localDayKey(arena, dst.to - 1));
+    try std.testing.expectEqualStrings("2026-03-30", try localDayKey(arena, dst.to));
+    try std.testing.expectEqual(dst.to, startOfLocalDay(dst.to));
+    try std.testing.expectEqual(@as(i64, 7 * ms_per_day - ms_per_hour), dst.to - dst.from);
+
+    // Any day of the week gives the same week; Monday itself is the first day.
+    const monday = try isoWeekRange(arena, "2026-03-23", now);
+    try std.testing.expectEqual(dst.from, monday.from);
+    try std.testing.expectEqual(dst.to, monday.to);
+
+    // The ISO year follows the week's Thursday.
+    try std.testing.expectEqualStrings("week 2026-W53", (try isoWeekRange(arena, "2027-01-02", now + 365 * ms_per_day)).label);
+    try std.testing.expectEqualStrings("week 2026-W01", (try isoWeekRange(arena, "2025-12-30", now)).label);
+
+    // An unfinished week stops at now.
+    const open = try isoWeekRange(arena, "2026-05-28", try parseDay("2026-05-28") + ms_per_hour);
+    try std.testing.expectEqual(try parseDay("2026-05-28") + ms_per_hour + 1, open.to);
+    try std.testing.expectError(error.InvalidDay, isoWeekRange(arena, "nope", now));
+}
+
+test "ISO weeks run Monday to Sunday across a daylight-saving change" {
+    try withZone("CET-1CEST,M3.5.0,M10.5.0/3", isoWeekTest);
 }

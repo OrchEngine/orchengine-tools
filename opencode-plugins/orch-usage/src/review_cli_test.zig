@@ -159,3 +159,14 @@ test "a corrupt labels or done file is reported and never overwritten" {
     try std.testing.expect(mem.find(u8, markdown, "> ⚠ Labels could not be read") != null);
     try std.testing.expectEqualStrings(labels_bytes, try bytesOf(harness, labels_path));
 }
+
+test "report --week covers the ISO week of the given day" {
+    const harness = try Harness.init();
+    defer harness.deinit();
+    try seed(harness);
+    const db = harness.scope.fixture.path;
+    const json = try harness.run(&.{ "report", "--week", "2026-11-05", "--json", "--no-quota", "--no-save", "--db", db });
+    const parsed = try std.json.parseFromSliceLeaky(struct { day: []const u8, from_ms: i64 }, harness.scope.arena(), json, .{ .ignore_unknown_fields = true });
+    try std.testing.expect(mem.startsWith(u8, parsed.day, "week 2026-W"));
+    try std.testing.expectError(error.WeekAndRange, harness.run(&.{ "report", "--week", "2026-11-05", "--days", "3", "--db", db }));
+}

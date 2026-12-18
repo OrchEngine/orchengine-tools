@@ -4,12 +4,13 @@
 //! login missing from it would silently get no quota rows.
 const std = @import("std");
 const mem = std.mem;
+const Allocator = mem.Allocator;
 const providers = @import("providers.zig");
 
 const fallback_marker = "FALLBACK_INTEGRATION_IDS = [";
 
 /// The string literals of the array that starts at `marker` in `source`.
-fn quotedIds(arena: mem.Allocator, source: []const u8, marker: []const u8) ![]const []const u8 {
+fn quotedIds(arena: Allocator, source: []const u8, marker: []const u8) ![]const []const u8 {
     const start = (mem.find(u8, source, marker) orelse return error.MarkerNotFound) + marker.len;
     const end = mem.findPos(u8, source, start, "]") orelse return error.ArrayNotClosed;
     var ids: std.ArrayList([]const u8) = .empty;
