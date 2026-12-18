@@ -12,7 +12,7 @@ const ui = require("@opencode/ui");
 /**
  * @typedef {{ id: string, provider_id: string, account?: string | null, credential_id?: string | null,
  *   pool?: string, label: string, window?: string | null, percent_remaining?: number | null,
- *   resets_at_ms?: number | null, value_text: string, detail_text?: string }} Row
+ *   resets_at_ms?: number | null, value_text: string, detail_text?: string, stale?: boolean }} Row
  * @typedef {{ id: string, name: string, ok: boolean, error_text?: string | null, rows: Row[] }} ProviderResult
  * @typedef {{ version: number, generated_at_ms: number, providers: ProviderResult[] }} Snapshot
  * @typedef {{ snapshot: Snapshot | null, error: string | null, refreshing: boolean }} UsageState
