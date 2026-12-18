@@ -28,6 +28,19 @@ fn charCount(text: []const u8) usize {
     return std.unicode.utf8CountCodepoints(text) catch text.len;
 }
 
+/// The last `parts` path components of `path`, joined by `/`.
+pub fn lastComponents(path: []const u8, parts: usize) []const u8 {
+    var end = path.len;
+    var seen: usize = 0;
+    while (end > 0) {
+        const slash = mem.lastIndexOfScalar(u8, path[0..end], '/') orelse return path;
+        seen += 1;
+        if (seen == parts) return path[slash + 1 ..];
+        end = slash;
+    }
+    return path;
+}
+
 /// Whitespace collapsed and cut to `length` characters with a final `…`.
 pub fn shortTitle(arena: Allocator, title: []const u8, length: usize) Allocator.Error![]const u8 {
     const clean = try collapseWhitespace(arena, title);
@@ -64,6 +77,11 @@ pub fn formatTokenCount(arena: Allocator, value: f64) Allocator.Error![]const u8
     if (value >= 1_000_000) return arena.print("{d:.1}M", .{value / 1_000_000});
     if (value >= 1_000) return arena.print("{d}K", .{@as(i64, @intFromFloat(@floor(value / 1_000 + 0.5)))});
     return arena.print("{d}", .{@as(i64, @intFromFloat(@floor(value + 0.5)))});
+}
+
+test "trailing path components" {
+    try std.testing.expectEqualStrings("b/c.go", lastComponents("/a/b/c.go", 2));
+    try std.testing.expectEqualStrings("c.go", lastComponents("c.go", 2));
 }
 
 test "titles are collapsed, cut by characters and escaped for tables" {

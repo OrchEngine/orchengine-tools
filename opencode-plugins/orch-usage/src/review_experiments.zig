@@ -15,19 +15,6 @@ pub fn reasoningShare(totals: review_types.Totals) f64 {
     return @as(f64, @floatFromInt(totals.tokens.reasoning)) / @as(f64, @floatFromInt(completion));
 }
 
-/// The last `parts` path components of `path`, joined by `/`.
-fn tail(path: []const u8, parts: usize) []const u8 {
-    var end = path.len;
-    var seen: usize = 0;
-    while (end > 0) {
-        const slash = mem.lastIndexOfScalar(u8, path[0..end], '/') orelse return path;
-        seen += 1;
-        if (seen == parts) return path[slash + 1 ..];
-        end = slash;
-    }
-    return path;
-}
-
 const Facts = struct {
     rework: bool,
     long_lived: bool,
@@ -52,7 +39,7 @@ fn explorationSuggestions(arena: Allocator, list: *std.ArrayList([]const u8), st
     if (stats.top_repeated_reads.len > 0) {
         const worst = stats.top_repeated_reads[0];
         if (worst.reads >= 10 and worst.exact_repeats == 0) {
-            const name = try review_format.shortTitle(arena, tail(worst.path, 2), 40);
+            const name = try review_format.shortTitle(arena, review_format.lastComponents(worst.path, 2), 40);
             try list.append(arena, try arena.print("Use outline/smart_read for {s} instead of reading it in {d} separate ranges.", .{ name, worst.reads }));
         }
     }
@@ -110,9 +97,4 @@ test "suggestions are topped up to three" {
     const items = try suggest(arena, report);
     try std.testing.expectEqual(@as(usize, 3), items.len);
     try std.testing.expect(mem.startsWith(u8, items[0], "Label the top three"));
-}
-
-test "tail keeps trailing path components" {
-    try std.testing.expectEqualStrings("b/c.go", tail("/a/b/c.go", 2));
-    try std.testing.expectEqualStrings("c.go", tail("c.go", 2));
 }

@@ -33,6 +33,8 @@ test {
     _ = @import("review_shell.zig");
     _ = @import("review_format.zig");
     _ = @import("review_experiments.zig");
+    _ = @import("review_state.zig");
+    _ = @import("review_history_test.zig");
 }
 
 test "every source file with tests is imported by the test root" {

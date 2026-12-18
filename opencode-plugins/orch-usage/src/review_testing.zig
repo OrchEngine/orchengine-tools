@@ -5,6 +5,11 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const opencode_review_db = @import("opencode_review_db.zig");
+const pricing = @import("pricing.zig");
+const review_metrics = @import("review_metrics.zig");
+const review_report = @import("review_report.zig");
+const review_types = @import("review_types.zig");
 const sqlite = @import("sqlite.zig");
 const types = @import("types.zig");
 
@@ -177,5 +182,45 @@ pub const Fixture = struct {
             try stmt.bindText(5, try std.json.Stringify.valueAlloc(self.arena, part, .{ .emit_null_optional_fields = false }));
             _ = try stmt.step();
         }
+    }
+};
+
+/// A fixture database plus its arena and temporary directory; `report` loads,
+/// prices and builds a report over an explicit time range.
+pub const Scope = struct {
+    arena_state: std.heap.ArenaAllocator,
+    tmp: std.testing.TmpDir,
+    fixture: Fixture,
+
+    pub fn init(name: []const u8) !*Scope {
+        const scope = try std.testing.allocator.create(Scope);
+        scope.arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        scope.tmp = std.testing.tmpDir(.{});
+        scope.fixture = try Fixture.open(scope.arena_state.allocator(), std.testing.io, &scope.tmp, name);
+        return scope;
+    }
+
+    pub fn deinit(self: *Scope) void {
+        self.fixture.close();
+        self.tmp.cleanup();
+        self.arena_state.deinit();
+        std.testing.allocator.destroy(self);
+    }
+
+    pub fn arena(self: *Scope) Allocator {
+        return self.arena_state.allocator();
+    }
+
+    pub fn report(self: *Scope, from: i64, to: i64) !review_types.ReviewReport {
+        const arena_ = self.arena();
+        const loaded = try opencode_review_db.load(arena_, std.testing.io, self.fixture.path, from, to);
+        const table = try pricing.PriceTable.loadLeaky(arena_);
+        review_metrics.priceSessions(&table, loaded.sessions);
+        return review_report.build(arena_, .{
+            .sessions = loaded.sessions,
+            .range = .{ .from = from, .to = to, .label = "test" },
+            .now_ms = to,
+            .timezone = "UTC",
+        });
     }
 };

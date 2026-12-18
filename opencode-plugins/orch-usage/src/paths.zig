@@ -40,6 +40,23 @@ pub fn plansOverride(arena: Allocator, env: *const std.process.Environ.Map) Erro
     return Io.Dir.path.join(arena, &.{ config_dir, "orch-usage", "plans.json" });
 }
 
+/// `$XDG_STATE_HOME/opencode-usage-review`: where `orch-usage review` keeps its
+/// own state, the same directory the TypeScript `opencode-usage-review` used so
+/// existing labels, done items and snapshots carry over:
+/// - `labels.json`  session outcome labels (`review labels`)
+/// - `done.json`    done items (`review done`)
+/// - `history/`     one `<key>.json` snapshot per saved report (`review history`)
+/// - `daily/`, `weekly/`, `latest*.md`, `logs/`  written by the systemd script
+pub fn reviewStateDir(arena: Allocator, env: *const std.process.Environ.Map) Error![]const u8 {
+    const state_dir = try xdgDir(arena, env, "XDG_STATE_HOME", ".local/state");
+    return Io.Dir.path.join(arena, &.{ state_dir, "opencode-usage-review" });
+}
+
+/// A file or directory inside `reviewStateDir`.
+pub fn reviewState(arena: Allocator, env: *const std.process.Environ.Map, name: []const u8) Error![]const u8 {
+    return Io.Dir.path.join(arena, &.{ try reviewStateDir(arena, env), name });
+}
+
 /// The XDG variable when it is set to an absolute path (the spec ignores
 /// relative values), else `$HOME/<fallback>`.
 fn xdgDir(arena: Allocator, env: *const std.process.Environ.Map, name: []const u8, fallback: []const u8) Error![]const u8 {
@@ -110,4 +127,15 @@ test "missing HOME is an error" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     try std.testing.expectError(error.MissingHome, historyDb(arena_state.allocator(), &env));
+}
+
+test "review state lives in the TypeScript review's directory" {
+    var env = try testEnv(std.testing.allocator, &.{.{ "HOME", "/home/u" }});
+    defer env.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("/home/u/.local/state/opencode-usage-review/labels.json", try reviewState(arena, &env, "labels.json"));
+    try env.put("XDG_STATE_HOME", "/s");
+    try std.testing.expectEqualStrings("/s/opencode-usage-review/history", try reviewState(arena, &env, "history"));
 }

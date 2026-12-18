@@ -3,54 +3,16 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const opencode_review_db = @import("opencode_review_db.zig");
 const pricing = @import("pricing.zig");
-const review_metrics = @import("review_metrics.zig");
-const review_report = @import("review_report.zig");
+const review_render = @import("review_render.zig");
+const review_render_text = @import("review_render_text.zig");
 const review_testing = @import("review_testing.zig");
 const review_time = @import("review_time.zig");
 const review_types = @import("review_types.zig");
 
 const t0 = review_testing.t0;
+const Scope = review_testing.Scope;
 const minute: i64 = 60_000;
-
-const Scope = struct {
-    arena_state: std.heap.ArenaAllocator,
-    tmp: std.testing.TmpDir,
-    fixture: review_testing.Fixture,
-
-    fn init(name: []const u8) !*Scope {
-        const scope = try std.testing.allocator.create(Scope);
-        scope.arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-        scope.tmp = std.testing.tmpDir(.{});
-        scope.fixture = try review_testing.Fixture.open(scope.arena_state.allocator(), std.testing.io, &scope.tmp, name);
-        return scope;
-    }
-
-    fn deinit(self: *Scope) void {
-        self.fixture.close();
-        self.tmp.cleanup();
-        self.arena_state.deinit();
-        std.testing.allocator.destroy(self);
-    }
-
-    fn arena(self: *Scope) Allocator {
-        return self.arena_state.allocator();
-    }
-
-    fn report(self: *Scope, from: i64, to: i64) !review_types.ReviewReport {
-        const arena_ = self.arena();
-        const loaded = try opencode_review_db.load(arena_, std.testing.io, self.fixture.path, from, to);
-        const table = try pricing.PriceTable.loadLeaky(arena_);
-        review_metrics.priceSessions(&table, loaded.sessions);
-        return review_report.build(arena_, .{
-            .sessions = loaded.sessions,
-            .range = .{ .from = from, .to = to, .label = "test" },
-            .now_ms = to,
-            .timezone = "UTC",
-        });
-    }
-};
 
 fn sessionById(report: review_types.ReviewReport, id: []const u8) ?review_types.SessionMetrics {
     for (report.sessions) |session| {
@@ -281,4 +243,49 @@ test "free-model calls are counted per range, not accumulated" {
     try std.testing.expectEqual(@as(u32, 1), second.totals.free_model_calls);
     const both = try scope.report(day8 - 1_000, day9 + 10_000);
     try std.testing.expectEqual(@as(u32, 2), both.totals.free_model_calls);
+}
+
+fn renderAll(arena: Allocator, report: review_types.ReviewReport) !struct { markdown: []const u8, text: []const u8 } {
+    var md: std.Io.Writer.Allocating = .init(arena);
+    try review_render.markdown(arena, &md.writer, report);
+    var txt: std.Io.Writer.Allocating = .init(arena);
+    try review_render_text.text(arena, &txt.writer, report);
+    return .{ .markdown = md.written(), .text = txt.written() };
+}
+
+test "markdown report includes quota warnings and top sessions" {
+    const scope = try Scope.init("markdown.db");
+    defer scope.deinit();
+    var fx = &scope.fixture;
+    try fx.session(.{ .id = "ses_a", .title = "Important session" });
+    try fx.assistant(.{ .id = "m1", .session = "ses_a", .seq = 1, .at = t0, .completed = t0 + minute });
+    var report = try scope.report(t0 - 1_000, t0 + 100 * minute);
+    const quota = [_]review_types.QuotaLine{.{
+        .provider_id = "opencode-go",
+        .row_id = "opencode-go.weekly",
+        .label = "OpenCode Go Weekly",
+        .window = .weekly,
+        .percent_remaining = 14,
+        .read_at_ms = t0,
+        .value_text = "14% left",
+        .low = true,
+    }};
+    report.quota = &quota;
+    const rendered = try renderAll(scope.arena(), report);
+    for ([_][]const u8{ "## Quota", "## Where the tokens went", "## Agent economics", "14% left ⚠", "Important session", "## Experiments for tomorrow", "## Appendix" }) |needle| {
+        try std.testing.expect(std.mem.find(u8, rendered.markdown, needle) != null);
+    }
+}
+
+test "free-model calls render in markdown and text" {
+    const scope = try Scope.init("free_render.db");
+    defer scope.deinit();
+    var fx = &scope.fixture;
+    try fx.session(.{ .id = "ses_a", .title = "A" });
+    try fx.assistant(.{ .id = "m1", .session = "ses_a", .seq = 1, .at = t0, .model = "mimo-v2.6-flash-free", .provider = "opencode" });
+    try fx.assistant(.{ .id = "m2", .session = "ses_a", .seq = 2, .at = t0 + 1_000, .model = "deepseek-v4.1-flash" });
+    const report = try scope.report(t0 - 1_000, t0 + 10_000);
+    const rendered = try renderAll(scope.arena(), report);
+    try std.testing.expect(std.mem.find(u8, rendered.markdown, "Free-model calls: **1**") != null);
+    try std.testing.expect(std.mem.find(u8, rendered.text, "Free-model calls: 1 (50% of steps)") != null);
 }
