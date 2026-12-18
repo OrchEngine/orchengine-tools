@@ -381,6 +381,15 @@ pub const Model = struct {
 
     pub fn fileIndexByPath(self: *const Model, path: []const u8) ?u32 {
         if (self.file_by_path.get(path)) |file_idx| return file_idx;
+        if (self.file_by_path.get(self.root)) |file_idx| {
+            // The root is the only analysed file, so a relative path (file
+            // label or project-relative zlint path) names it if it is a
+            // trailing run of the root's components.
+            if (std.Io.Dir.path.isAbsolute(path)) return null;
+            const relative = std.Io.Dir.path.resolveAlloc(self.gpa, &.{path}) catch return null;
+            const head = mem.cutSuffix(u8, self.root, relative) orelse return null;
+            return if (mem.endsWith(u8, head, std.Io.Dir.path.sep_str)) file_idx else null;
+        }
         const resolved = std.Io.Dir.path.resolveAlloc(self.gpa, &.{ self.root, path }) catch return null;
         return self.file_by_path.get(resolved);
     }
@@ -504,8 +513,9 @@ pub fn tokenTextRange(ast: *const Ast, node: Ast.Node.Index, src: []const u8) []
 
 /// Simple glob matcher used by zigdepends.json and --exclude. `*` and `**`
 /// both match across path separators, which is convenient for config rules.
+/// Trailing slashes in the pattern are ignored.
 pub fn pathMatches(pattern_raw: []const u8, path_raw: []const u8) bool {
-    const pattern = stripDotSlash(pattern_raw);
+    const pattern = mem.trimEnd(u8, stripDotSlash(pattern_raw), "/");
     const path = stripDotSlash(path_raw);
     if (mem.findAny(u8, pattern, "*?") == null) {
         if (mem.eql(u8, pattern, path)) return true;
@@ -554,6 +564,36 @@ test "path matching" {
     try std.testing.expect(pathMatches("src/proto_gen/**", "src/proto_gen/a/b.zig"));
     try std.testing.expect(pathMatches("**/*_gen.zig", "customworkflows/a_gen.zig"));
     try std.testing.expect(!pathMatches("src/generated", "src/generated.zig"));
+}
+
+test "path matching ignores trailing slashes" {
+    try std.testing.expect(pathMatches("vendor/", "vendor/a.zig"));
+    try std.testing.expect(pathMatches("vendor/", "vendor"));
+    try std.testing.expect(!pathMatches("vendor/", "vendorx/a.zig"));
+    try std.testing.expect(pathMatches("./vendor/", "vendor/a.zig"));
+    try std.testing.expect(pathMatches("vendor//", "./vendor/a.zig"));
+    try std.testing.expect(pathMatches("vendor/**/", "vendor/sub/a.zig"));
+    try std.testing.expect(!pathMatches("vendor/**/", "vendorx/a.zig"));
+}
+
+test "single-file mode resolves relative finding paths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var m = Model{
+        .gpa = arena.allocator(),
+        .root = "/repo/src/a.zig",
+        .title = "test",
+        .settings = .{},
+    };
+    const file_idx = try m.addFile(m.root, "");
+
+    for ([_][]const u8{ "/repo/src/a.zig", "a.zig", "src/a.zig", "./src/a.zig" }) |path| {
+        try std.testing.expectEqual(file_idx, m.fileIndexByPath(path));
+    }
+    for ([_][]const u8{ "b.zig", "rc/a.zig", "other/a.zig", "/elsewhere/a.zig" }) |path| {
+        try std.testing.expectEqual(null, m.fileIndexByPath(path));
+    }
 }
 
 test "lineOf and countOccurrences" {
