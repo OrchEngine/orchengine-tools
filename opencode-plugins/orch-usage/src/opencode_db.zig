@@ -59,30 +59,29 @@ fn parseValue(arena: Allocator, text: []const u8) std.json.Value {
     return std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch .null;
 }
 
-const guarded = struct {
-    fn json(comptime path: []const u8) []const u8 {
-        return "CASE WHEN json_valid(data) THEN json_extract(data, '" ++ path ++ "') END";
-    }
-};
-
+/// The CTE validates each row's JSON once (rows with malformed `data` are
+/// dropped) so the outer query can use plain `json_extract`; validating per
+/// column made the query four times slower. `MATERIALIZED` keeps SQLite from
+/// folding the CTE away, which could evaluate `json_extract` on a bad row.
 const messages_sql =
-    "SELECT id, session_id, at_ms, provider_id, model_id, credential_id," ++
+    "WITH valid AS MATERIALIZED (SELECT id, session_id, time_created, data FROM session_message" ++
+    " WHERE type = 'assistant' AND time_created >= ?3 AND time_created < ?2 AND json_valid(data))" ++
+    " SELECT id, session_id, at_ms, provider_id, model_id, credential_id," ++
     " tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write," ++
     " cost, created_ms, completed_ms FROM (" ++
     "SELECT id, session_id, time_created AS created_ms," ++
-    " CAST(" ++ guarded.json("$.time.completed") ++ " AS INTEGER) AS completed_ms," ++
-    " COALESCE(NULLIF(CAST(" ++ guarded.json("$.time.completed") ++ " AS INTEGER), 0), time_created) AS at_ms," ++
-    " " ++ guarded.json("$.model.providerID") ++ " AS provider_id," ++
-    " " ++ guarded.json("$.model.id") ++ " AS model_id," ++
-    " " ++ guarded.json("$.credentialID") ++ " AS credential_id," ++
-    " " ++ guarded.json("$.tokens.input") ++ " AS tokens_input," ++
-    " " ++ guarded.json("$.tokens.output") ++ " AS tokens_output," ++
-    " " ++ guarded.json("$.tokens.reasoning") ++ " AS tokens_reasoning," ++
-    " " ++ guarded.json("$.tokens.cache.read") ++ " AS tokens_cache_read," ++
-    " " ++ guarded.json("$.tokens.cache.write") ++ " AS tokens_cache_write," ++
-    " " ++ guarded.json("$.cost") ++ " AS cost," ++
-    " CASE WHEN json_valid(data) THEN json_type(data, '$.tokens') END AS tokens_type" ++
-    " FROM session_message WHERE type = 'assistant' AND time_created >= ?3 AND time_created < ?2)" ++
+    " CAST(json_extract(data, '$.time.completed') AS INTEGER) AS completed_ms," ++
+    " COALESCE(NULLIF(CAST(json_extract(data, '$.time.completed') AS INTEGER), 0), time_created) AS at_ms," ++
+    " json_extract(data, '$.model.providerID') AS provider_id," ++
+    " json_extract(data, '$.model.id') AS model_id," ++
+    " json_extract(data, '$.credentialID') AS credential_id," ++
+    " json_extract(data, '$.tokens.input') AS tokens_input," ++
+    " json_extract(data, '$.tokens.output') AS tokens_output," ++
+    " json_extract(data, '$.tokens.reasoning') AS tokens_reasoning," ++
+    " json_extract(data, '$.tokens.cache.read') AS tokens_cache_read," ++
+    " json_extract(data, '$.tokens.cache.write') AS tokens_cache_write," ++
+    " json_extract(data, '$.cost') AS cost," ++
+    " json_type(data, '$.tokens') AS tokens_type FROM valid)" ++
     " WHERE at_ms >= ?1 AND at_ms < ?2 AND provider_id IS NOT NULL AND model_id IS NOT NULL" ++
     " AND tokens_type = 'object' ORDER BY at_ms, id";
 
