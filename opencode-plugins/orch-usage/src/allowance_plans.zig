@@ -2,12 +2,13 @@
 //!
 //! The embedded `data/plans.json` holds a default per provider; the user's own
 //! `$XDG_CONFIG_HOME/orch-usage/plans.json` (default `~/.config`) overrides it key by key:
-//! `{"providers": {"<provider_id>": USD}, "pools": {"<provider_id>[.<family>]": USD},
+//! `{"providers": {"<provider_id>": USD}, "pools": {"<provider_id>[.<pool>]": USD},
 //! "credentials": {"<credential_id>": USD}}`. A credential price beats a pool price, which
 //! beats the provider default. A pool without any price reports a percent-of-month rate
 //! instead of a dollar multiplier.
 const std = @import("std");
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const Io = std.Io;
 
 const embedded = @embedFile("data/plans.json");
@@ -31,7 +32,7 @@ pub const Plans = struct {
     pools: Table = .empty,
     credentials: Table = .empty,
 
-    /// `pool_base` is `provider_id` or `provider_id.family`.
+    /// `pool_base` is `provider_id` or `provider_id.pool`.
     pub fn lookup(self: Plans, provider_id: []const u8, pool_base: []const u8, credential_id: ?[]const u8) ?Price {
         if (credential_id) |id| {
             if (valid(self.credentials.get(id))) |usd| return .{ .usd = usd, .source = .credential };
@@ -74,10 +75,10 @@ fn layer(arena: Allocator, plans: *Plans, raw: Raw) !void {
 /// `$XDG_CONFIG_HOME/orch-usage/plans.json`, falling back to `$HOME/.config`.
 pub fn overridePath(arena: Allocator, env: *const std.process.Environ.Map) !?[]const u8 {
     if (env.get("XDG_CONFIG_HOME")) |dir| {
-        if (dir.len > 0) return try std.fmt.allocPrint(arena, "{s}/orch-usage/plans.json", .{dir});
+        if (dir.len > 0) return try arena.print("{s}/orch-usage/plans.json", .{dir});
     }
     const home = env.get("HOME") orelse return null;
-    return try std.fmt.allocPrint(arena, "{s}/.config/orch-usage/plans.json", .{home});
+    return try arena.print("{s}/.config/orch-usage/plans.json", .{home});
 }
 
 /// Embedded defaults plus the user's override file when it exists.

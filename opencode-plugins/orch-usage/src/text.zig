@@ -14,8 +14,21 @@ pub fn snapshot(out: *std.Io.Writer, value: types.Snapshot) !void {
 }
 
 pub fn allowance(out: *std.Io.Writer, value: types.AllowanceReport) !void {
+    if (value.pools.len == 0) try out.writeAll("No subscription pools observed yet.\n");
     for (value.pools) |pool| {
-        try out.print("{s}\n", .{pool.label});
-        for (pool.models) |model| try out.print("  {s:<32} {s}\n", .{ model.model_id, model.value_text });
+        try out.print("{s}", .{pool.label});
+        if (pool.plan_usd_month) |usd| try out.print("  (plan ${d:.0}/month)", .{usd});
+        try out.writeByte('\n');
+        for (pool.models) |model| try allowanceModel(out, model);
+        if (pool.unattributed_share > 0.005) {
+            try out.print("  unattributed burn: {d:.0}%\n", .{pool.unattributed_share * 100});
+        }
+        if (pool.note.len > 0) try out.print("  note: {s}\n", .{pool.note});
     }
+}
+
+fn allowanceModel(out: *std.Io.Writer, model: types.ModelMultiplier) !void {
+    try out.print("  {s:<32} {s}", .{ model.model_id, model.value_text });
+    if (model.relative) |relative| try out.print("  [{d:.2}x baseline, {t} confidence]", .{ relative, model.confidence });
+    try out.writeByte('\n');
 }

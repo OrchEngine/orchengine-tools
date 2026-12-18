@@ -6,7 +6,8 @@
 //! are attributed to it; mixed intervals are not. See `DESIGN.md` for the fixes over the
 //! TypeScript estimator and `allowance_*.zig` for the pieces.
 const std = @import("std");
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const types = @import("types.zig");
 const pricing = @import("pricing.zig");
 const calibrate = @import("allowance_calibrate.zig");
@@ -35,6 +36,7 @@ pub fn estimate(
     return estimateCore(arena, readings, priced, plans, now_ms, only);
 }
 
+/// INTEGRATION: the only place that touches `pricing.zig`; see the report for the exact edits.
 fn priceMessage(message: types.Message) PricedMessage {
     return .{
         .message = message,
@@ -70,12 +72,12 @@ const Context = struct {
 fn poolId(arena: Allocator, key: series.PoolKey, login: ?[]const u8) ![]u8 {
     const base = try baseId(arena, key);
     const id = login orelse return base;
-    return std.fmt.allocPrint(arena, "{s}:{s}", .{ base, id });
+    return arena.print("{s}:{s}", .{ base, id });
 }
 
 fn baseId(arena: Allocator, key: series.PoolKey) ![]u8 {
-    if (key.family.len == 0) return arena.dupe(u8, key.provider_id);
-    return std.fmt.allocPrint(arena, "{s}.{s}", .{ key.provider_id, key.family });
+    if (key.pool.len == 0) return arena.dupe(u8, key.provider_id);
+    return arena.print("{s}.{s}", .{ key.provider_id, key.pool });
 }
 
 fn buildPool(arena: Allocator, context: Context, pool: series.Pool) !types.AllowancePool {
@@ -84,7 +86,7 @@ fn buildPool(arena: Allocator, context: Context, pool: series.Pool) !types.Allow
     const login = if (accounts > 1) key.credential_id else null;
     const scope: route.Scope = .{
         .provider_id = key.provider_id,
-        .family = key.family,
+        .pool = key.pool,
         .credential_id = key.credential_id,
         .accounts_in_provider = accounts,
     };
@@ -95,20 +97,21 @@ fn buildPool(arena: Allocator, context: Context, pool: series.Pool) !types.Allow
     const intervals = if (calibration) |c| calibrate.intervalsOf(pool.windows, c.observe) else &[_]calibrate.Interval{};
     const share = if (calibration) |c| c.share else 0;
     const stats = try models.buildStats(arena, try observe.collect(arena, messages, intervals, share));
-    const unattributed = try models.unattributedShare(arena, messages, intervals, share, stats);
+    const residual = try models.residual(arena, messages, intervals, share, stats);
     return .{
         .id = try poolId(arena, key, login),
-        .label = try format.poolLabel(arena, key.provider_id, key.family, login),
+        .label = try format.poolLabel(arena, key.provider_id, key.pool, login),
         .plan_usd_month = if (price) |p| p.usd else null,
         .baseline_model = if (models.baseline(stats)) |b| b.model_id else null,
         .models = try modelRows(arena, stats, if (price) |p| p.usd else null),
-        .unattributed_share = unattributed orelse 0,
+        .unattributed_share = if (residual) |r| r.unattributed else 0,
         .note = try format.poolNote(arena, .{
             .calibration = calibration,
             .price = price,
             .login = key.credential_id,
-            .unattributed = unattributed,
+            .unattributed = if (residual) |r| r.unattributed else null,
             .unassigned_messages = countUnassigned(messages),
+            .unassigned_burn = if (residual) |r| r.unassigned else 0,
             .stats = stats,
         }),
     };
@@ -132,7 +135,7 @@ fn modelRows(arena: Allocator, stats: []const models.ModelStat, plan_usd: ?f64) 
             .multiplier = if (stat.rate) |rate| if (plan_usd) |usd| usd * rate else null else null,
             .relative = relativeTo(stat.rate, base_rate),
             .samples = stat.samples,
-            .confidence = format.confidenceOf(stat.samples),
+            .confidence = format.confidenceOf(stat),
             .api_usd = stat.api_usd,
             .value_text = try format.modelValue(arena, stat, plan_usd),
         };

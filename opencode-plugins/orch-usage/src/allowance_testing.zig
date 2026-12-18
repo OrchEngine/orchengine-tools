@@ -1,5 +1,7 @@
 //! Builders shared by the allowance tests. Not part of the program.
 const std = @import("std");
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const types = @import("types.zig");
 const allowance = @import("allowance.zig");
 const plans_mod = @import("allowance_plans.zig");
@@ -14,6 +16,7 @@ pub const Opts = struct {
     row: ?[]const u8 = null,
     window: types.Window = .monthly,
     login: ?[]const u8 = null,
+    pool: []const u8 = "",
     resets: ?i64 = reset_far,
 };
 
@@ -33,6 +36,7 @@ pub fn reading(at: i64, percent: f64, opts: Opts) types.Reading {
         .row_id = opts.row orelse defaultRow(opts.window),
         .provider_id = opts.provider,
         .credential_id = opts.login,
+        .pool = opts.pool,
         .window = opts.window,
         .percent_remaining = percent,
         .resets_at_ms = opts.resets,
@@ -54,6 +58,12 @@ pub fn message(at: i64, provider: []const u8, model: []const u8, usd: ?f64) allo
     };
 }
 
+pub fn asFree(priced: allowance.PricedMessage) allowance.PricedMessage {
+    var copy = priced;
+    copy.free = true;
+    return copy;
+}
+
 pub fn withLogin(priced: allowance.PricedMessage, login: ?[]const u8) allowance.PricedMessage {
     var copy = priced;
     copy.message.credential_id = login;
@@ -63,25 +73,35 @@ pub fn withLogin(priced: allowance.PricedMessage, login: ?[]const u8) allowance.
 pub const default_plans = "{}";
 
 pub fn run(
-    arena: std.mem.Allocator,
+    arena: Allocator,
     readings: []const types.Reading,
     messages: []const allowance.PricedMessage,
     plans_json: []const u8,
 ) !types.AllowanceReport {
+    return runOnly(arena, readings, messages, plans_json, null);
+}
+
+pub fn runOnly(
+    arena: Allocator,
+    readings: []const types.Reading,
+    messages: []const allowance.PricedMessage,
+    plans_json: []const u8,
+    only: ?[]const u8,
+) !types.AllowanceReport {
     const plans = try plans_mod.parse(arena, plans_json);
-    return allowance.estimateCore(arena, readings, messages, plans, t0 + 100 * hour, null);
+    return allowance.estimateCore(arena, readings, messages, plans, t0 + 100 * hour, only);
 }
 
 pub fn modelNamed(pool: types.AllowancePool, model_id: []const u8) ?types.ModelMultiplier {
     for (pool.models) |model| {
-        if (std.mem.eql(u8, model.model_id, model_id)) return model;
+        if (mem.eql(u8, model.model_id, model_id)) return model;
     }
     return null;
 }
 
 pub fn poolNamed(report: types.AllowanceReport, id: []const u8) ?types.AllowancePool {
     for (report.pools) |pool| {
-        if (std.mem.eql(u8, pool.id, id)) return pool;
+        if (mem.eql(u8, pool.id, id)) return pool;
     }
     return null;
 }

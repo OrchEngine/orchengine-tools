@@ -1,7 +1,8 @@
 //! Clean-interval attribution: when one model accounts for nearly all of a pool's messages in
 //! an interval, the interval's burn is that model's cost.
 const std = @import("std");
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const calibrate = @import("allowance_calibrate.zig");
 const route = @import("allowance_route.zig");
 
@@ -38,18 +39,20 @@ pub const Tally = struct {
     /// Messages of unknown login: counted against dominance, never credited.
     foreign_api_usd: f64 = 0,
     foreign_tokens: u64 = 0,
+    foreign_count: usize = 0,
 
     pub fn clear(self: *Tally) void {
         self.models.clearRetainingCapacity();
         self.foreign_api_usd = 0;
         self.foreign_tokens = 0;
+        self.foreign_count = 0;
     }
 };
 
 pub fn addTo(arena: Allocator, list: *std.ArrayList(ModelTotal), message: PoolMessage) !void {
     for (list.items) |*total| {
-        if (std.mem.eql(u8, total.provider_id, message.provider_id) and
-            std.mem.eql(u8, total.model_id, message.model_id))
+        if (mem.eql(u8, total.provider_id, message.provider_id) and
+            mem.eql(u8, total.model_id, message.model_id))
         {
             accumulate(total, message);
             return;
@@ -79,6 +82,7 @@ pub fn tallyInterval(arena: Allocator, out: *Tally, messages: []const PoolMessag
         } else {
             out.foreign_api_usd += message.api_usd orelse 0;
             out.foreign_tokens += message.tokens;
+            out.foreign_count += 1;
         }
     }
 }
@@ -137,8 +141,8 @@ pub fn collect(arena: Allocator, messages: []const PoolMessage, intervals: []con
 
 fn mergeTotal(arena: Allocator, list: *std.ArrayList(ModelTotal), model: ModelTotal) !void {
     for (list.items) |*total| {
-        if (!std.mem.eql(u8, total.provider_id, model.provider_id)) continue;
-        if (!std.mem.eql(u8, total.model_id, model.model_id)) continue;
+        if (!mem.eql(u8, total.provider_id, model.provider_id)) continue;
+        if (!mem.eql(u8, total.model_id, model.model_id)) continue;
         total.api_usd += model.api_usd;
         total.tokens += model.tokens;
         total.priced = total.priced or model.priced;

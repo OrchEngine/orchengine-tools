@@ -1,5 +1,7 @@
 //! Ports of the TypeScript estimator checks (PR #145, `scripts/test-allowance.mjs`).
 const std = @import("std");
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const types = @import("types.zig");
 const text = @import("text.zig");
 const t = @import("allowance_testing.zig");
@@ -17,7 +19,7 @@ const Burn = struct { readings: []types.Reading, messages: []route.PricedMessage
 
 /// Two models on one $20 monthly pool: A burns 1% per interval at $2 API (0.1x), B burns 2% at
 /// $2 API (0.2x), then one mixed interval where both spend $1 (must not attribute).
-fn twoModelPool(arena: std.mem.Allocator) !Burn {
+fn twoModelPool(arena: Allocator) !Burn {
     var readings: std.ArrayList(types.Reading) = .empty;
     var messages: std.ArrayList(route.PricedMessage) = .empty;
     var percent: f64 = 100;
@@ -67,8 +69,8 @@ test "check 3: the terminal text renders both models" {
     var aw: std.Io.Writer.Allocating = .init(arena.allocator());
     try text.allowance(&aw.writer, report);
     const out = aw.writer.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, out, "model-a") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "×0.10 plan $/API $ (5 samples)") != null);
+    try std.testing.expect(mem.find(u8, out, "model-a") != null);
+    try std.testing.expect(mem.find(u8, out, "×0.10 plan $/API $ (5 samples)") != null);
 }
 
 test "check 4: a reset epoch pairs only within itself" {
@@ -107,21 +109,21 @@ test "check 6: a weekly-only pool anchors nominally and says so" {
     var arena = arenaFor();
     defer arena.deinit();
     const drop = (7.0 / 30.44) * 100.0 * 0.189;
-    const opts: t.Opts = .{ .provider = "google-agy", .row = "google-agy.gemini.weekly", .window = .weekly };
+    const opts: t.Opts = .{ .provider = "google-agy", .row = "google-agy.gemini.weekly", .pool = "gemini", .window = .weekly };
     const readings = [_]types.Reading{ t.reading(t0, 100, opts), t.reading(t0 + hour, 100 - drop, opts) };
     const messages = [_]route.PricedMessage{t.message(t0 + 60_000, "antigravity", "gemini-4-hydrogen", 2)};
     const report = try t.run(arena.allocator(), &readings, &messages, t.default_plans);
     const pool = report.pools[0];
     try std.testing.expectEqualStrings("google-agy.gemini", pool.id);
-    try std.testing.expect(std.mem.indexOf(u8, pool.note, "No monthly window") != null);
+    try std.testing.expect(mem.find(u8, pool.note, "No monthly window") != null);
     try expectApprox(0.1, pool.models[0].multiplier.?, 0.01);
 }
 
 test "check 7: pool mapping sends antigravity gemini to the gemini family" {
     const gemini = route.poolOfModel("antigravity", "gemini-4-hydrogen");
     try std.testing.expectEqualStrings("google-agy", gemini.provider_id);
-    try std.testing.expectEqualStrings("gemini", gemini.family);
-    try std.testing.expectEqualStrings("claude_gpt", route.poolOfModel("antigravity", "claude-sonnet-5-5").family);
+    try std.testing.expectEqualStrings("gemini", gemini.pool);
+    try std.testing.expectEqualStrings("claude_gpt", route.poolOfModel("antigravity", "claude-sonnet-5-5").pool);
 }
 
 test "check 8: a doubled recent multiplier is flagged as a price increase" {
@@ -137,7 +139,7 @@ test "check 8: a doubled recent multiplier is flagged as a price increase" {
         percent -= if (i < 6) 1 else 2;
     }
     const report = try t.run(arena.allocator(), readings.items, messages.items, t.default_plans);
-    try std.testing.expect(std.mem.indexOf(u8, report.pools[0].note, "model-a rose from 0.10 to 0.20 lately") != null);
+    try std.testing.expect(mem.find(u8, report.pools[0].note, "model-a rose from 0.10 to 0.20 lately") != null);
 }
 
 test "check 9: unusable readings are skipped" {
@@ -204,7 +206,7 @@ test "check 12: weekly and weekly_fable stay separate pools" {
     var arena = arenaFor();
     defer arena.deinit();
     const plain: t.Opts = .{ .provider = "anthropic", .row = "anthropic.weekly", .window = .weekly };
-    const fable: t.Opts = .{ .provider = "anthropic", .row = "anthropic.weekly_fable", .window = .weekly };
+    const fable: t.Opts = .{ .provider = "anthropic", .row = "anthropic.weekly_fable", .pool = "weekly_fable", .window = .weekly };
     const readings = [_]types.Reading{
         t.reading(t0, 100, plain),
         t.reading(t0 + hour, 99, plain),
@@ -238,10 +240,10 @@ test "check 14: all three windows calibrate to one 0.1x on one observation windo
     const week: t.Opts = .{ .window = .weekly };
     const five: t.Opts = .{ .window = .five_hour };
     const readings = [_]types.Reading{
-        t.reading(t0, 100, month),                t.reading(t0 + hour, 99, month),
-        t.reading(t0 + 2 * hour, 98, month),      t.reading(t0, 100, week),
-        t.reading(t0 + hour, 96, week),           t.reading(t0 + 2 * hour, 92, week),
-        t.reading(t0, 100, five),                 t.reading(t0 + hour, 60, five),
+        t.reading(t0, 100, month),           t.reading(t0 + hour, 99, month),
+        t.reading(t0 + 2 * hour, 98, month), t.reading(t0, 100, week),
+        t.reading(t0 + hour, 96, week),      t.reading(t0 + 2 * hour, 92, week),
+        t.reading(t0, 100, five),            t.reading(t0 + hour, 60, five),
         t.reading(t0 + 2 * hour, 20, five),
     };
     const messages = [_]route.PricedMessage{

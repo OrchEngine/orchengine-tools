@@ -1,7 +1,8 @@
 //! Per-model statistics over a pool's observations: weighted median rate, baseline, relative
 //! rates, price-change detection and the burn no model explains.
 const std = @import("std");
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const calibrate = @import("allowance_calibrate.zig");
 const observe = @import("allowance_observe.zig");
 const route = @import("allowance_route.zig");
@@ -26,6 +27,8 @@ pub const ModelStat = struct {
     samples: u32 = 0,
     /// Weighted median plan-month fraction burned per API dollar; null before any sample.
     rate: ?f64 = null,
+    /// Interquartile range of the samples' rates over their median: how well they agree.
+    spread: f64 = 0,
     api_usd: f64 = 0,
     change: ?Change = null,
 };
@@ -45,7 +48,7 @@ pub fn weightedMedian(arena: Allocator, values: []const f64, weights: []const f6
         pair.* = .{ .value = value, .weight = weight };
         total += weight;
     }
-    std.mem.sort(Weighted, pairs, {}, byValue);
+    mem.sort(Weighted, pairs, {}, byValue);
     if (total <= 0) return plainMedian(pairs);
     var cumulative: f64 = 0;
     for (pairs) |pair| {
@@ -62,13 +65,13 @@ fn plainMedian(sorted: []const Weighted) f64 {
 }
 
 fn sameModel(a: Observation, b: Observation) bool {
-    return std.mem.eql(u8, a.provider_id, b.provider_id) and std.mem.eql(u8, a.model_id, b.model_id);
+    return mem.eql(u8, a.provider_id, b.provider_id) and mem.eql(u8, a.model_id, b.model_id);
 }
 
 fn observationOrder(_: void, a: Observation, b: Observation) bool {
-    const by_provider = std.mem.order(u8, a.provider_id, b.provider_id);
+    const by_provider = mem.order(u8, a.provider_id, b.provider_id);
     if (by_provider != .eq) return by_provider == .lt;
-    const by_model = std.mem.order(u8, a.model_id, b.model_id);
+    const by_model = mem.order(u8, a.model_id, b.model_id);
     if (by_model != .eq) return by_model == .lt;
     return a.at_ms < b.at_ms;
 }
@@ -79,14 +82,14 @@ pub fn detectChange(arena: Allocator, rates: []const f64) !?Change {
     if (rates.len < recent_count + 3) return null;
     const recent = rates[rates.len - recent_count ..];
     const prior_end = rates.len - recent_count;
-    const prior = rates[prior_end -| prior_count .. prior_end];
+    const prior = rates[prior_end -| prior_count..prior_end];
     if (prior.len < 3) return null;
     const from = try weightedMedian(arena, prior, try ones(arena, prior.len)) orelse return null;
     const to = try weightedMedian(arena, recent, try ones(arena, recent.len)) orelse return null;
     if (from <= 0) return null;
     const ratio = to / from;
     if (ratio > change_ratio) return .{ .up = true, .from = from, .to = to };
-    if (ratio < 1 / change_ratio) return .{ .up = false, .from = from, .to = to };
+    if (ratio < 1.0 / change_ratio) return .{ .up = false, .from = from, .to = to };
     return null;
 }
 
@@ -94,6 +97,16 @@ fn ones(arena: Allocator, count: usize) ![]f64 {
     const weights = try arena.alloc(f64, count);
     @memset(weights, 1);
     return weights;
+}
+
+fn relativeSpread(arena: Allocator, values: []const f64) !f64 {
+    if (values.len < 2) return 0;
+    const sorted = try arena.dupe(f64, values);
+    mem.sort(f64, sorted, {}, std.sort.asc(f64));
+    const last = sorted.len - 1;
+    const median = (sorted[last / 2] + sorted[(last + 1) / 2]) / 2;
+    if (median <= 0) return 0;
+    return (sorted[last * 3 / 4] - sorted[last / 4]) / median;
 }
 
 fn statOf(arena: Allocator, run: []const Observation) !ModelStat {
@@ -110,6 +123,7 @@ fn statOf(arena: Allocator, run: []const Observation) !ModelStat {
         .model_id = run[0].model_id,
         .samples = @intCast(run.len),
         .rate = try weightedMedian(arena, values, weights),
+        .spread = try relativeSpread(arena, values),
         .api_usd = observed_usd,
         .change = try detectChange(arena, values),
     };
@@ -118,7 +132,7 @@ fn statOf(arena: Allocator, run: []const Observation) !ModelStat {
 /// One stat per model that has observations or API-priced usage, cheapest rate first.
 pub fn buildStats(arena: Allocator, collected: observe.Collected) ![]ModelStat {
     const sorted = try arena.dupe(Observation, collected.observations);
-    std.mem.sort(Observation, sorted, {}, observationOrder);
+    mem.sort(Observation, sorted, {}, observationOrder);
     var stats: std.ArrayList(ModelStat) = .empty;
     var start: usize = 0;
     while (start < sorted.len) {
@@ -128,7 +142,7 @@ pub fn buildStats(arena: Allocator, collected: observe.Collected) ![]ModelStat {
         start = end;
     }
     try applyTotals(arena, &stats, collected.totals);
-    std.mem.sort(ModelStat, stats.items, {}, cheaperFirst);
+    mem.sort(ModelStat, stats.items, {}, cheaperFirst);
     return stats.items;
 }
 
@@ -150,7 +164,7 @@ fn applyTotals(arena: Allocator, stats: *std.ArrayList(ModelStat), totals: []con
 
 fn find(stats: []ModelStat, provider_id: []const u8, model_id: []const u8) ?*ModelStat {
     for (stats) |*stat| {
-        if (std.mem.eql(u8, stat.provider_id, provider_id) and std.mem.eql(u8, stat.model_id, model_id)) return stat;
+        if (mem.eql(u8, stat.provider_id, provider_id) and mem.eql(u8, stat.model_id, model_id)) return stat;
     }
     return null;
 }
@@ -175,35 +189,54 @@ pub fn baseline(stats: []const ModelStat) ?ModelStat {
     return best;
 }
 
-fn rateOf(stats: []const ModelStat, model: observe.ModelTotal) ?f64 {
-    for (stats) |stat| {
-        if (std.mem.eql(u8, stat.provider_id, model.provider_id) and std.mem.eql(u8, stat.model_id, model.model_id)) return stat.rate;
-    }
-    return null;
-}
+/// How much of the burn the models leave unexplained.
+pub const Residual = struct {
+    /// Share (0..1) of the burn the models' median rates do not explain, counting every interval
+    /// holding a message of unknown login as unexplained.
+    unattributed: f64,
+    /// Share of the burn that fell in such intervals.
+    unassigned: f64,
+};
 
-/// Share (0..1) of the burn over `intervals` that the models' median rates leave unexplained.
-/// A model without a rate of its own is explained at the baseline's.
-pub fn unattributedShare(
+/// The residual over `intervals`. A model without a rate of its own is explained at the
+/// baseline's; with no baseline nothing is explained.
+pub fn residual(
     arena: Allocator,
     messages: []const route.PoolMessage,
     intervals: []const calibrate.Interval,
     plan_share: f64,
     stats: []const ModelStat,
-) !?f64 {
-    const base = baseline(stats) orelse return null;
+) !?Residual {
+    const base_rate = if (baseline(stats)) |base| base.rate else null;
     var consumed: f64 = 0;
     var explained: f64 = 0;
+    var blocked: f64 = 0;
     var tally: observe.Tally = .{};
     for (intervals) |interval| {
-        consumed += interval.delta / 100.0 * plan_share;
+        const burned = interval.delta / 100.0 * plan_share;
+        consumed += burned;
         try observe.tallyInterval(arena, &tally, messages, interval);
+        if (tally.foreign_count > 0) {
+            blocked += burned;
+            continue;
+        }
         for (tally.models.items) |model| {
-            explained += (rateOf(stats, model) orelse base.rate.?) * model.api_usd;
+            const rate = rateOf(stats, model) orelse base_rate orelse continue;
+            explained += rate * model.api_usd;
         }
     }
     if (consumed <= 0) return null;
-    return std.math.clamp(1 - explained / consumed, 0, 1);
+    return .{
+        .unattributed = std.math.clamp(1 - explained / consumed, 0, 1),
+        .unassigned = blocked / consumed,
+    };
+}
+
+fn rateOf(stats: []const ModelStat, model: observe.ModelTotal) ?f64 {
+    for (stats) |stat| {
+        if (mem.eql(u8, stat.provider_id, model.provider_id) and mem.eql(u8, stat.model_id, model.model_id)) return stat.rate;
+    }
+    return null;
 }
 
 test "weighted median follows the weights" {

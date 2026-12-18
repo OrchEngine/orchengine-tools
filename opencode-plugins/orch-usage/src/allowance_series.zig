@@ -1,10 +1,12 @@
 //! Turns sampled readings into consumption intervals, grouped into pools.
 //!
-//! A series is one row of one login (`row_id` + `credential_id`). Consecutive readings of a
+//! A series is one row of one login (`row_id` + `credential_id`); its pool comes from the
+//! reading's `pool`, never from parsing the row id. Consecutive readings of a
 //! series inside one reset epoch pair into intervals of percent consumed; a reading without a
-//! reset time never pairs. A pool is every series of one provider, model family and login.
+//! reset time never pairs. A pool is every series of one provider, pool name and login.
 const std = @import("std");
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const types = @import("types.zig");
 const calibrate = @import("allowance_calibrate.zig");
 
@@ -14,16 +16,10 @@ const Interval = calibrate.Interval;
 /// readings whose resets differ by less than this are the same epoch.
 pub const epoch_tolerance_ms: i64 = 120_000;
 
-/// Row-id segments that name a window itself rather than a pool inside the provider.
-const window_words = [_][]const u8{
-    "five_hour", "hour",   "hourly",  "day",  "daily",   "week",
-    "weekly",    "month",  "monthly", "year", "yearly",  "rolling",
-    "session",   "rpm",
-};
-
 pub const PoolKey = struct {
     provider_id: []const u8,
-    family: []const u8,
+    /// `Reading.pool`: "" meters the provider's whole quota, a name one of its pools.
+    pool: []const u8,
     credential_id: ?[]const u8,
 };
 
@@ -40,22 +36,6 @@ const SeriesEntry = struct {
     intervals: []const Interval,
 };
 
-/// The pool discriminator of a quota row: `google-agy.gemini.weekly` is "gemini",
-/// `anthropic.weekly_fable` is "weekly_fable", `opencode-go.five_hour` is "" (the segment
-/// names the window, not a pool).
-pub fn familyOfRow(provider_id: []const u8, row_id: []const u8, window: types.Window) []const u8 {
-    var rest = row_id;
-    if (rest.len > provider_id.len and std.mem.startsWith(u8, rest, provider_id) and rest[provider_id.len] == '.') {
-        rest = rest[provider_id.len + 1 ..];
-    }
-    if (std.mem.lastIndexOfScalar(u8, rest, '.')) |dot| return rest[0..dot];
-    if (rest.len == 0 or std.mem.eql(u8, rest, @tagName(window))) return "";
-    for (window_words) |word| {
-        if (std.mem.eql(u8, rest, word)) return "";
-    }
-    return rest;
-}
-
 fn sameEpoch(a: ?i64, b: ?i64) bool {
     const left = a orelse return false;
     const right = b orelse return false;
@@ -64,18 +44,18 @@ fn sameEpoch(a: ?i64, b: ?i64) bool {
 
 fn optionalEql(a: ?[]const u8, b: ?[]const u8) bool {
     if (a == null or b == null) return a == null and b == null;
-    return std.mem.eql(u8, a.?, b.?);
+    return mem.eql(u8, a.?, b.?);
 }
 
 fn optionalOrder(a: ?[]const u8, b: ?[]const u8) std.math.Order {
     if (a == null or b == null) return std.math.order(@intFromBool(a != null), @intFromBool(b != null));
-    return std.mem.order(u8, a.?, b.?);
+    return mem.order(u8, a.?, b.?);
 }
 
 fn seriesOrder(_: void, a: types.Reading, b: types.Reading) bool {
-    const by_provider = std.mem.order(u8, a.provider_id, b.provider_id);
+    const by_provider = mem.order(u8, a.provider_id, b.provider_id);
     if (by_provider != .eq) return by_provider == .lt;
-    const by_row = std.mem.order(u8, a.row_id, b.row_id);
+    const by_row = mem.order(u8, a.row_id, b.row_id);
     if (by_row != .eq) return by_row == .lt;
     const by_login = optionalOrder(a.credential_id, b.credential_id);
     if (by_login != .eq) return by_login == .lt;
@@ -83,8 +63,8 @@ fn seriesOrder(_: void, a: types.Reading, b: types.Reading) bool {
 }
 
 fn sameSeries(a: types.Reading, b: types.Reading) bool {
-    return std.mem.eql(u8, a.provider_id, b.provider_id) and
-        std.mem.eql(u8, a.row_id, b.row_id) and
+    return mem.eql(u8, a.provider_id, b.provider_id) and
+        mem.eql(u8, a.row_id, b.row_id) and
         optionalEql(a.credential_id, b.credential_id);
 }
 
@@ -92,7 +72,7 @@ fn usable(reading: types.Reading, only: ?[]const u8) bool {
     const window = reading.window orelse return false;
     if (calibrate.windowRank(window) == null) return false;
     if (!std.math.isFinite(reading.percent_remaining)) return false;
-    if (only) |provider| return std.mem.eql(u8, provider, reading.provider_id);
+    if (only) |provider| return mem.eql(u8, provider, reading.provider_id);
     return true;
 }
 
@@ -152,7 +132,7 @@ fn entryFor(arena: Allocator, run: []const types.Reading) !?SeriesEntry {
     return .{
         .key = .{
             .provider_id = last.provider_id,
-            .family = familyOfRow(last.provider_id, last.row_id, window),
+            .pool = last.pool,
             .credential_id = last.credential_id,
         },
         .window = window,
@@ -161,10 +141,10 @@ fn entryFor(arena: Allocator, run: []const types.Reading) !?SeriesEntry {
 }
 
 fn keyOrder(a: PoolKey, b: PoolKey) std.math.Order {
-    const by_provider = std.mem.order(u8, a.provider_id, b.provider_id);
+    const by_provider = mem.order(u8, a.provider_id, b.provider_id);
     if (by_provider != .eq) return by_provider;
-    const by_family = std.mem.order(u8, a.family, b.family);
-    if (by_family != .eq) return by_family;
+    const by_pool = mem.order(u8, a.pool, b.pool);
+    if (by_pool != .eq) return by_pool;
     return optionalOrder(a.credential_id, b.credential_id);
 }
 
@@ -180,7 +160,7 @@ fn seriesEntries(arena: Allocator, readings: []const types.Reading, only: ?[]con
     for (readings) |reading| {
         if (usable(reading, only)) try sorted.append(arena, reading);
     }
-    std.mem.sort(types.Reading, sorted.items, {}, seriesOrder);
+    mem.sort(types.Reading, sorted.items, {}, seriesOrder);
     var entries: std.ArrayList(SeriesEntry) = .empty;
     var start: usize = 0;
     while (start < sorted.items.len) {
@@ -189,7 +169,7 @@ fn seriesEntries(arena: Allocator, readings: []const types.Reading, only: ?[]con
         if (try entryFor(arena, sorted.items[start..end])) |entry| try entries.append(arena, entry);
         start = end;
     }
-    std.mem.sort(SeriesEntry, entries.items, {}, entryLess);
+    mem.sort(SeriesEntry, entries.items, {}, entryLess);
     return entries.items;
 }
 
@@ -229,7 +209,7 @@ fn windowsOf(arena: Allocator, group: []const SeriesEntry) ![]WindowIntervals {
 pub fn accountCount(readings: []const types.Reading, provider_id: []const u8) usize {
     var count: usize = 0;
     for (readings, 0..) |reading, index| {
-        if (!std.mem.eql(u8, reading.provider_id, provider_id)) continue;
+        if (!mem.eql(u8, reading.provider_id, provider_id)) continue;
         if (!firstOfLogin(readings[0..index], reading)) continue;
         count += 1;
     }
@@ -238,18 +218,10 @@ pub fn accountCount(readings: []const types.Reading, provider_id: []const u8) us
 
 fn firstOfLogin(earlier: []const types.Reading, reading: types.Reading) bool {
     for (earlier) |other| {
-        if (!std.mem.eql(u8, other.provider_id, reading.provider_id)) continue;
+        if (!mem.eql(u8, other.provider_id, reading.provider_id)) continue;
         if (optionalEql(other.credential_id, reading.credential_id)) return false;
     }
     return true;
-}
-
-test "familyOfRow separates pools from window names" {
-    try std.testing.expectEqualStrings("gemini", familyOfRow("google-agy", "google-agy.gemini.weekly", .weekly));
-    try std.testing.expectEqualStrings("weekly_fable", familyOfRow("anthropic", "anthropic.weekly_fable", .weekly));
-    try std.testing.expectEqualStrings("", familyOfRow("opencode-go", "opencode-go.five_hour", .five_hour));
-    try std.testing.expectEqualStrings("", familyOfRow("openai", "openai.weekly", .weekly));
-    try std.testing.expectEqualStrings("allowance", familyOfRow("copilot", "copilot.allowance", .monthly));
 }
 
 test "accountCount counts distinct logins per provider" {
