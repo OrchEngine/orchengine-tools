@@ -13,10 +13,14 @@
 //! _ = mem.indexOf(...); // reported
 //! ```
 //!
-//! Direct path renames are autofixed when the replacement is a drop-in
-//! expression. Deprecations whose replacement changes the call shape (for
-//! example `std.fmt.allocPrint` moving to `allocator.print`) are reported with
-//! guidance but are not automatically rewritten.
+//! The rule only reports; it does not autofix. Every diagnostic names the
+//! replacement (or carries guidance when the replacement changes the call shape,
+//! for example `std.fmt.allocPrint` moving to `allocator.print`) and the call
+//! site must be rewritten by hand.
+//!
+//! A replacement that is itself deprecated is followed to its final name, so
+//! `std.builtin.OptimizeMode` points at `std.lang.Optimize`, not at the
+//! intermediate `std.lang.OptimizeMode`.
 //!
 //! `tasks/deprecations-check.ts` diffs the table against the installed Zig's
 //! `lib/std` deprecation comments. Run it after a Zig bump and extend the table
@@ -25,7 +29,10 @@
 //! ### Limitations
 //! ZLint does not have a type checker. Deprecations of instance methods are
 //! matched by method name, which is best-effort: a user-defined
-//! `readAlloc` or `getLastOrNull` method may be reported. Deprecations that
+//! `readAlloc` or `getLastOrNull` method may be reported. The method-name
+//! fallback is only used when the receiver does not resolve to a `std` path;
+//! a chain that resolves to a real `std` declaration (for example
+//! `std.zig.ErrorBundle.readAlloc`) is judged by the path table alone. Deprecations that
 //! only apply to default struct initialization (for example
 //! `std.HashMapUnmanaged{}`) are not detected.
 //!
@@ -116,7 +123,7 @@ const MemberKv = struct { []const u8, MemberDeprecation };
 // audit.
 const deprecations = [_]Deprecation{
     // std (top level)
-    .{ .path = "DynamicBitSet", .replacement = "bit_set.DynamicManaged" },
+    .{ .path = "DynamicBitSet", .replacement = "bit_set.Dynamic", .note = "`Dynamic` takes the allocator as a parameter." },
     .{ .path = "DynamicBitSetUnmanaged", .replacement = "bit_set.Dynamic" },
     .{ .path = "StaticBitSet", .replacement = "bit_set.Static" },
     .{ .path = "ArrayHashMapUnmanaged", .replacement = "array_hash_map.Custom" },
@@ -217,7 +224,7 @@ const deprecations = [_]Deprecation{
     .{ .path = "bit_set.IntegerBitSet", .replacement = "bit_set.Integer" },
     .{ .path = "bit_set.ArrayBitSet", .replacement = "bit_set.Array" },
     .{ .path = "bit_set.DynamicBitSetUnmanaged", .replacement = "bit_set.Dynamic" },
-    .{ .path = "bit_set.DynamicBitSet", .replacement = "bit_set.DynamicManaged" },
+    .{ .path = "bit_set.DynamicBitSet", .replacement = "bit_set.Dynamic", .note = "`Dynamic` takes the allocator as a parameter." },
     .{ .path = "bit_set.DynamicManaged", .replacement = "bit_set.Dynamic", .note = "`Dynamic` takes the allocator as a parameter." },
 
     // std.lang / std.meta / std.unicode / std.zig
@@ -589,6 +596,54 @@ fn buildAbsolute(buf: []u8, replacement: []const u8, remaining: []const []const 
     return buf[0..len];
 }
 
+const max_replacement_hops = 8;
+
+const Resolved = struct {
+    /// Replacement path below `std`, including any `remaining` segments.
+    path: []const u8,
+    /// Number of further deprecation entries followed past `entry`.
+    hops: usize,
+};
+
+/// Follow `entry`'s replacement (plus the unmatched `remaining` segments) to a
+/// name that is not itself deprecated.
+///
+/// The replacement of one entry can be the key of another, for example
+/// `std.builtin.OptimizeMode` -> `std.lang.OptimizeMode` -> `std.lang.Optimize`.
+/// Suggesting the intermediate name would send the user straight into another
+/// diagnostic. The walk stops at a non-std replacement, at a note-only entry,
+/// and after `max_replacement_hops` so a cycle in the table cannot loop.
+fn resolveReplacement(
+    bufs: *[2][192]u8,
+    entry: Deprecation,
+    remaining: []const []const u8,
+) ?Resolved {
+    var segments: [13][]const u8 = undefined;
+    if (remaining.len + 1 > segments.len) return null;
+    segments[0] = entry.replacement;
+    @memcpy(segments[1..][0..remaining.len], remaining);
+
+    var which: usize = 0;
+    var cur = joinSegments(&bufs[which], segments[0 .. remaining.len + 1]) orelse return null;
+    var hops: usize = 0;
+    while (hops < max_replacement_hops) : (hops += 1) {
+        const m = findMatch(cur) orelse break;
+        if (!m.entry.is_std_path or m.entry.replacement.len == 0) break;
+
+        const rest = cur[m.matched_end..];
+        const next_buf = &bufs[1 - which];
+        if (m.entry.replacement.len + rest.len > next_buf.len) break;
+        @memcpy(next_buf[0..m.entry.replacement.len], m.entry.replacement);
+        @memcpy(next_buf[m.entry.replacement.len..][0..rest.len], rest);
+        const next = next_buf[0 .. m.entry.replacement.len + rest.len];
+        if (mem.eql(u8, next, cur)) break;
+
+        cur = next;
+        which = 1 - which;
+    }
+    return .{ .path = cur, .hops = hops };
+}
+
 fn buildDisplay(
     buf: []u8,
     source_prefix: []const u8,
@@ -598,6 +653,12 @@ fn buildDisplay(
 ) ?[]const u8 {
     if (entry.replacement.len == 0) return "";
     if (!entry.is_std_path) return entry.replacement;
+
+    var resolve_bufs: [2][192]u8 = undefined;
+    const resolved = resolveReplacement(&resolve_bufs, entry, remaining) orelse return null;
+    if (resolved.hops > 0) {
+        return buildAbsolute(buf, resolved.path, &.{});
+    }
 
     if (isSameNamespace(entry, matched_key)) {
         const dot = mem.findScalarLast(u8, source_prefix, '.') orelse return entry.replacement;
@@ -712,23 +773,21 @@ pub fn runOnNode(_: *const NoDeprecated, wrapper: NodeWrapper, ctx: *LinterConte
     }
 
     const chain = getChain(ctx, wrapper.idx) orelse return;
+    // A receiver that does not resolve to a `std` path is an unknown type, so
+    // fall back to matching the method name.
     const exp = expandChain(ctx, chain) orelse {
         maybeReportMember(ctx, chain);
         return;
     };
 
+    // From here the chain resolves to a real `std` path. The path table is
+    // authoritative: a declaration that is not in it is not deprecated, even
+    // when its name collides with a deprecated method elsewhere (for example
+    // `std.zig.ErrorBundle.readAlloc` versus `std.Io.Reader.readAlloc`).
     var path_buf: [192]u8 = undefined;
-    const path = joinSegments(&path_buf, exp.rel[0..exp.rel_len]) orelse {
-        maybeReportMember(ctx, chain);
-        return;
-    };
-
-    if (findMatch(path)) |match| {
-        reportPath(ctx, chain, exp, path, match);
-        return;
-    }
-
-    maybeReportMember(ctx, chain);
+    const path = joinSegments(&path_buf, exp.rel[0..exp.rel_len]) orelse return;
+    const match = findMatch(path) orelse return;
+    reportPath(ctx, chain, exp, path, match);
 }
 
 fn maybeReportMember(ctx: *LinterContext, chain: Chain) void {
@@ -776,6 +835,22 @@ test NoDeprecated {
         ,
         \\fn copy(reader: Reader) !void {
         \\    _ = try reader.readAllocAll(1);
+        \\}
+        \\
+        ,
+        // `std.zig.ErrorBundle.readAlloc` is current API: the receiver resolves
+        // to a real std path that is not in the table, so the `readAlloc`
+        // method-name fallback must not apply.
+        \\const std = @import("std");
+        \\fn load(r: *std.Io.Reader, gpa: std.mem.Allocator) !void {
+        \\    _ = try std.zig.ErrorBundle.readAlloc(r, gpa, 0, 0);
+        \\}
+        \\
+        ,
+        \\const std = @import("std");
+        \\const ErrorBundle = std.zig.ErrorBundle;
+        \\fn load(r: *std.Io.Reader, gpa: std.mem.Allocator) !void {
+        \\    _ = try ErrorBundle.readAlloc(r, gpa, 0, 0);
         \\}
         \\
         ,
@@ -894,9 +969,89 @@ test NoDeprecated {
             ,
             .count = 1,
         },
+        .{
+            // A deprecated method on a receiver of unknown type still matches by
+            // name.
+            .source =
+            \\fn copy(reader: Reader) !void {
+            \\    _ = try reader.readAlloc(1);
+            \\}
+            \\
+            ,
+            .count = 1,
+        },
+        .{
+            // The documented `std` path for the same method name is still
+            // reported through the path table.
+            .source =
+            \\const std = @import("std");
+            \\fn copy(r: *std.Io.Reader) !void {
+            \\    _ = try std.Io.Reader.readAlloc(r, 1);
+            \\}
+            \\
+            ,
+            .count = 1,
+        },
     };
 
     for (fail) |case| {
         try support.expectFailCount(testing.allocator, rule_value, case.source, case.count);
     }
+}
+
+test "no replacement is itself deprecated" {
+    const testing = std.testing;
+
+    for (deprecations) |entry| {
+        if (!entry.is_std_path or entry.replacement.len == 0) continue;
+        if (findMatch(entry.replacement)) |m| {
+            std.debug.print(
+                "`std.{s}` suggests `std.{s}`, which is deprecated (`{s}`)\n",
+                .{ entry.path, entry.replacement, m.entry.path },
+            );
+            return error.ReplacementIsDeprecated;
+        }
+    }
+
+    for (members) |entry| {
+        if (entry.replacement.len == 0) continue;
+        if (member_map.get(entry.replacement) != null) {
+            std.debug.print(
+                "`{s}` suggests `{s}`, which is deprecated\n",
+                .{ entry.name, entry.replacement },
+            );
+            return error.ReplacementIsDeprecated;
+        }
+    }
+
+    // The walk must also settle for every entry and for every tail segment a
+    // caller can append, e.g. `std.builtin` + `OptimizeMode`.
+    var bufs: [2][192]u8 = undefined;
+    for (deprecations) |entry| {
+        if (!entry.is_std_path or entry.replacement.len == 0) continue;
+        const resolved = resolveReplacement(&bufs, entry, &.{}) orelse return error.ReplacementTooLong;
+        try testing.expect(resolved.hops < max_replacement_hops);
+    }
+}
+
+test "replacements are resolved transitively" {
+    const testing = std.testing;
+    var bufs: [2][192]u8 = undefined;
+
+    // `std.builtin` -> `std.lang`, and `std.lang.OptimizeMode` -> `std.lang.Optimize`.
+    const builtin_entry = deprecation_map.get("builtin").?;
+    const resolved = resolveReplacement(&bufs, builtin_entry, &.{"OptimizeMode"}).?;
+    try testing.expectEqualStrings("lang.Optimize", resolved.path);
+    try testing.expectEqual(@as(usize, 1), resolved.hops);
+
+    // A replacement that is already final is returned unchanged.
+    const bufprint_entry = deprecation_map.get("fmt.bufPrint").?;
+    const plain = resolveReplacement(&bufs, bufprint_entry, &.{}).?;
+    try testing.expectEqualStrings("mem.print", plain.path);
+    try testing.expectEqual(@as(usize, 0), plain.hops);
+
+    // Two chained renames collapse to the last name.
+    const dynamic_entry = deprecation_map.get("bit_set.DynamicBitSet").?;
+    const dynamic = resolveReplacement(&bufs, dynamic_entry, &.{}).?;
+    try testing.expectEqualStrings("bit_set.Dynamic", dynamic.path);
 }
