@@ -109,6 +109,20 @@ pub fn cooldownOutcome(arena: Allocator, name: []const u8, state: State, now_ms:
     return .{ .failure = try arena.print("{s} is rate limiting quota checks, retry in {s}", .{ name, retry }) };
 }
 
+/// What a source shows when its last success is younger than the minimum
+/// fetch spacing: those rows, `stale`, with "cached 3m ago" and no request.
+/// Null when it has no usable cache (then the caller fetches).
+pub fn spacingOutcome(arena: Allocator, state: State, spacing_ms: i64, now_ms: i64) Allocator.Error!?rows_mod.Outcome {
+    const last_ok = state.last_ok_ms orelse return null;
+    const age = now_ms - last_ok;
+    if (age < 0 or age >= spacing_ms) return null;
+    const json = state.last_rows_json orelse return null;
+    const cached = try rowsFromJson(arena, json) orelse return null;
+    const detail = try arena.print("cached {s} ago", .{try rows_mod.durationText(arena, age)});
+    for (cached) |*row| row.detail_text = detail;
+    return .{ .rows = cached };
+}
+
 // --- database --------------------------------------------------------------
 
 /// The state of each key, in order; a key with no stored state, and every key
@@ -288,4 +302,25 @@ test "state round trips through the history database" {
     const reset = try load(arena, testing.io, db_path, &keys);
     try testing.expectEqual(@as(?i64, null), reset[0].retry_after_ms);
     try testing.expectEqual(@as(u32, 0), reset[0].strikes);
+}
+
+test "inside the minimum spacing the last good rows are served, stale, with their age" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const rows = sampleRows();
+    const minute = std.time.ms_per_min;
+    const state = succeeded(try rowsToJson(arena, &rows), 10 * minute);
+    const outcome = (try spacingOutcome(arena, state, 5 * minute, 12 * minute)).?;
+    try testing.expectEqual(@as(usize, 2), outcome.rows.len);
+    for (outcome.rows) |row| {
+        try testing.expect(row.stale);
+        try testing.expectEqualStrings("cached 2m ago", row.detail_text);
+    }
+    // Old enough, never succeeded, clock went backwards, or no usable cache: fetch.
+    try testing.expect(try spacingOutcome(arena, state, 5 * minute, 15 * minute) == null);
+    try testing.expect(try spacingOutcome(arena, .{}, 5 * minute, 12 * minute) == null);
+    try testing.expect(try spacingOutcome(arena, state, 5 * minute, 9 * minute) == null);
+    try testing.expect(try spacingOutcome(arena, succeeded("{bad", 10 * minute), 5 * minute, 12 * minute) == null);
 }
