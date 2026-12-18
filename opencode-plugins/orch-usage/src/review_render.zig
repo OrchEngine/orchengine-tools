@@ -20,6 +20,7 @@ pub fn markdown(arena: Allocator, w: *Io.Writer, report: review_types.ReviewRepo
     try w.print("_Generated {s} · list value is an estimate for comparison, not the weighted Go allowance or your invoice._\n\n", .{
         try review_time.formatStamp(arena, report.generated_at_ms),
     });
+    for (report.notes) |item| try w.print("> ⚠ {s}\n\n", .{item});
     try quotaSection(w, report);
     try totalsSection(arena, w, report);
     try review_render_cost.activity(arena, w, report);

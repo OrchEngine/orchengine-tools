@@ -24,6 +24,7 @@ pub const Inputs = struct {
     quota: []const review_types.QuotaLine = &.{},
     labels: []const review_types.SessionLabel = &.{},
     done: []const review_types.DoneItem = &.{},
+    notes: []const []const u8 = &.{},
 };
 
 fn byListUsd(_: void, left: review_types.SessionMetrics, right: review_types.SessionMetrics) bool {
@@ -198,6 +199,7 @@ pub fn build(arena: Allocator, inputs: Inputs) Allocator.Error!review_types.Revi
         .label_summary = rollup.summary,
         .unlabeled_sessions = rollup.unlabeled,
         .done = inputs.done,
+        .notes = inputs.notes,
     };
     report.categories_text = try review_render_cost.categoriesText(arena, report);
     report.experiments = try review_experiments.suggest(arena, report);

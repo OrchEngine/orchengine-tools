@@ -25,6 +25,8 @@ fn pct(arena: Allocator, value: f64) Allocator.Error![]const u8 {
 
 pub fn text(arena: Allocator, w: *Io.Writer, report: Report) Error!void {
     try w.print("AI usage — {s} ({s})\n\n", .{ report.day, report.timezone });
+    for (report.notes) |item| try w.print("⚠ {s}\n", .{item});
+    if (report.notes.len > 0) try w.writeByte('\n');
     try quota(w, report);
     try summary(arena, w, report);
     try tokens(arena, w, report);

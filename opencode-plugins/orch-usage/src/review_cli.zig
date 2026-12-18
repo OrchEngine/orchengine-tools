@@ -130,14 +130,20 @@ pub fn buildReport(ctx: Context, args: review_args.Args, range: review_time.Rang
     const loaded = try opencode_review_db.load(ctx.arena, ctx.io, try dbPath(ctx, args), range.from, range.to);
     const table = try pricing.PriceTable.loadLeaky(ctx.arena);
     review_metrics.priceSessions(&table, loaded.sessions);
+    const labels = try review_state.loadLabels(ctx.arena, ctx.io, try paths.reviewState(ctx.arena, ctx.env, "labels.json"));
+    const done = try review_state.listDone(ctx.arena, ctx.io, try paths.reviewState(ctx.arena, ctx.env, "done.json"), range.from, range.to);
+    var notes: std.ArrayList([]const u8) = .empty;
+    if (labels.problem) |problem| try notes.append(ctx.arena, try review_state.note(ctx.arena, .labels, problem));
+    if (done.problem) |problem| try notes.append(ctx.arena, try review_state.note(ctx.arena, .done, problem));
     return review_report.build(ctx.arena, .{
         .sessions = loaded.sessions,
         .range = range,
         .now_ms = ctx.now_ms,
         .timezone = try review_time.timezoneName(ctx.arena, ctx.env, ctx.now_ms),
         .quota = try quotaLines(ctx, args),
-        .labels = try review_state.loadLabels(ctx.arena, ctx.io, try paths.reviewState(ctx.arena, ctx.env, "labels.json")),
-        .done = try review_state.listDone(ctx.arena, ctx.io, try paths.reviewState(ctx.arena, ctx.env, "done.json"), range.from, range.to),
+        .labels = labels.items,
+        .done = done.items,
+        .notes = notes.items,
     });
 }
 

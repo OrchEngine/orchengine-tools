@@ -25,9 +25,28 @@ pub fn labels(ctx: Context, args: Args) !void {
     return review_context.fail(ctx, "Unknown labels subcommand \"{s}\".", .{sub});
 }
 
+/// A writer refused a state file it could not read; say which file and that
+/// it was left as it was.
+const StateError = review_state.Error || review_context.UsageError;
+
+fn refused(ctx: Context, path: []const u8, err: review_state.Error) StateError {
+    const why = switch (err) {
+        error.StateUnreadable => "cannot be read",
+        error.StateCorrupt => "is not valid JSON of the expected shape",
+        error.StateOtherVersion => "has an unsupported version",
+        else => return err,
+    };
+    return review_context.fail(ctx, "{s} {s}; it was left unchanged. Repair or move it aside, then retry.", .{ path, why });
+}
+
 fn listLabels(ctx: Context, path: []const u8) !void {
-    const all = try review_state.loadLabels(ctx.arena, ctx.io, path);
-    if (all.len == 0) return ctx.out.writeAll("No labels yet.\n");
+    const loaded = try review_state.loadLabels(ctx.arena, ctx.io, path);
+    if (loaded.problem) |problem| try ctx.out.print("{s}\n", .{try review_state.note(ctx.arena, .labels, problem)});
+    const all = loaded.items;
+    if (all.len == 0) {
+        if (loaded.problem == null) try ctx.out.writeAll("No labels yet.\n");
+        return;
+    }
     for (all) |label| {
         try ctx.out.print("{s}: {s}", .{ label.session_id, @tagName(label.outcome) });
         if (label.task_type) |task| try ctx.out.print(" · {s}", .{task});
@@ -48,7 +67,7 @@ fn setLabel(ctx: Context, args: Args, path: []const u8) !void {
         .task_type = nonEmpty(args.task),
         .updated_at_ms = ctx.now_ms,
     };
-    try review_state.setLabel(ctx.arena, ctx.io, path, label);
+    review_state.setLabel(ctx.arena, ctx.io, path, label) catch |err| return refused(ctx, path, err);
     try ctx.out.print("{s}: {s}", .{ session_id, @tagName(outcome) });
     if (label.note) |note| try ctx.out.print(" · {s}", .{note});
     try ctx.out.writeByte('\n');
@@ -56,7 +75,7 @@ fn setLabel(ctx: Context, args: Args, path: []const u8) !void {
 
 fn removeLabel(ctx: Context, args: Args, path: []const u8) !void {
     const session_id = args.operand(2) orelse return review_context.fail(ctx, "Usage: labels remove <session-id>", .{});
-    const removed = try review_state.removeLabel(ctx.arena, ctx.io, path, session_id);
+    const removed = review_state.removeLabel(ctx.arena, ctx.io, path, session_id) catch |err| return refused(ctx, path, err);
     try ctx.out.print("{s}: {s}\n", .{ session_id, if (removed) "removed" else "no label" });
 }
 
@@ -77,15 +96,20 @@ fn addDone(ctx: Context, args: Args, path: []const u8) !void {
     const text = mem.trim(u8, try mem.join(ctx.arena, " ", args.positional[@min(2, args.positional.len)..]), " \t\r\n");
     if (text.len == 0) return review_context.fail(ctx, "Usage: done add <text> [--session ID] [--tag TAG]", .{});
     const tags: []const []const u8 = if (nonEmpty(args.tag)) |tag| &.{tag} else &.{};
-    const item = try review_state.addDone(ctx.arena, ctx.io, path, ctx.now_ms, text, nonEmpty(args.session), tags);
+    const item = review_state.addDone(ctx.arena, ctx.io, path, ctx.now_ms, text, nonEmpty(args.session), tags) catch |err| return refused(ctx, path, err);
     try ctx.out.print("{s}: {s}\n", .{ item.id, item.text });
 }
 
 fn listDone(ctx: Context, args: Args, path: []const u8) !void {
     const days = std.fmt.parseInt(i64, args.days orelse "30", 10) catch return review_context.fail(ctx, "--days must be an integer.", .{});
     const range = try review_time.lastDaysRange(ctx.arena, days, ctx.now_ms);
-    const items = try review_state.listDone(ctx.arena, ctx.io, path, range.from, range.to);
-    if (items.len == 0) return ctx.out.writeAll("No done items in this range.\n");
+    const loaded = try review_state.listDone(ctx.arena, ctx.io, path, range.from, range.to);
+    if (loaded.problem) |problem| try ctx.out.print("{s}\n", .{try review_state.note(ctx.arena, .done, problem)});
+    const items = loaded.items;
+    if (items.len == 0) {
+        if (loaded.problem == null) try ctx.out.writeAll("No done items in this range.\n");
+        return;
+    }
     for (items) |item| {
         try ctx.out.print("{s}  {s}", .{ try review_time.formatDateTime(ctx.arena, item.created_at_ms), item.text });
         if (item.session_id) |id| try ctx.out.print("  ({s})", .{id});

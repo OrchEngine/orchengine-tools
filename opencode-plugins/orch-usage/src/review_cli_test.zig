@@ -4,6 +4,7 @@ const std = @import("std");
 const mem = std.mem;
 const Io = std.Io;
 const review_cli = @import("review_cli.zig");
+const review_state = @import("review_state.zig");
 const review_testing = @import("review_testing.zig");
 
 const t0 = review_testing.t0;
@@ -117,4 +118,44 @@ test "doctor summarises the database" {
     try std.testing.expect(mem.find(u8, report, "Sessions: 1") != null);
     try std.testing.expect(mem.find(u8, report, "Assistant messages: 2") != null);
     try std.testing.expect(mem.find(u8, report, "deepseek-v4.1-flash (2)") != null);
+}
+
+fn stateFile(harness: *Harness, name: []const u8) ![]const u8 {
+    const arena = harness.scope.arena();
+    return arena.print("{s}/opencode-usage-review/{s}", .{ harness.env.get("XDG_STATE_HOME").?, name });
+}
+
+fn bytesOf(harness: *Harness, path: []const u8) ![]const u8 {
+    return Io.Dir.cwd().readFileAlloc(std.testing.io, path, harness.scope.arena(), .limited(1 << 20));
+}
+
+test "a corrupt labels or done file is reported and never overwritten" {
+    const harness = try Harness.init();
+    defer harness.deinit();
+    try seed(harness);
+    const db = harness.scope.fixture.path;
+    const labels_path = try stateFile(harness, "labels.json");
+    const done_path = try stateFile(harness, "done.json");
+    const labels_bytes = "{\"version\":1,\"sessions\":{\"ses_cli\":{\"outcome\":\"useful\",";
+    const done_bytes = "{\"version\":7,\"items\":[]}";
+    try review_state.writeAtomic(std.testing.io, labels_path, labels_bytes);
+    try review_state.writeAtomic(std.testing.io, done_path, done_bytes);
+
+    try std.testing.expectError(error.UsageShown, harness.run(&.{ "labels", "set", "ses_cli", "rework" }));
+    try std.testing.expectError(error.UsageShown, harness.run(&.{ "labels", "remove", "ses_cli" }));
+    try std.testing.expectError(error.UsageShown, harness.run(&.{ "done", "add", "keep", "me" }));
+    try std.testing.expectEqualStrings(labels_bytes, try bytesOf(harness, labels_path));
+    try std.testing.expectEqualStrings(done_bytes, try bytesOf(harness, done_path));
+
+    const listed = try harness.run(&.{ "labels", "list" });
+    try std.testing.expect(mem.find(u8, listed, "Labels could not be read") != null);
+    const done_listed = try harness.run(&.{ "done", "list" });
+    try std.testing.expect(mem.find(u8, done_listed, "Done items could not be read") != null);
+
+    const json = try harness.run(&.{ "report", "--day", "2026-11-05", "--json", "--no-quota", "--no-save", "--db", db });
+    const parsed = try std.json.parseFromSliceLeaky(struct { notes: []const []const u8 }, harness.scope.arena(), json, .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqual(@as(usize, 2), parsed.notes.len);
+    const markdown = try harness.run(&.{ "report", "--day", "2026-11-05", "--no-quota", "--no-save", "--db", db });
+    try std.testing.expect(mem.find(u8, markdown, "> ⚠ Labels could not be read") != null);
+    try std.testing.expectEqualStrings(labels_bytes, try bytesOf(harness, labels_path));
 }

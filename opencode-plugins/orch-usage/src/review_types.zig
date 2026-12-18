@@ -261,4 +261,7 @@ pub const ReviewReport = struct {
     unlabeled_sessions: u32 = 0,
     done: []const DoneItem = &.{},
     experiments: []const []const u8 = &.{},
+    /// Things the reader should know about the report itself, such as a state
+    /// file that could not be read; empty when everything loaded.
+    notes: []const []const u8 = &.{},
 };
