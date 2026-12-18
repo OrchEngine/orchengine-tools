@@ -387,6 +387,7 @@ pub const Model = struct {
             // trailing run of the root's components.
             if (std.Io.Dir.path.isAbsolute(path)) return null;
             const relative = std.Io.Dir.path.resolveAlloc(self.gpa, &.{path}) catch return null;
+            defer self.gpa.free(relative);
             const head = mem.cutSuffix(u8, self.root, relative) orelse return null;
             return if (mem.endsWith(u8, head, std.Io.Dir.path.sep_str)) file_idx else null;
         }
@@ -587,6 +588,8 @@ test "single-file mode resolves relative finding paths" {
         .settings = .{},
     };
     const file_idx = try m.addFile(m.root, "");
+    // Lookups own their allocations; the testing allocator reports leaks.
+    m.gpa = std.testing.allocator;
 
     for ([_][]const u8{ "/repo/src/a.zig", "a.zig", "src/a.zig", "./src/a.zig" }) |path| {
         try std.testing.expectEqual(file_idx, m.fileIndexByPath(path));
