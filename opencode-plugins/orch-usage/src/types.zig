@@ -59,6 +59,10 @@ pub const Row = struct {
     value_text: []const u8,
     /// Ready to show: "resets in 3h 12m" (relative to `generated_at_ms`), or "".
     detail_text: []const u8 = "",
+    /// True when this is the last good reading served from the cache because
+    /// the provider is rate limiting (`detail_text` says how old it is). A
+    /// stale row is shown but never recorded as a new reading.
+    stale: bool = false,
 };
 
 pub const ProviderResult = struct {

@@ -126,10 +126,15 @@ fn runQuota(arena: Allocator, io: Io, env: *const std.process.Environ.Map, optio
     else
         try opencode_db.readCredentials(arena, io, try paths.opencodeDb(arena, env));
 
-    const snapshot = try providers.fetchAll(arena, io, env, creds, now_ms, options.provider);
+    // The same file keeps rate-limit cooldowns; without it quota checks still work.
+    const history_path: ?[]const u8 = paths.historyDb(arena, env) catch |err| blk: {
+        std.log.warn("history database path unavailable: {t}", .{err});
+        break :blk null;
+    };
+    const snapshot = try providers.fetchAll(arena, io, env, creds, now_ms, options.provider, history_path);
     if (options.record) {
         const readings = try history.readingsFromSnapshot(arena, snapshot);
-        try history.record(arena, io, try paths.historyDb(arena, env), readings);
+        try history.record(arena, io, history_path orelse return error.HistoryPathUnavailable, readings);
     }
     if (options.json) {
         try std.json.Stringify.value(snapshot, .{}, out);

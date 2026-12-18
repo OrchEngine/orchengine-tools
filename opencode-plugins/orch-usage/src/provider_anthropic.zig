@@ -148,7 +148,7 @@ pub fn parseCredentialsFile(text: []const u8, arena: Allocator) Allocator.Error!
             const expires = http.num(candidate, "expiresAt") orelse http.num(candidate, "expires_at");
             return .{
                 .access = access,
-                .expires_ms = if (expires) |e| @intFromFloat(e) else null,
+                .expires_ms = if (expires) |e| http.checkedInt(e) else null,
                 .subscription = http.str(candidate, "subscriptionType"),
                 .tier = http.str(candidate, "rateLimitTier"),
             };
@@ -173,6 +173,17 @@ fn readCredentialsFile(arena: Allocator, io: std.Io, path: []const u8) Allocator
     const token = try parseCredentialsFile(text, arena) orelse
         return .{ .unusable = "Claude Code credentials file has no access token" };
     return .{ .token = token };
+}
+
+/// The access token in Claude Code's credentials file for `login`, if it uses
+/// one and the file is readable. Only for the caller's scrub list.
+pub fn fileToken(arena: Allocator, io: std.Io, login: Login) ?[]const u8 {
+    const path = login.file_path orelse return null;
+    const found = readCredentialsFile(arena, io, path) catch return null;
+    return switch (found) {
+        .token => |token| token.access,
+        else => null,
+    };
 }
 
 fn subscriptionLabel(arena: Allocator, subscription: ?[]const u8) Allocator.Error!?[]const u8 {
@@ -201,7 +212,7 @@ pub fn fetchLogin(arena: Allocator, client: *std.http.Client, login: Login, now_
         token = .{
             .access = http.credentialStr(cred.value, "access") orelse
                 return .{ .failure = "login has no access token, sign in again" },
-            .expires_ms = if (http.credentialNum(cred.value, "expires")) |e| @intFromFloat(e) else null,
+            .expires_ms = if (http.credentialNum(cred.value, "expires")) |e| http.checkedInt(e) else null,
             .subscription = http.credentialStr(cred.value, "subscriptionType"),
             .tier = http.credentialStr(cred.value, "rateLimitTier"),
         };
@@ -221,7 +232,7 @@ pub fn fetchLogin(arena: Allocator, client: *std.http.Client, login: Login, now_
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failure = http.sendFailureText(err) },
     };
-    if (!reply.ok()) return .{ .failure = try http.failureText(arena, "Anthropic", reply.status) };
+    if (!reply.ok()) return http.failureOutcome(arena, "Anthropic", reply, now_ms);
 
     const key = if (login.credential) |cred| try rows_mod.credentialKey(arena, cred.id) else standalone_key;
     const alias = if (login.credential) |cred| rows_mod.aliasOf(cred.label, provider_name) else null;
@@ -578,4 +589,13 @@ test "logins that cannot be queried make no request" {
     try testing.expect(mem.find(u8, missing.failure, "not found") != null);
     const standalone = try fetchLogin(arena, &client, .{ .credential = null, .file_path = missing_path }, test_now_ms);
     try testing.expect(standalone == .skip);
+}
+
+test "absurd expiry numbers never panic" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const token = (try parseCredentialsFile("{\"claudeAiOauth\":{\"accessToken\":\"tok\",\"expiresAt\":1e300}}", arena)).?;
+    try testing.expectEqual(@as(?i64, null), token.expires_ms);
 }
