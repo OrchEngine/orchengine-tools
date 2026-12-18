@@ -9,6 +9,9 @@ plugin's RPC `orchengine.usage` returns and computes nothing:
 - **Allowance view** (`/allowance-panel`, or the panel's *Allowance* button): per pool its
   `label`, `summary_text`, `note`, each model's `value_text`, confidence and samples, and
   `unattributed_text` when non-empty.
+- **Review view** (`/review-panel`, or the *Review* tab, in the panel and the usage window): a
+  Today / Yesterday / 7 days picker over `review` RPC answers: quota lines, "at a glance"
+  totals, top sessions, models, outcomes and experiments, all as the server's `*_text` fields.
 - **Composer pill**: the lowest row's `value_text` (the session provider's when the host says
   which), with a warning tone under 25% and danger under 10%.
 - **Model picker meter**: `Models.SetGoUsage` from the `opencode-go` rows, when all three windows exist.

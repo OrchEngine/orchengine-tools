@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { meter, modelOptions, poolOptions, quotaOptions } from "../tui-view.js";
+import { meter, modelOptions, poolOptions, quotaOptions, REVIEW_RANGES, reviewOptions } from "../tui-view.js";
 
 const fixture = (/** @type {string} */ name) =>
   JSON.parse(readFileSync(fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url)), "utf8"));
@@ -43,4 +43,26 @@ test("allowance pools and models are drawn from the report", () => {
   const models = modelOptions(pools[0]);
   assert.equal(models[0]?.footer, "0.12x");
   assert.equal(models[1]?.description, "low confidence, 1 samples");
+});
+
+test("review options draw the server's texts: quota, at a glance, top sessions, models, outcomes, ranges", () => {
+  const options = reviewOptions(fixture("review.json"));
+  const by = (/** @type {string} */ value) => options.find((option) => option.value === value);
+  assert.equal(by("quota:openai.weekly")?.footer, "18% left ⚠");
+  assert.equal(by("quota:openai.weekly")?.description, "resets Dec 19, 15:04");
+  assert.deepEqual(by("totals"), {
+    title: "3 sessions (+1 subagents)",
+    value: "totals",
+    description: "active 1.5h · inactive 1h",
+    footer: "$12.50",
+    category: "At a glance",
+  });
+  assert.equal(by("session:ses_a")?.description, "1.1h · 3 redundant reads");
+  assert.equal(by("session:ses_b")?.footer, "$3.40 · useful");
+  assert.equal(by("session:ses_free"), undefined, "sessions without value are not top sessions");
+  assert.equal(by("model:openai/gpt-5#high")?.footer, "$12.50");
+  assert.equal(by("label:useful")?.description, "1 sessions");
+  assert.equal(by("label:unlabeled")?.description, "1 sessions");
+  assert.equal(by("experiment:0")?.title, "Try range reads before full-file reads");
+  assert.deepEqual(options.filter((option) => option.category === "Range").map((option) => option.value), REVIEW_RANGES.map((range) => range.value));
 });

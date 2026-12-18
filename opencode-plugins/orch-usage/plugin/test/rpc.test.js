@@ -8,7 +8,7 @@ const validate = (schema, value) => schema["~standard"].validate(value);
 
 test("the RPC id and methods are the ones the UIs call", () => {
   assert.equal(USAGE_RPC_ID, "orchengine.usage");
-  assert.deepEqual(Object.keys(UsageRpc.methods).sort(), ["allowance", "refresh", "snapshot"]);
+  assert.deepEqual(Object.keys(UsageRpc.methods).sort(), ["allowance", "refresh", "review", "snapshot"]);
   assert.deepEqual(Object.keys(UsageRpc.events), ["changed"]);
 });
 
@@ -31,4 +31,12 @@ test("outputs and the changed event need a state", () => {
   assert.ok(validate(UsageRpc.methods.refresh.output, { snapshot: 3, error: null, refreshing: false }).issues);
   assert.ok(!validate(UsageRpc.methods.allowance.output, { report: null, error: "x" }).issues);
   assert.ok(validate(UsageRpc.methods.allowance.output, { report: 1, error: null }).issues);
+});
+
+test("review input and output are checked", () => {
+  assert.deepEqual(validate(UsageRpc.methods.review.input, undefined), { value: {} });
+  assert.ok(!validate(UsageRpc.methods.review.input, { day: "today" }).issues);
+  assert.ok(validate(UsageRpc.methods.review.input, { days: "7" }).issues);
+  assert.ok(!validate(UsageRpc.methods.review.output, { report: null, error: "x" }).issues);
+  assert.ok(validate(UsageRpc.methods.review.output, { report: 3, error: null }).issues);
 });

@@ -1,14 +1,14 @@
 // @ts-check
 /**
- * OpenCode TUI part of orch-usage: two dialogs that draw what the server plugin's RPC returns
+ * OpenCode TUI part of orch-usage: three dialogs (quota, allowance, usage review) that draw what the server plugin's RPC returns
  * (`label`, `value_text`, `detail_text`, `percent_remaining`; allowance pools and models). No
  * quota logic and no JSX: only OpenCode's dialog API. Reach them from the command palette
- * ("Quota limits", "Allowance multipliers"); the `/quota` and `/allowance` slash commands come
+ * ("Quota limits", "Allowance multipliers", "Usage review"); the `/quota`, `/allowance` and `/usage-review` slash commands come
  * from the server plugin and post the same data as text.
  */
 import { Plugin } from "@opencode/plugin/tui";
 import { UsageRpc } from "./rpc.js";
-import { modelOptions, poolOptions, quotaOptions, REFRESH } from "./tui-view.js";
+import { modelOptions, poolOptions, quotaOptions, REFRESH, REVIEW_RANGES, reviewOptions } from "./tui-view.js";
 
 const CALL_TIMEOUT_MS = 90_000;
 
@@ -71,6 +71,24 @@ export default Plugin.define({
       }
     }
 
+    async function openReview() {
+      let input = REVIEW_RANGES[0].input;
+      for (;;) {
+        const { report, error } = await rpc().review(input, callOptions());
+        if (!report) {
+          await api.ui.dialog.alert({ title: "Usage review", message: error ?? "No review data." });
+          return;
+        }
+        const choice = await api.ui.dialog.select({
+          title: `Usage review: ${report.day} (${report.timezone})`,
+          options: reviewOptions(report),
+        });
+        const range = REVIEW_RANGES.find((candidate) => candidate.value === choice);
+        if (!range) return;
+        input = range.input;
+      }
+    }
+
     api.keymap.layer(() => ({
       mode: "global",
       commands: [
@@ -87,6 +105,13 @@ export default Plugin.define({
           group: "Usage",
           palette: true,
           run: () => openAllowance().catch(fail),
+        },
+        {
+          id: "orch-usage.review",
+          title: "Usage review",
+          group: "Usage",
+          palette: true,
+          run: () => openReview().catch(fail),
         },
       ],
     }));

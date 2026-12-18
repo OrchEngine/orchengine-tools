@@ -90,3 +90,76 @@ export function modelOptions(pool) {
   }));
 }
 
+
+/** The review's ranges, as RPC inputs. */
+export const REVIEW_RANGES = [
+  { value: "range:today", title: "Today", input: { day: "today" } },
+  { value: "range:yesterday", title: "Yesterday", input: { day: "yesterday" } },
+  { value: "range:7", title: "Last 7 days", input: { days: 7 } },
+];
+
+const TOP_SESSIONS = 5;
+const TOP_MODELS = 3;
+
+/**
+ * The review dialog's options: the server's texts, grouped. Sessions come in the report's order
+ * (highest list value first); only sessions with value are listed.
+ * @param {import("./types.js").ReviewReport} report
+ */
+export function reviewOptions(report) {
+  /** @type {Array<{ title: string, value: string, description?: string, footer?: string, category?: string }>} */
+  const options = [];
+  for (const line of report.quota) {
+    options.push({
+      title: line.label,
+      value: `quota:${line.row_id}`,
+      description: line.detail_text || undefined,
+      footer: line.low ? `${line.value_text} ⚠` : line.value_text,
+      category: "Quota",
+    });
+  }
+  const totals = report.totals;
+  options.push({
+    title: `${totals.sessions} sessions${totals.subagent_sessions > 0 ? ` (+${totals.subagent_sessions} subagents)` : ""}`,
+    value: "totals",
+    description: `active ${totals.active_text} · inactive ${totals.idle_text}`,
+    footer: totals.list_text,
+    category: "At a glance",
+  });
+  for (const session of report.sessions.filter((one) => one.list_usd > 0).slice(0, TOP_SESSIONS)) {
+    options.push({
+      title: session.title,
+      value: `session:${session.session_id}`,
+      description: [session.active_text, ...session.flags].join(" · "),
+      footer: session.outcome ? `${session.list_text} · ${session.outcome}` : session.list_text,
+      category: "Top sessions",
+    });
+  }
+  for (const model of report.models.slice(0, TOP_MODELS)) {
+    options.push({ title: model.key, value: `model:${model.key}`, footer: model.list_text, category: "Models" });
+  }
+  for (const label of report.label_summary) {
+    options.push({
+      title: label.outcome,
+      value: `label:${label.outcome}`,
+      description: `${label.sessions} sessions`,
+      footer: label.list_text,
+      category: "Outcomes",
+    });
+  }
+  if (report.unlabeled_sessions > 0) {
+    options.push({
+      title: "unlabeled",
+      value: "label:unlabeled",
+      description: `${report.unlabeled_sessions} sessions`,
+      category: "Outcomes",
+    });
+  }
+  for (const [index, item] of report.experiments.entries()) {
+    options.push({ title: item, value: `experiment:${index}`, category: "Experiments" });
+  }
+  for (const range of REVIEW_RANGES) {
+    options.push({ title: range.title, value: range.value, category: "Range" });
+  }
+  return options;
+}

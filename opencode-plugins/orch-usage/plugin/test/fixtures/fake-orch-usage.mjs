@@ -38,5 +38,11 @@ if (command === "quota" || command === "allowance") {
   else process.stdout.write(`${command} text report\n`);
   process.exit(0);
 }
+if (command === "review") {
+  if (args.includes("--json")) {
+    process.stdout.write(`${JSON.stringify(JSON.parse(readFileSync(join(here, "review.json"), "utf8")))}\n`);
+  } else process.stdout.write("# AI usage review\n\nreview markdown\n");
+  process.exit(0);
+}
 process.stderr.write(`unknown command ${command}\n`);
 process.exit(2);
