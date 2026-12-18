@@ -2,10 +2,10 @@
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
-const types = @import("types.zig");
-const text = @import("text.zig");
-const t = @import("allowance_testing.zig");
 const route = @import("allowance_route.zig");
+const t = @import("allowance_testing.zig");
+const text = @import("text.zig");
+const types = @import("types.zig");
 
 const hour = t.hour;
 const t0 = t.t0;
@@ -59,6 +59,9 @@ test "check 2: the cheaper model sorts first and relatives use the baseline" {
     try std.testing.expectEqualStrings("model-a", pool.models[0].model_id);
     try expectApprox(2.0, t.modelNamed(pool, "model-b").?.relative.?, 1e-9);
     try std.testing.expectEqualStrings("model-a", pool.baseline_model.?);
+    try std.testing.expectEqualStrings("$20/mo · baseline model-a · observed on the monthly window", pool.summary_text);
+    // The mixed last interval is the only burn the medians do not fully explain.
+    try std.testing.expectEqualStrings("3% of burn unattributed", pool.unattributed_text);
 }
 
 test "check 3: the terminal text renders both models" {

@@ -3,10 +3,10 @@ const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const Writer = std.Io.Writer;
-const types = @import("types.zig");
 const calibrate = @import("allowance_calibrate.zig");
 const models = @import("allowance_models.zig");
 const plans_mod = @import("allowance_plans.zig");
+const types = @import("types.zig");
 
 const high_intervals = 8;
 const medium_intervals = 3;
@@ -79,6 +79,33 @@ pub fn poolLabel(arena: Allocator, provider_id: []const u8, pool: []const u8, lo
         try arena.dupe(u8, name);
     const id = login orelse return head;
     return arena.print("{s} (login {s})", .{ head, id[0..@min(id.len, 8)] });
+}
+
+/// "12% of burn unattributed", or "" when nothing is unexplained.
+pub fn unattributedText(arena: Allocator, share: f64) ![]const u8 {
+    if (share < 0.005) return "";
+    return arena.print("{d:.0}% of burn unattributed", .{share * 100});
+}
+
+fn priceText(arena: Allocator, usd: f64) ![]const u8 {
+    if (usd == @round(usd)) return arena.print("${d:.0}/mo", .{usd});
+    return arena.print("${d:.2}/mo", .{usd});
+}
+
+/// One line for the pool header: "$20/mo · baseline gpt-5.5 · observed on the 5-hour window".
+pub fn summaryText(
+    arena: Allocator,
+    price: ?plans_mod.Price,
+    baseline_model: ?[]const u8,
+    calibration: ?calibrate.Calibration,
+) ![]const u8 {
+    var aw: Writer.Allocating = .init(arena);
+    const out = &aw.writer;
+    const plan = if (price) |known| try priceText(arena, known.usd) else "no plan price";
+    try out.writeAll(plan);
+    if (baseline_model) |model| try out.print(" · baseline {s}", .{model});
+    if (calibration) |c| try out.print(" · observed on the {s} window", .{windowName(c.observe)});
+    return aw.toOwnedSlice();
 }
 
 /// Everything a pool note may say.

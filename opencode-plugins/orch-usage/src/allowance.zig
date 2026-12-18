@@ -8,8 +8,6 @@
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
-const types = @import("types.zig");
-const pricing = @import("pricing.zig");
 const calibrate = @import("allowance_calibrate.zig");
 const format = @import("allowance_format.zig");
 const models = @import("allowance_models.zig");
@@ -17,6 +15,8 @@ const observe = @import("allowance_observe.zig");
 const plans_mod = @import("allowance_plans.zig");
 const route = @import("allowance_route.zig");
 const series = @import("allowance_series.zig");
+const pricing = @import("pricing.zig");
+const types = @import("types.zig");
 
 pub const PricedMessage = route.PricedMessage;
 pub const Plans = plans_mod.Plans;
@@ -105,6 +105,8 @@ fn buildPool(arena: Allocator, context: Context, pool: series.Pool) !types.Allow
         .baseline_model = if (models.baseline(stats)) |b| b.model_id else null,
         .models = try modelRows(arena, stats, if (price) |p| p.usd else null),
         .unattributed_share = if (residual) |r| r.unattributed else 0,
+        .unattributed_text = try format.unattributedText(arena, if (residual) |r| r.unattributed else 0),
+        .summary_text = try format.summaryText(arena, price, if (models.baseline(stats)) |b| b.model_id else null, calibration),
         .note = try format.poolNote(arena, .{
             .calibration = calibration,
             .price = price,

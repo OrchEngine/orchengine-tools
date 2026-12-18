@@ -7,8 +7,8 @@
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
-const types = @import("types.zig");
 const calibrate = @import("allowance_calibrate.zig");
+const types = @import("types.zig");
 
 const Interval = calibrate.Interval;
 

@@ -2,9 +2,9 @@
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
-const types = @import("types.zig");
 const allowance = @import("allowance.zig");
 const plans_mod = @import("allowance_plans.zig");
+const types = @import("types.zig");
 
 pub const hour: i64 = 3_600_000;
 pub const t0: i64 = 1_700_000_000_000;
