@@ -5,8 +5,12 @@ set -euo pipefail
 src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 dir="${TOOLS_BIN:-$src/bin}"
 mkdir -p "$dir"
+# A relative TOOLS_BIN is relative to the caller, not to the source directory.
+dir="$(cd "$dir" && pwd)"
 
 cd "$src"
-zig build -Doptimize=ReleaseSafe
-cp "$src/zig-out/bin/zigdepends" "$dir/zigdepends"
+zig build zigdepends -Doptimize=ReleaseSafe
+# Rename into place so a rebuild works while the old binary is still running.
+cp "$src/zig-out/bin/zigdepends" "$dir/zigdepends.$$"
+mv -f "$dir/zigdepends.$$" "$dir/zigdepends"
 echo "$dir/zigdepends"

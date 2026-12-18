@@ -187,10 +187,12 @@ visible as import boundaries.
 
 ```bash
 ~/Projects/orchengine-tools/zig/zigdepends-build
-# installs zig/bin/zigdepends
+# builds only zigdepends and installs zig/bin/zigdepends
 ```
 
-`zigdepends` is also a wrapper that builds on first use:
+`zigdepends` is also a wrapper that builds on first use and rebuilds when
+`src/`, `build.zig`, or `build.zig.zon` is newer than the binary. Both scripts
+use `$TOOLS_BIN` instead of `zig/bin` when it is set:
 
 ```bash
 ~/Projects/orchengine-tools/zig/zigdepends ~/Projects/orchengine-zig
@@ -311,9 +313,10 @@ Stable project rule IDs:
 - `architecture`
 - `test-only-import`
 
-`import-cycle`, `module-cycle`, and `test-only-import` are implemented. The
-other IDs are schema-ready for their rule tickets. `project_rules` sets each
-rule's severity (`error`, `warning`, `note`). Unknown IDs are rejected.
+All of them are implemented except `architecture`, which is schema-ready for
+its rule ticket: config accepts it, but it produces no findings.
+`project_rules` sets each rule's severity (`error`, `warning`, `note`). Unknown
+IDs are rejected.
 
 `module-cycle` aggregates resolved imports between top-level facades/modules and
 reports SCC cycles such as `editor, workflowlower`. It is advisory by default:
@@ -342,9 +345,17 @@ ownership cards/signals, field graph, and `--diff` struct changes skip it.
 Public types are API and always shown.
 
 `suppressions` entries require `rule`, `key`, and `reason`. The key is the
-stable identity of the finding: sorted cycle members for cycles, the function
-name for uncalled functions, or `<file>:<alias>` for test-only imports. Unknown
-rules, missing keys, and missing reasons fail config loading before analysis.
+stable identity of the finding, with parts of a cycle key joined by `,`:
+
+- `import-cycle` — the sorted file paths;
+- `module-cycle` — the sorted module list;
+- `call-cycle` — the members as `<file>:<name>` (`<file>:<Type>.<name>` for
+  methods), sorted by file and then name;
+- `uncalled-private-function` — `<file>:<name>`;
+- `test-only-import` — `<file>:<alias>`, or `<file>:<raw>` for a direct import.
+
+Unknown rules, missing keys, and missing reasons fail config loading before
+analysis.
 Suppressed findings stay visible in the report with their reason and do not
 affect `--check` or debt.
 
