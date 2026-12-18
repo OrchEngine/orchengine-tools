@@ -114,6 +114,10 @@ export function createUsageService(options) {
   let error = null;
   /** @type {Promise<UsageState> | undefined} */
   let inFlight;
+  /** Whether the running pass resolves logins afresh. */
+  let inFlightForced = false;
+  /** @type {Promise<UsageState> | undefined} A forced pass queued behind an unforced one. */
+  let queuedForced;
   /** @type {ReturnType<typeof setInterval> | undefined} */
   let timer;
 
@@ -160,10 +164,24 @@ export function createUsageService(options) {
    * and gets its result, so two runs never `--record` at once. `force`: resolve the logins
    * again, as a manual refresh does.
    * @param {{ force?: boolean }} [refreshOptions]
+   * @returns {Promise<UsageState>}
    */
   function refresh(refreshOptions = {}) {
+    const force = refreshOptions.force === true;
+    if (inFlight && force && !inFlightForced) {
+      // A forced refresh (new logins) must not reuse the running pass's resolved logins: queue
+      // one forced pass after it. Further forced callers join that queued pass.
+      if (!queuedForced) {
+        queuedForced = inFlight.then(/** @returns {Promise<UsageState>} */ () => {
+          queuedForced = undefined;
+          return refresh({ force: true });
+        });
+      }
+      return queuedForced;
+    }
     if (!inFlight) {
-      const run = refreshOnce(refreshOptions.force === true).then(async () => {
+      inFlightForced = force;
+      const run = refreshOnce(force).then(async () => {
         inFlight = undefined;
         const result = state();
         try {
