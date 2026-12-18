@@ -4,6 +4,16 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // `@cImport` is gone in Zig 0.17, so the SQLite header is translated by the build system.
+    const sqlite_c = b.addTranslateC(.{
+        .root_source_file = b.path("src/c.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const c_mod = sqlite_c.createModule();
+    c_mod.linkSystemLibrary("sqlite3", .{});
+
     const mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -11,6 +21,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     mod.linkSystemLibrary("sqlite3", .{});
+    mod.addImport("c", c_mod);
     const exe = b.addExecutable(.{
         .name = "orch-usage",
         .root_module = mod,
@@ -28,6 +39,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     test_mod.linkSystemLibrary("sqlite3", .{});
+    test_mod.addImport("c", c_mod);
     const tests = b.addTest(.{ .root_module = test_mod });
     const run_tests = b.addRunArtifact(tests);
     // The import guard in unit_tests.zig reads src/, which the Run step cache does
