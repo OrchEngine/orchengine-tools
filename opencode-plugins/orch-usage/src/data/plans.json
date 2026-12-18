@@ -1,0 +1,11 @@
+{
+  "providers": {
+    "openai": 20,
+    "anthropic": 20,
+    "google-agy": 20,
+    "opencode-go": 10,
+    "copilot": 10
+  },
+  "pools": {},
+  "credentials": {}
+}
