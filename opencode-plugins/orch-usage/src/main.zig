@@ -15,6 +15,9 @@ const opencode_db = @import("opencode_db.zig");
 const history = @import("history.zig");
 const allowance = @import("allowance.zig");
 const text = @import("text.zig");
+comptime {
+    _ = @import("pricing.zig");
+}
 
 const usage =
     \\usage: orch-usage <command> [options]
