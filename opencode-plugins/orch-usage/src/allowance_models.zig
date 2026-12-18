@@ -4,6 +4,7 @@ const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const calibrate = @import("allowance_calibrate.zig");
+const joint = @import("allowance_joint.zig");
 const observe = @import("allowance_observe.zig");
 const route = @import("allowance_route.zig");
 
@@ -31,6 +32,11 @@ pub const ModelStat = struct {
     spread: f64 = 0,
     api_usd: f64 = 0,
     change: ?Change = null,
+    /// 16th and 84th percentile of `rate` when it comes from the joint fit.
+    low: ?f64 = null,
+    high: ?f64 = null,
+    /// The clean-interval median, kept beside the joint `rate` as a cross-check.
+    clean_rate: ?f64 = null,
 };
 
 const Weighted = struct { value: f64, weight: f64 };
@@ -146,6 +152,22 @@ pub fn buildStats(arena: Allocator, collected: observe.Collected) ![]ModelStat {
     return stats.items;
 }
 
+/// Replaces each fitted model's rate with the joint fit's, which also counts mixed intervals:
+/// samples become the intervals the model had spend in, spread its relative uncertainty. The
+/// clean-interval median stays in `clean_rate`.
+pub fn applyJoint(stats: []ModelStat, fitted: joint.Fit) void {
+    for (fitted.models) |model| {
+        const stat = find(stats, model.provider_id, model.model_id) orelse continue;
+        stat.clean_rate = stat.rate;
+        stat.rate = model.rate;
+        stat.low = model.low;
+        stat.high = model.high;
+        stat.samples = model.samples;
+        stat.spread = if (model.rate > 0) (model.high - model.low) / (2 * model.rate) else 0;
+    }
+    mem.sort(ModelStat, stats, {}, cheaperFirst);
+}
+
 /// Totals cover every interval the pool was observed on, so they replace the observed sums;
 /// a model that only has priced usage still gets a row, without samples.
 fn applyTotals(arena: Allocator, stats: *std.ArrayList(ModelStat), totals: []const observe.ModelTotal) !void {
@@ -162,7 +184,7 @@ fn applyTotals(arena: Allocator, stats: *std.ArrayList(ModelStat), totals: []con
     }
 }
 
-fn find(stats: []ModelStat, provider_id: []const u8, model_id: []const u8) ?*ModelStat {
+pub fn find(stats: []ModelStat, provider_id: []const u8, model_id: []const u8) ?*ModelStat {
     for (stats) |*stat| {
         if (mem.eql(u8, stat.provider_id, provider_id) and mem.eql(u8, stat.model_id, model_id)) return stat;
     }
@@ -187,6 +209,20 @@ pub fn baseline(stats: []const ModelStat) ?ModelStat {
         if (better) best = stat;
     }
     return best;
+}
+
+/// The pool's blended plan-month fraction burned per API dollar: every rated model's rate
+/// weighted by its API spend. Null when no rated model has spend.
+pub fn blendedRate(stats: []const ModelStat) ?f64 {
+    var burned: f64 = 0;
+    var spent: f64 = 0;
+    for (stats) |stat| {
+        const rate = stat.rate orelse continue;
+        burned += rate * stat.api_usd;
+        spent += stat.api_usd;
+    }
+    if (spent <= 0 or burned <= 0) return null;
+    return burned / spent;
 }
 
 /// How much of the burn the models leave unexplained.

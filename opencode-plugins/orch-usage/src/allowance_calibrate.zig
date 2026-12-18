@@ -14,6 +14,9 @@ pub const Interval = struct {
     from_ms: i64,
     to_ms: i64,
     delta: f64,
+    /// True when a reading bounding the interval carried decimals, so the provider reports
+    /// more than whole percents and `delta` is trustworthy to far better than half a point.
+    precise: bool = false,
 };
 
 /// One window's burn: `intervals` are the spans a model can be credited with (only where the

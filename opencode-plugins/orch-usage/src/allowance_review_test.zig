@@ -1,7 +1,8 @@
 //! Regression tests for the estimator review findings (epoch starts, idle spans in calibration,
 //! login counting cost).
 const std = @import("std");
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const route = @import("allowance_route.zig");
 const t = @import("allowance_testing.zig");
 const types = @import("types.zig");

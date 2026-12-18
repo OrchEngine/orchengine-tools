@@ -139,6 +139,8 @@ pub fn collect(arena: Allocator, messages: []const PoolMessage, intervals: []con
     return .{ .observations = observations.items, .totals = totals.items };
 }
 
+pub const addTotal = mergeTotal;
+
 fn mergeTotal(arena: Allocator, list: *std.ArrayList(ModelTotal), model: ModelTotal) !void {
     for (list.items) |*total| {
         if (!mem.eql(u8, total.provider_id, model.provider_id)) continue;

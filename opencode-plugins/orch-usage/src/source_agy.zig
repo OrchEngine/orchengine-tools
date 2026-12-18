@@ -10,8 +10,8 @@ const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const Io = std.Io;
-const logs = @import("source_logs.zig");
 const paths = @import("paths.zig");
+const logs = @import("source_logs.zig");
 const types = @import("types.zig");
 
 const transcript_name = "transcript_full.jsonl";
@@ -64,7 +64,7 @@ fn collectFile(scratch: Allocator, arena: Allocator, collector: *logs.Collector,
         const parsed = std.json.parseFromSliceLeaky(Line, line_arena.allocator(), line, .{ .ignore_unknown_fields = true }) catch continue;
         const step = parsed.step_index orelse continue;
         // Transient: the collector copies the id and key when the step is first seen.
-        const key = try std.fmt.allocPrint(line_arena.allocator(), "{s}:{d}", .{ conversation, step });
+        const key = try line_arena.allocator().print("{s}:{d}", .{ conversation, step });
         const message = messageOf(parsed, conversation, key) orelse continue;
         try collector.add(arena, key, message);
     }
@@ -93,7 +93,7 @@ fn messageOf(line: Line, conversation: []const u8, id: []const u8) ?types.Messag
 // --- tests -----------------------------------------------------------------
 
 fn stepLine(arena: Allocator, step: u64, created: []const u8, model: []const u8, input: u64, output: u64) ![]const u8 {
-    return std.fmt.allocPrint(arena,
+    return arena.print(
         \\{{"step_index":{d},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"{s}","model":"{s}","input_tokens":{d},"cache_read_tokens":50,"output_tokens":{d},"content":"SECRET"}}
     , .{ step, created, model, input, output });
 }
@@ -108,7 +108,7 @@ test "agy transcripts: model steps become google-agy messages with the effort st
     const io = std.testing.io;
     try tmp.dir.createDirPath(io, "home/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs");
     try tmp.dir.createDirPath(io, "home/.gemini/antigravity/brain/conv-2/.system_generated/logs");
-    const body = try std.mem.join(arena, "\n", &.{
+    const body = try mem.join(arena, "\n", &.{
         try stepLine(arena, 1, "2023-11-14T22:13:20Z", "gemini-4-neon-low", 100, 7),
         \\{"step_index":2,"source":"USER_EXPLICIT","created_at":"2023-11-14T22:13:21Z","input_tokens":5}
         ,

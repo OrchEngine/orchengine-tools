@@ -119,7 +119,7 @@ fn intervalBetween(prev: types.Reading, cur: types.Reading, window: types.Window
     if (sameEpoch(prev.resets_at_ms, cur.resets_at_ms)) {
         const delta = prev.percent_remaining - cur.percent_remaining;
         if (delta <= 0 and !tracked) return null;
-        return .{ .from_ms = prev.t_ms, .to_ms = cur.t_ms, .delta = @max(delta, 0) };
+        return .{ .from_ms = prev.t_ms, .to_ms = cur.t_ms, .delta = @max(delta, 0), .precise = hasDecimals(prev.percent_remaining) or hasDecimals(cur.percent_remaining) };
     }
     return epochStart(prev, cur, window);
 }
@@ -136,7 +136,13 @@ fn epochStart(prev: types.Reading, cur: types.Reading, window: types.Window) ?In
     const contiguous = @abs(cur_reset - prev_reset - length) <= calibrate.lengthToleranceMs(window);
     const from = if (contiguous) prev_reset else cur_reset - length;
     if (from <= prev.t_ms or from >= cur.t_ms) return null;
-    return .{ .from_ms = from, .to_ms = cur.t_ms, .delta = 100 - cur.percent_remaining };
+    return .{ .from_ms = from, .to_ms = cur.t_ms, .delta = 100 - cur.percent_remaining, .precise = hasDecimals(cur.percent_remaining) };
+}
+
+/// A percent with a fractional part can only come from a provider that reports more than
+/// whole percents (the ones that do not never produce one).
+fn hasDecimals(percent: f64) bool {
+    return percent != @round(percent);
 }
 
 fn pairIntervals(arena: Allocator, kept: []const types.Reading, window: types.Window, tracked: bool) ![]Interval {
@@ -290,4 +296,23 @@ test "pools carry the number of logins of their provider" {
     try std.testing.expectEqual(@as(usize, 1), pools[0].accounts);
     try std.testing.expectEqual(@as(usize, 2), pools[1].accounts);
     try std.testing.expectEqual(@as(usize, 2), pools[2].accounts);
+}
+
+test "intervals between decimal readings are flagged precise, whole percents are not" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const rows = [_]types.Reading{
+        .{ .t_ms = 0, .row_id = "anthropic.weekly", .provider_id = "anthropic", .window = .weekly, .percent_remaining = 80, .resets_at_ms = 9_000_000 },
+        .{ .t_ms = 1000, .row_id = "anthropic.weekly", .provider_id = "anthropic", .window = .weekly, .percent_remaining = 79.4, .resets_at_ms = 9_000_000 },
+        .{ .t_ms = 2000, .row_id = "anthropic.weekly", .provider_id = "anthropic", .window = .weekly, .percent_remaining = 78.4, .resets_at_ms = 9_000_000 },
+        .{ .t_ms = 0, .row_id = "openai.weekly", .provider_id = "openai", .window = .weekly, .percent_remaining = 80, .resets_at_ms = 9_000_000 },
+        .{ .t_ms = 1000, .row_id = "openai.weekly", .provider_id = "openai", .window = .weekly, .percent_remaining = 79, .resets_at_ms = 9_000_000 },
+    };
+    const pools = try buildPools(arena.allocator(), &rows, null);
+    try std.testing.expectEqual(@as(usize, 2), pools.len);
+    const anthropic = pools[0].windows[0].intervals;
+    try std.testing.expectEqual(@as(usize, 2), anthropic.len);
+    // A decimal on either end is enough; a whole-percent provider never has one.
+    try std.testing.expect(anthropic[0].precise and anthropic[1].precise);
+    try std.testing.expect(!pools[1].windows[0].intervals[0].precise);
 }

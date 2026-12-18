@@ -9,8 +9,8 @@ const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const Io = std.Io;
-const logs = @import("source_logs.zig");
 const paths = @import("paths.zig");
+const logs = @import("source_logs.zig");
 const types = @import("types.zig");
 
 const Usage = struct {
@@ -61,7 +61,7 @@ fn collectFile(scratch: Allocator, arena: Allocator, collector: *logs.Collector,
         _ = line_arena.reset(.retain_capacity);
         const parsed = std.json.parseFromSliceLeaky(Line, line_arena.allocator(), line, .{ .ignore_unknown_fields = true }) catch continue;
         const message = messageOf(parsed) orelse continue;
-        const key = try std.fmt.allocPrint(line_arena.allocator(), "{s}|{s}", .{ message.id, parsed.requestId orelse "" });
+        const key = try line_arena.allocator().print("{s}|{s}", .{ message.id, parsed.requestId orelse "" });
         try collector.add(arena, key, message);
     }
 }
@@ -94,7 +94,7 @@ fn messageOf(line: Line) ?types.Message {
 // --- tests -----------------------------------------------------------------
 
 fn fixtureLine(arena: Allocator, output: u64, id: []const u8, timestamp: []const u8, model: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(arena,
+    return arena.print(
         \\{{"type":"assistant","timestamp":"{s}","sessionId":"s1","requestId":"r1","message":{{"id":"{s}","model":"{s}","content":[{{"type":"text","text":"SECRET"}}],"usage":{{"input_tokens":10,"output_tokens":{d},"cache_read_input_tokens":100,"cache_creation_input_tokens":40,"cache_creation":{{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":30}}}}}}}}
     , .{ timestamp, id, model, output });
 }
@@ -108,7 +108,7 @@ test "claude logs: content-block repeats merge, synthetic and non-usage lines ar
     defer tmp.cleanup();
     const io = std.testing.io;
     try tmp.dir.createDirPath(io, "claude/projects/p1/subagents");
-    const body = try std.mem.join(arena, "\n", &.{
+    const body = try mem.join(arena, "\n", &.{
         try fixtureLine(arena, 5, "m1", "2023-11-14T22:13:20.000Z", "claude-sonnet-5-5"),
         try fixtureLine(arena, 80, "m1", "2023-11-14T22:13:25.000Z", "claude-sonnet-5-5"),
         try fixtureLine(arena, 7, "m2", "2023-11-14T22:14:00.000Z", "<synthetic>"),

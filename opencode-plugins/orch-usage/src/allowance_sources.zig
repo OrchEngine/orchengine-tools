@@ -10,9 +10,9 @@ const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const Io = std.Io;
-const logs = @import("source_logs.zig");
 const source_agy = @import("source_agy.zig");
 const source_claude_code = @import("source_claude_code.zig");
+const logs = @import("source_logs.zig");
 const types = @import("types.zig");
 
 /// A database message this close before the first log message may be the same request as a
@@ -28,20 +28,29 @@ const Source = struct {
     /// Database providers that run the tool: their messages are in the log.
     covered_providers: []const []const u8,
     read: ReadFn,
+    /// A limit of the log for the pools whose id ends with `caveat_pool`; said in their note.
+    caveat: []const u8 = "",
+    caveat_pool: []const u8 = "",
 };
 
 const claude_providers = [_][]const u8{ "claude-agent", "claude-code" };
 const agy_providers = [_][]const u8{ "antigravity", "antigravity-acp", "google-agy" };
 
+/// Anthropic bills cache writes, but Antigravity transcripts only count cache reads, so Claude
+/// spend seen there leaves out the writes.
+const agy_caveat = "Claude cache writes are not logged by Antigravity, so Claude prices here are floors.";
+
 const sources = [_]Source{
     .{ .quota_provider = "anthropic", .label = "Claude Code logs", .covered_providers = &claude_providers, .read = source_claude_code.read },
-    .{ .quota_provider = "google-agy", .label = "Antigravity transcripts", .covered_providers = &agy_providers, .read = source_agy.read },
+    .{ .quota_provider = "google-agy", .label = "Antigravity transcripts", .covered_providers = &agy_providers, .read = source_agy.read, .caveat = agy_caveat, .caveat_pool = "claude_gpt" },
 };
 
 /// A quota provider whose messages came from a log.
 pub const Used = struct {
     provider_id: []const u8,
     label: []const u8,
+    caveat: []const u8 = "",
+    caveat_pool: []const u8 = "",
 };
 
 pub const Collected = struct {
@@ -65,7 +74,7 @@ pub fn collect(
         const log = try source.read(scratch, arena, io, env, range);
         if (log.len == 0) continue;
         messages = try replaceCovered(arena, messages, source, log);
-        try used.append(arena, .{ .provider_id = source.quota_provider, .label = source.label });
+        try used.append(arena, .{ .provider_id = source.quota_provider, .label = source.label, .caveat = source.caveat, .caveat_pool = source.caveat_pool });
     }
     return .{ .messages = messages, .used = used.items };
 }
@@ -87,19 +96,23 @@ fn isCovered(source: Source, message: types.Message) bool {
     return false;
 }
 
-/// The report with each pool's note saying where its messages came from.
+/// The report with each pool's note saying where its messages came from (and what that
+/// source leaves out).
 pub fn annotate(arena: Allocator, report: types.AllowanceReport, used: []const Used) !types.AllowanceReport {
     const pools = try arena.dupe(types.AllowancePool, report.pools);
     for (pools) |*pool| {
-        const label = labelOf(used, providerOf(pool.id));
-        pool.note = if (pool.note.len == 0)
-            try arena.print("Messages from {s}.", .{label})
-        else
-            try arena.print("{s} Messages from {s}.", .{ pool.note, label });
+        const source = sourceOf(used, providerOf(pool.id));
+        const prefix = if (pool.note.len == 0) "" else try arena.print("{s} ", .{pool.note});
+        pool.note = try arena.print("{s}Messages from {s}.{s}", .{ prefix, source.label, try caveatText(arena, source, pool.id) });
     }
     var annotated = report;
     annotated.pools = pools;
     return annotated;
+}
+
+fn caveatText(arena: Allocator, source: Used, pool_id: []const u8) ![]const u8 {
+    if (source.caveat.len == 0 or !mem.endsWith(u8, pool_id, source.caveat_pool)) return "";
+    return arena.print(" {s}", .{source.caveat});
 }
 
 /// A pool id is `provider[.pool][:credential]`.
@@ -108,11 +121,11 @@ fn providerOf(pool_id: []const u8) []const u8 {
     return pool_id[0..end];
 }
 
-fn labelOf(used: []const Used, provider_id: []const u8) []const u8 {
+fn sourceOf(used: []const Used, provider_id: []const u8) Used {
     for (used) |entry| {
-        if (mem.eql(u8, entry.provider_id, provider_id)) return entry.label;
+        if (mem.eql(u8, entry.provider_id, provider_id)) return entry;
     }
-    return "opencode.db";
+    return .{ .provider_id = provider_id, .label = "opencode.db" };
 }
 
 // --- tests -----------------------------------------------------------------
@@ -184,15 +197,17 @@ test "pool notes name their message source" {
     const pools = [_]types.AllowancePool{
         .{ .id = "anthropic", .label = "A", .note = "Observed." },
         .{ .id = "google-agy.gemini", .label = "G" },
+        .{ .id = "google-agy.claude_gpt", .label = "C" },
         .{ .id = "openai:cred", .label = "O", .note = "x" },
     };
     const report: types.AllowanceReport = .{ .generated_at_ms = 1, .pools = &pools };
     const used = [_]Used{
         .{ .provider_id = "anthropic", .label = "Claude Code logs" },
-        .{ .provider_id = "google-agy", .label = "Antigravity transcripts" },
+        .{ .provider_id = "google-agy", .label = "Antigravity transcripts", .caveat = "Floors.", .caveat_pool = "claude_gpt" },
     };
     const out = try annotate(arena, report, &used);
     try std.testing.expectEqualStrings("Observed. Messages from Claude Code logs.", out.pools[0].note);
     try std.testing.expectEqualStrings("Messages from Antigravity transcripts.", out.pools[1].note);
-    try std.testing.expectEqualStrings("x Messages from opencode.db.", out.pools[2].note);
+    try std.testing.expectEqualStrings("Messages from Antigravity transcripts. Floors.", out.pools[2].note);
+    try std.testing.expectEqualStrings("x Messages from opencode.db.", out.pools[3].note);
 }
