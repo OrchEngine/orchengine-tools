@@ -22,6 +22,7 @@ jobs:
       - run: cd zig && zig fmt --check build.zig src/*.zig zlint_rules/*.zig
       - run: cd zig && zig build -Doptimize=ReleaseSafe
       - run: cd zig && zig build test
+      - run: cd zig && ./zigdepends-diff-test
       - run: cd zig && ./zlint-rules-test
       - run: cd zig && ./zlint-scripts-test && shellcheck zlint-scripts-test
       - run: cd zig && ./zlint-rules-build
@@ -31,7 +32,7 @@ jobs:
       - name: ShellCheck
         run: |
           command -v shellcheck >/dev/null || { sudo apt-get update; sudo apt-get install -y shellcheck; }
-          shellcheck zig/zlint-download zig/zlint-src zig/zlint-release zig/zlint-rules-build zig/zlint-rules-golden zig/zlint-rules-test
+          shellcheck zig/zlint-download zig/zlint-src zig/zlint-release zig/zlint-rules-build zig/zlint-rules-golden zig/zlint-rules-test zig/zigdepends-diff-test
 
   zigdepends-preview:
     name: Dependency preview

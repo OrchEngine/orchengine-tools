@@ -589,40 +589,17 @@ pub fn compute(
         }
     }
 
-    // 4b. Focus set: seed with added/modified head files, BFS forward over resolved imports up to focus_depth.
-    const FocusItem = struct { idx: u32, depth: u32 };
-    var focus_queue: std.ArrayList(FocusItem) = .empty;
-    for (out.added_files.items) |fl| {
-        if (head_files.get(fl)) |idx| {
-            if (head_h.file_visible[idx] and !(try out.focus.getOrPut(gpa, fl)).found_existing) {
-                try focus_queue.append(gpa, .{ .idx = idx, .depth = 0 });
-            }
-        }
-    }
-    for (out.modified_files.items) |fl| {
-        if (head_files.get(fl)) |idx| {
-            if (head_h.file_visible[idx] and !(try out.focus.getOrPut(gpa, fl)).found_existing) {
-                try focus_queue.append(gpa, .{ .idx = idx, .depth = 0 });
-            }
-        }
-    }
-    var q_head: usize = 0;
-    while (q_head < focus_queue.items.len) : (q_head += 1) {
-        const cur = focus_queue.items[q_head];
-        if (cur.depth >= opts.focus_depth) continue;
-        for (head_model.files.items[cur.idx].imports.items) |imp| {
-            if (imp.excluded) continue;
-            const target = imp.resolved orelse continue;
-            if (!head_h.file_visible[target]) continue;
-            const target_label = head_model.fileLabel(target);
-            if ((try out.focus.getOrPut(gpa, target_label)).found_existing) continue;
-            try focus_queue.append(gpa, .{ .idx = target, .depth = cur.depth + 1 });
-        }
-    }
-
     // 5. Capability and struct-contract changes.
     try computeCapabilityChanges(gpa, base_model, base_ids, head_model, head_ids, &out);
     try computeStructChanges(gpa, base_model, head_model, &out);
+    // A struct contract change (field, default, method set) marks its file as
+    // changed even when no function or import in it changed.
+    for (out.struct_changes) |sc| {
+        if (head_files.contains(sc.file) and !out.file_status.contains(sc.file)) {
+            try out.file_status.put(gpa, sc.file, .modified);
+            try out.modified_files.append(gpa, sc.file);
+        }
+    }
 
     // 5b. Modified functions (signature, body, or capability changes).
     for (head_model.fns.items, 0..) |hf, idx| {
@@ -659,6 +636,37 @@ pub fn compute(
                 try out.file_status.put(gpa, fl, .modified);
                 try out.modified_files.append(gpa, fl);
             }
+        }
+    }
+
+    // 5c. Focus set, built once every added/modified file is known: seed with added/modified head files, BFS forward over resolved imports up to focus_depth.
+    const FocusItem = struct { idx: u32, depth: u32 };
+    var focus_queue: std.ArrayList(FocusItem) = .empty;
+    for (out.added_files.items) |fl| {
+        if (head_files.get(fl)) |idx| {
+            if (head_h.file_visible[idx] and !(try out.focus.getOrPut(gpa, fl)).found_existing) {
+                try focus_queue.append(gpa, .{ .idx = idx, .depth = 0 });
+            }
+        }
+    }
+    for (out.modified_files.items) |fl| {
+        if (head_files.get(fl)) |idx| {
+            if (head_h.file_visible[idx] and !(try out.focus.getOrPut(gpa, fl)).found_existing) {
+                try focus_queue.append(gpa, .{ .idx = idx, .depth = 0 });
+            }
+        }
+    }
+    var q_head: usize = 0;
+    while (q_head < focus_queue.items.len) : (q_head += 1) {
+        const cur = focus_queue.items[q_head];
+        if (cur.depth >= opts.focus_depth) continue;
+        for (head_model.files.items[cur.idx].imports.items) |imp| {
+            if (imp.excluded) continue;
+            const target = imp.resolved orelse continue;
+            if (!head_h.file_visible[target]) continue;
+            const target_label = head_model.fileLabel(target);
+            if ((try out.focus.getOrPut(gpa, target_label)).found_existing) continue;
+            try focus_queue.append(gpa, .{ .idx = target, .depth = cur.depth + 1 });
         }
     }
 
@@ -2414,4 +2422,120 @@ test "diff ignores test-only functions, test-root functions, and their calls" {
     try std.testing.expectEqual(@as(usize, 0), d.added_calls.items.len);
     try std.testing.expectEqual(@as(usize, 0), d.changed_fn_ids.items.len);
     try std.testing.expectEqual(@as(usize, 0), d.call_sites.items.len);
+}
+
+test "diff focus includes files whose only change is a struct field default" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var base = Model{ .gpa = alloc, .root = ".", .title = "base", .settings = .{} };
+    var head = Model{ .gpa = alloc, .root = ".", .title = "head", .settings = .{} };
+    for ([_]*Model{ &base, &head }) |m| {
+        try m.files.append(alloc, .{ .path = "src/thing.zig", .dir = "src", .source = "" });
+        try m.files.append(alloc, .{ .path = "src/other.zig", .dir = "src", .source = "" });
+        try m.types.append(alloc, .{ .name = "Widget", .file = 0, .line = 1, .start = 0, .end = 100 });
+        try m.types.items[0].fields.append(alloc, 0);
+    }
+    try base.fields.append(alloc, .{ .name = "count", .type_text = "u32", .container = "Widget", .file = 0, .line = 2, .default_text = "1" });
+    try head.fields.append(alloc, .{ .name = "count", .type_text = "u32", .container = "Widget", .file = 0, .line = 2, .default_text = "2" });
+
+    const base_h = try graph.build(&base);
+    const head_h = try graph.build(&head);
+    const d = try compute(alloc, &base, &base_h, &head, &head_h, "main", .{});
+
+    try std.testing.expectEqual(@as(usize, 1), d.struct_changes.len);
+    try std.testing.expectEqual(@as(usize, 0), d.added_fns.items.len);
+    try std.testing.expectEqual(@as(usize, 0), d.modified_fns.items.len);
+    try std.testing.expectEqual(@as(usize, 1), d.modified_files.items.len);
+    try std.testing.expectEqual(FileDiffStatus.modified, d.fileStatus("src/thing.zig"));
+    try std.testing.expect(d.inFocus("src/thing.zig"));
+    try std.testing.expect(!d.inFocus("src/other.zig"));
+    try std.testing.expectEqual(@as(u32, 1), d.focus.count());
+}
+
+test "diff focus includes files whose only change is a function body" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var base = Model{ .gpa = alloc, .root = ".", .title = "base", .settings = .{} };
+    var head = Model{ .gpa = alloc, .root = ".", .title = "head", .settings = .{} };
+    try base.files.append(alloc, .{ .path = "src/a.zig", .dir = "src", .source = "fn f() void { one(); }" });
+    try head.files.append(alloc, .{ .path = "src/a.zig", .dir = "src", .source = "fn f() void { two(); }" });
+    for ([_]*Model{ &base, &head }) |m| {
+        try m.fns.append(alloc, .{
+            .name = "f",
+            .file = 0,
+            .line = 1,
+            .end_line = 1,
+            .start = 0,
+            .end = 22,
+            .params = 0,
+            .complexity = 1,
+            .nesting = 0,
+            .loc = 1,
+            .is_pub = false,
+            .has_doc = false,
+        });
+    }
+
+    const base_h = try graph.build(&base);
+    const head_h = try graph.build(&head);
+    const d = try compute(alloc, &base, &base_h, &head, &head_h, "main", .{});
+
+    try std.testing.expectEqual(@as(usize, 1), d.modified_fns.items.len);
+    try std.testing.expect(d.inFocus("src/a.zig"));
+}
+
+test "diff reports removing A.init while B.init remains and keeps their call edges apart" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var base = Model{ .gpa = alloc, .root = ".", .title = "base", .settings = .{} };
+    var head = Model{ .gpa = alloc, .root = ".", .title = "head", .settings = .{} };
+    for ([_]*Model{ &base, &head }) |m| {
+        try m.files.append(alloc, .{ .path = "src/a.zig", .dir = "src", .source = "" });
+    }
+    // Base: main, A.init, B.init; main calls both. Head: A.init removed.
+    const names = [_]struct { name: []const u8, parent: ?[]const u8 }{
+        .{ .name = "main", .parent = null },
+        .{ .name = "init", .parent = "A" },
+        .{ .name = "init", .parent = "B" },
+    };
+    for (names, 0..) |n, i| {
+        const f = model.FnInfo{
+            .name = n.name,
+            .parent = n.parent,
+            .file = 0,
+            .line = @intCast(i + 1),
+            .end_line = @intCast(i + 1),
+            .start = 0,
+            .end = 0,
+            .params = 0,
+            .complexity = 1,
+            .nesting = 0,
+            .loc = 1,
+            .is_pub = true,
+            .has_doc = false,
+        };
+        try base.fns.append(alloc, f);
+        if (i != 1) try head.fns.append(alloc, f);
+    }
+    try base.calls.append(alloc, .{ .name = "init", .receiver = "A", .caller = 0, .resolved = 1, .line = 1 });
+    try base.calls.append(alloc, .{ .name = "init", .receiver = "B", .caller = 0, .resolved = 2, .line = 1 });
+    try head.calls.append(alloc, .{ .name = "init", .receiver = "B", .caller = 0, .resolved = 1, .line = 1 });
+
+    const base_h = try graph.build(&base);
+    const head_h = try graph.build(&head);
+    const d = try compute(alloc, &base, &base_h, &head, &head_h, "main", .{});
+
+    try std.testing.expectEqual(@as(usize, 0), d.added_fns.items.len);
+    try std.testing.expectEqual(@as(usize, 1), d.removed_fns.items.len);
+    try std.testing.expectEqualStrings("A", d.removed_fns.items[0].parent.?);
+    try std.testing.expectEqual(@as(usize, 1), d.removed_calls.items.len);
+    try std.testing.expectEqualStrings("src/a.zig::main", d.removed_calls.items[0].caller_id);
+    try std.testing.expectEqualStrings("src/a.zig::A.init", d.removed_calls.items[0].callee_id);
+    try std.testing.expectEqual(@as(usize, 0), d.added_calls.items.len);
 }

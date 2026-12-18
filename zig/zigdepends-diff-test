@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# End-to-end checks for `zigdepends --diff`: git roots reached through
+# symlinks, temp-dir cleanup on failure, struct-only changes, and single-file
+# analysis. Uses $ZIGDEPENDS, else $TOOLS_BIN/zigdepends, else zig-out/bin/zigdepends.
+set -euo pipefail
+
+src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+bin="${ZIGDEPENDS:-${TOOLS_BIN:-$src/zig-out/bin}/zigdepends}"
+if [ ! -x "$bin" ]; then
+    echo "zigdepends-diff-test: no zigdepends binary at $bin (run zig build first)" >&2
+    exit 1
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+failures=0
+
+fail() {
+    echo "FAIL: $1" >&2
+    failures=$((failures + 1))
+}
+
+# run_diff <args...>: run zigdepends and print its combined output. A nonzero
+# exit is not fatal here; checks look at the output (or at $? where it matters).
+run_diff() {
+    "$bin" --no-open --no-graph -o "$work/out" "$@" 2>&1 || return 0
+}
+
+expect_line() {
+    local name="$1" output="$2" pattern="$3"
+    if ! grep -Eq -- "$pattern" <<<"$output"; then
+        fail "$name: expected /$pattern/ in:"$'\n'"$output"
+    fi
+}
+
+tmp_dirs() {
+    find /tmp -maxdepth 1 -name 'zigdepends-diff.*' 2>/dev/null | sort
+}
+
+# 1. Directory-to-directory: a struct field default is the only change.
+mkdir -p "$work/base" "$work/head"
+cat >"$work/base/a.zig" <<'ZIG'
+pub const Widget = struct {
+    count: u32 = 1,
+};
+ZIG
+sed 's/count: u32 = 1/count: u32 = 2/' "$work/base/a.zig" >"$work/head/a.zig"
+out="$(run_diff "$work/head" --diff "$work/base")"
+expect_line "struct-only change" "$out" '1 struct changes'
+expect_line "struct-only change keeps its file in focus" "$out" '^focus: +1 files'
+
+# A git repo with a subdirectory; the second commit adds a function.
+repo="$work/repo"
+mkdir -p "$repo/sub"
+git -C "$repo" init -q
+git -C "$repo" config user.name test
+git -C "$repo" config user.email test@example.com
+printf 'pub fn a() void {}\n' >"$repo/sub/a.zig"
+git -C "$repo" add -A
+git -C "$repo" commit -qm one
+printf 'pub fn a() void {}\npub fn b() void {}\n' >"$repo/sub/a.zig"
+git -C "$repo" commit -qam two
+
+# 2. The analysed path goes through a symlink; git reports the resolved path.
+ln -s "$repo" "$work/link"
+out="$(run_diff "$work/link/sub" --diff HEAD~1)"
+expect_line "symlinked path matches the direct path" "$out" '\+1/~0/-0 fns'
+expect_line "symlinked path keeps one file" "$out" '\+0/-0 files'
+
+# 3. A failing --diff must not leak its temp directory.
+before="$(tmp_dirs)"
+set +e
+out="$("$bin" --no-open --no-graph -o "$work/out" "$repo/sub" --diff nosuchref 2>&1)"
+status=$?
+set -e
+[ "$status" -eq 2 ] || fail "bad ref: expected exit 2, got $status"
+expect_line "bad ref reports the archive failure" "$out" "cannot archive git ref 'nosuchref'"
+after="$(tmp_dirs)"
+[ "$before" = "$after" ] || fail "bad ref leaked temp dirs:"$'\n'"$(comm -13 <(echo "$before") <(echo "$after"))"
+
+# 4. Single-file analysis works with --diff.
+out="$(run_diff "$repo/sub/a.zig" --diff HEAD~1)"
+expect_line "single file diff" "$out" '\+1/~0/-0 fns'
+
+# 5. Single-file analysis loads zigdepends.json from the file's directory, and a
+# directory base is matched by file name. The config makes a.zig a test root, so
+# both sides see no functions; without auto-load the head would report +1.
+mkdir -p "$work/base5" "$work/head5"
+printf '{"test_roots": ["a.zig"]}\n' | tee "$work/base5/zigdepends.json" >"$work/head5/zigdepends.json"
+printf 'pub fn a() void {}\n' >"$work/base5/a.zig"
+printf 'pub fn a() void {}\npub fn b() void {}\n' >"$work/head5/a.zig"
+out="$(run_diff "$work/head5/a.zig" --diff "$work/base5")"
+expect_line "single file loads zigdepends.json" "$out" '\+0/~0/-0 fns'
+
+if [ "$failures" -ne 0 ]; then
+    echo "zigdepends-diff-test: $failures check(s) failed" >&2
+    exit 1
+fi
+echo "zigdepends-diff-test: ok"
