@@ -162,6 +162,9 @@ pub const SkippedFile = struct {
 pub const Import = struct {
     raw: []const u8,
     alias: ?[]const u8 = null,
+    /// Further aliases bound to the same file by additional declarations
+    /// (`const a = @import("x.zig"); const b = @import("x.zig");`).
+    extra_aliases: []const []const u8 = &.{},
     line: u32,
     /// Byte offset of the `@import` call, used to tell whether the declaration
     /// itself lives inside a test.
@@ -175,6 +178,17 @@ pub const Import = struct {
     exported: bool = false,
     resolved: ?u32 = null,
     excluded: bool = false,
+
+    /// True when `name` is the primary alias or one of the extra aliases.
+    pub fn hasAlias(self: Import, name: []const u8) bool {
+        if (self.alias) |a| {
+            if (mem.eql(u8, a, name)) return true;
+        }
+        for (self.extra_aliases) |a| {
+            if (mem.eql(u8, a, name)) return true;
+        }
+        return false;
+    }
 
     /// The declaration is inside a named test, or it is only referenced from
     /// tests. Public re-exports are facade API, not test-only usage.
