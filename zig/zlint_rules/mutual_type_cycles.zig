@@ -25,9 +25,15 @@ const Type = struct {
     token: Ast.TokenIndex,
     /// Node index of the container expression.
     node: u32,
-    /// Smallest enclosing named container: the lexical scope this type is
-    /// declared in. Null for a root-level type.
+    /// Smallest enclosing scope, named or anonymous: the lexical scope
+    /// this type is declared in. Null for a root-level type.
     parent: ?u32 = null,
+    /// A scope that is not a type: a container with no `const Name =`
+    /// declaration (`opts: struct {...}`, `return struct {...}`), or a function
+    /// or test body. It is a scope for lookup, so the types nested in it do
+    /// not leak into the enclosing named type, but it is never reported and
+    /// never has edges.
+    anonymous: bool = false,
     edges: std.ArrayList(u32) = .empty,
 };
 
@@ -52,10 +58,18 @@ fn isContainer(tag: Ast.Node.Tag) bool {
     };
 }
 
+/// Containers are types or scopes; function and test bodies are scopes, so a
+/// type declared in a body is not visible to the container around the body.
+fn isScope(tag: Ast.Node.Tag) bool {
+    return isContainer(tag) or tag == .fn_decl or tag == .test_decl;
+}
+
 /// The type named `name` declared directly in `scope` (null is the file root).
+/// Only container declarations are types: a non-type declaration of the same
+/// name (`const B = u8;`) does not shadow an outer type in this lookup.
 fn findChild(types: []const Type, scope: ?u32, name: []const u8) ?u32 {
     for (types, 0..) |t, i| {
-        if (t.parent != scope) continue;
+        if (t.anonymous or t.parent != scope) continue;
         if (mem.eql(u8, t.name, name)) return @intCast(i);
     }
     return null;
@@ -84,7 +98,7 @@ fn resolveAt(ast: *const Ast, types: []const Type, scope: ?u32, first: Ast.Token
     return found;
 }
 
-/// Smallest named container whose span strictly contains `[start, end]`.
+/// Smallest scope, named or anonymous, whose span contains `[start, end]`.
 fn enclosingType(types: []const Type, ctx: *LinterContext, self_node: ?u32, start: usize, end: usize) ?u32 {
     var owner: ?u32 = null;
     var best: usize = std.math.maxInt(usize);
@@ -110,7 +124,7 @@ pub fn runOnce(_: *const MutualTypeCycles, ctx: *LinterContext) void {
         types.deinit(ctx.gpa);
     }
 
-    // Collect named containers.
+    // Name the containers that a `const Name =` declares.
     var container_names: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
     defer container_names.deinit(ctx.gpa);
     for (ast.nodes.items(.tag), 0..) |tag, raw| {
@@ -126,14 +140,16 @@ pub fn runOnce(_: *const MutualTypeCycles, ctx: *LinterContext) void {
         container_names.put(ctx.gpa, @backingInt(init), ast.tokenSlice(name_tok)) catch return;
     }
 
+    // Every container and body is a scope; the named containers are the types.
     for (ast.nodes.items(.tag), 0..) |tag, raw| {
-        if (!isContainer(tag)) continue;
+        if (!isScope(tag)) continue;
         const node: Ast.Node.Index = @fromBackingInt(@intCast(raw));
-        const name = container_names.get(@backingInt(node)) orelse continue;
+        const name = container_names.get(@backingInt(node));
         types.append(ctx.gpa, .{
-            .name = name,
+            .name = name orelse "<anonymous>",
             .token = ast.nodeMainToken(node),
             .node = @intCast(raw),
+            .anonymous = name == null,
         }) catch return;
     }
 
@@ -154,24 +170,11 @@ pub fn runOnce(_: *const MutualTypeCycles, ctx: *LinterContext) void {
         const field = ast.fullContainerField(node) orelse continue;
         const type_expr = field.ast.type_expr.unwrap() orelse continue;
 
-        // Find the enclosing container by span; an anonymous one is not a type.
-        var owner: ?u32 = null;
-        var best: usize = std.math.maxInt(usize);
+        // The field belongs to its smallest enclosing container; an
+        // anonymous one is not a type, so its fields add no edges.
         const fspan = ctx.semantic.nodeSpan(node);
-        for (ast.nodes.items(.tag), 0..) |other_tag, other_raw| {
-            if (!isContainer(other_tag)) continue;
-            const other: Ast.Node.Index = @fromBackingInt(@intCast(other_raw));
-            const span = ctx.semantic.nodeSpan(other);
-            if (fspan.start >= span.start and fspan.end <= span.end) {
-                const width = span.end - span.start;
-                if (width < best) {
-                    best = width;
-                    owner = @intCast(other_raw);
-                }
-            }
-        }
-        const owner_node = owner orelse continue;
-        const from = typeOfNode(types.items, owner_node) orelse continue;
+        const from = enclosingType(types.items, ctx, null, fspan.start, fspan.end) orelse continue;
+        if (types.items[from].anonymous) continue;
 
         // Resolve each bare identifier of the field type from the owner's
         // scope outward. A token after `.` is a member (`other.B`), not a
@@ -215,13 +218,6 @@ pub fn runOnce(_: *const MutualTypeCycles, ctx: *LinterContext) void {
         };
         frame.visit(@intCast(i)) catch return;
     }
-}
-
-fn typeOfNode(types: []const Type, node: u32) ?u32 {
-    for (types, 0..) |t, i| {
-        if (t.node == node) return @intCast(i);
-    }
-    return null;
 }
 
 /// `Outer.Inner` path of a type; the caller frees it.
@@ -273,6 +269,7 @@ const StrongConnect = struct {
             }
             if (component.items.len > 1) {
                 for (component.items) |idx| {
+                    if (self.types[idx].anonymous) continue;
                     const name = try qualifiedName(self.ctx.gpa, self.types, idx);
                     defer self.ctx.gpa.free(name);
                     self.ctx.report(self.ctx.diagnosticf(
@@ -388,6 +385,122 @@ test MutualTypeCycles {
             \\const B = struct {
             \\    const Inner = struct { a: *A };
             \\};
+            \\
+            ,
+            .count = 2,
+        },
+        .{
+            // A type nested in an anonymous container is not a child of the
+            // named owner, so it does not shadow the outer `A` for the
+            // owner's own fields.
+            .source =
+            \\const A = struct { b: *B };
+            \\const B = struct {
+            \\    opts: struct { const A = enum { x, y }; mode: u8 },
+            \\    a: *A,
+            \\};
+            \\
+            ,
+            .count = 2,
+        },
+        .{
+            // Same through a generic function that returns an anonymous struct.
+            .source =
+            \\const A = struct { b: *B };
+            \\const B = struct {
+            \\    fn Gen() type {
+            \\        return struct { const A = struct { x: u8 }; };
+            \\    }
+            \\    a: *A,
+            \\};
+            \\
+            ,
+            .count = 2,
+        },
+        .{
+            // A generic argument is a reference.
+            .source =
+            \\const std = @import("std");
+            \\const A = struct { b: std.ArrayList(B) };
+            \\const B = struct { a: *A };
+            \\
+            ,
+            .count = 2,
+        },
+        .{
+            // `?*const B` and a slice of `A`.
+            .source =
+            \\const A = struct { b: ?*const B };
+            \\const B = struct { a: []A };
+            \\
+            ,
+            .count = 2,
+        },
+        .{
+            // An array of `B`.
+            .source =
+            \\const N = 4;
+            \\const A = struct { b: [N]B };
+            \\const B = struct { a: *A };
+            \\
+            ,
+            .count = 2,
+        },
+        .{
+            // An error union.
+            .source =
+            \\const E = error{X};
+            \\const A = struct { b: E!*B };
+            \\const B = struct { a: *A };
+            \\
+            ,
+            .count = 2,
+        },
+        .{
+            // A function pointer parameter.
+            .source =
+            \\const A = struct { f: *const fn (*B) void };
+            \\const B = struct { a: *A };
+            \\
+            ,
+            .count = 2,
+        },
+        .{
+            // A union with a tag type.
+            .source =
+            \\const Tag = enum { a, b };
+            \\const A = union(Tag) { a: *B, b: void };
+            \\const B = struct { a: *A };
+            \\
+            ,
+            .count = 2,
+        },
+        .{
+            // A type declared in a method body is not a member of the owner, so it does not shadow the outer `A` for the owner's fields.
+            .source =
+            \\const A = struct { b: *B };
+            \\const B = struct {
+            \\    fn f() void {
+            \\        const A = struct { x: u8 };
+            \\        _ = A;
+            \\    }
+            \\    a: *A,
+            \\};
+            \\
+            ,
+            .count = 2,
+        },
+        .{
+            // Same-named types in different function bodies are different types.
+            .source =
+            \\fn f() void {
+            \\    const S = struct { x: u8 };
+            \\    _ = S;
+            \\}
+            \\fn g() void {
+            \\    const S = struct { const In = struct { s: *S }; i: *In };
+            \\    _ = S;
+            \\}
             \\
             ,
             .count = 2,
