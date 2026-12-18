@@ -154,10 +154,7 @@ fn runAllowance(arena: Allocator, io: Io, env: *const std.process.Environ.Map, o
 fn runImportHistory(arena: Allocator, io: Io, env: *const std.process.Environ.Map, options: Options, out: *Io.Writer) !void {
     const jsonl_path = options.path orelse try paths.legacyHistoryJsonl(arena, env);
     const history_path = try paths.historyDb(arena, env);
-    // Credentials only map legacy account names onto login ids; without them
-    // every imported reading simply has no login.
-    const creds = opencode_db.readCredentials(arena, io, try paths.opencodeDb(arena, env)) catch &[_]types.Credential{};
-    const added = try history.importJsonl(arena, io, history_path, jsonl_path, creds);
+    const added = try history.importJsonl(arena, io, history_path, jsonl_path);
     try out.print("imported {d} readings from {s} into {s}\n", .{ added, jsonl_path, history_path });
 }
 
