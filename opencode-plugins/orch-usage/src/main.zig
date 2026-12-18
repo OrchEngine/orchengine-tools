@@ -9,13 +9,13 @@ const mem = std.mem;
 const Allocator = mem.Allocator;
 const Io = std.Io;
 
-const types = @import("types.zig");
+const allowance = @import("allowance.zig");
+const history = @import("history.zig");
+const opencode_db = @import("opencode_db.zig");
 const paths = @import("paths.zig");
 const providers = @import("providers.zig");
-const opencode_db = @import("opencode_db.zig");
-const history = @import("history.zig");
-const allowance = @import("allowance.zig");
 const text = @import("text.zig");
+const types = @import("types.zig");
 comptime {
     _ = @import("pricing.zig");
 }
