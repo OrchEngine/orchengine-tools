@@ -145,6 +145,8 @@ fn resolvesToStdNamespace(ctx: *LinterContext, node: Node.Index, namespace: []co
     if (!mem.eql(u8, target.segments[0], "std")) return false;
 
     var tail: [8][]const u8 = undefined;
+    // Each chain fits on its own, but their combined tails may not.
+    if (target.len - 1 + chain.len - 1 > tail.len) return false;
     var len: usize = 0;
     for (target.segments[1..target.len]) |segment| {
         tail[len] = segment;
@@ -193,6 +195,12 @@ test PreferUnmanaged {
         \\test "map" { _ = std.StringHashMap(u32); }
         \\
         ,
+        // An alias target plus use-site path longer than a chain can hold.
+        \\const std = @import("std");
+        \\const ns = std.a.b.c.d.e.f.g;
+        \\const M = ns.h.i.j.k.l.m.HashMap;
+        \\
+        ,
     };
     for (pass) |source| try support.expectPass(t.allocator, rule_value, source);
 
@@ -239,6 +247,17 @@ test PreferUnmanaged {
             .source =
             \\const std = @import("std");
             \\const Map = std.hash_map.StringHashMap(u32);
+            \\
+            ,
+            .count = 1,
+        },
+        .{
+            // An over-long aliased path does not stop later checks.
+            .source =
+            \\const std = @import("std");
+            \\const ns = std.a.b.c.d.e.f.g;
+            \\const M = ns.h.i.j.k.l.m.HashMap;
+            \\const Map = std.StringHashMap(u32);
             \\
             ,
             .count = 1,
