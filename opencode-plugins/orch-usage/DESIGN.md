@@ -52,7 +52,10 @@ row's latest stored reading → skipped).
 - OpenCode database: `$XDG_DATA_HOME/opencode/opencode.db` (default `~/.local/share`).
 - History: `$XDG_STATE_HOME/orch-usage/history.sqlite` (default `~/.local/state`).
 - Plan prices: embedded `src/data/plans.json`, overridable by
-  `$XDG_CONFIG_HOME/orch-usage/plans.json`.
+  `$XDG_CONFIG_HOME/orch-usage/plans.json`. Shape:
+  `{"plans": {"<provider_id>": {"<plan>": USD}}, "providers": {"<provider_id>": USD}, "pools": {"<provider_id>[.<pool>]": USD},
+  "credentials": {"<credential_id>": USD}}`; a credential price beats a pool price,
+  which beats the price of the pool's plan (latest non-empty `Reading.plan`), which beats the provider default. Override entries replace embedded ones key by key.
 
 ## Providers (phase 1)
 

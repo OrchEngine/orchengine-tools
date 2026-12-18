@@ -10,6 +10,7 @@ const Allocator = mem.Allocator;
 const Io = std.Io;
 
 const allowance = @import("allowance.zig");
+const allowance_plans = @import("allowance_plans.zig");
 const history = @import("history.zig");
 const opencode_db = @import("opencode_db.zig");
 const paths = @import("paths.zig");
@@ -142,7 +143,8 @@ fn runAllowance(arena: Allocator, io: Io, env: *const std.process.Environ.Map, o
     const since_ms = now_ms - @as(i64, options.days) * std.time.ms_per_day;
     const readings = try history.load(arena, io, try paths.historyDb(arena, env), since_ms);
     const messages = try opencode_db.readMessages(arena, io, try paths.opencodeDb(arena, env), since_ms, now_ms);
-    const report = try allowance.estimate(arena, readings, messages, now_ms, options.provider);
+    const plans = try allowance_plans.load(arena, io, env);
+    const report = try allowance.estimate(arena, readings, messages, plans, now_ms, options.provider);
     if (options.json) {
         try std.json.Stringify.value(report, .{}, out);
         try out.writeByte('\n');

@@ -9,6 +9,13 @@ test {
     _ = @import("opencode_db.zig");
     _ = @import("history.zig");
     _ = @import("pricing.zig");
+    _ = @import("allowance_plans.zig");
+    _ = @import("allowance_series.zig");
+    _ = @import("allowance_calibrate.zig");
+    _ = @import("allowance_route.zig");
+    _ = @import("allowance_models.zig");
+    _ = @import("allowance_test.zig");
+    _ = @import("allowance_fix_test.zig");
 }
 
 test "every source file with tests is imported by the test root" {
