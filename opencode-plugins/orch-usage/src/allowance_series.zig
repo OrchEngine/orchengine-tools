@@ -29,6 +29,8 @@ pub const Pool = struct {
     key: PoolKey,
     /// The latest non-empty `Reading.plan` among the pool's readings, or "".
     plan: []const u8,
+    /// Distinct logins the pool's provider has series for (a missing credential id counts as one).
+    accounts: usize,
     windows: []const WindowIntervals,
 };
 
@@ -38,6 +40,7 @@ const SeriesEntry = struct {
     plan_ms: i64,
     window: types.Window,
     intervals: []const Interval,
+    tracked: []const Interval,
 };
 
 fn sameEpoch(a: ?i64, b: ?i64) bool {
@@ -80,19 +83,28 @@ fn usable(reading: types.Reading, only: ?[]const u8) bool {
     return true;
 }
 
-/// One series' readings (oldest first) reduced to the points that can bound an interval:
-/// a later reading at the same instant replaces the earlier one, and a reading repeating the
-/// previous percent in the same epoch is dropped, so a duplicate appended later by another
-/// process cannot shrink the interval that follows.
-fn reduce(arena: Allocator, run: []const types.Reading) ![]types.Reading {
+/// One series' readings (oldest first) with a later reading at the same instant replacing the
+/// earlier one, so every pair has a positive span.
+fn dedupeTimes(arena: Allocator, run: []const types.Reading) ![]types.Reading {
+    var kept: std.ArrayList(types.Reading) = .empty;
+    for (run) |reading| {
+        if (kept.items.len > 0 and kept.items[kept.items.len - 1].t_ms == reading.t_ms) {
+            kept.items[kept.items.len - 1] = reading;
+        } else {
+            try kept.append(arena, reading);
+        }
+    }
+    return kept.items;
+}
+
+/// The readings that bound attributable intervals: one repeating the previous percent in the
+/// same epoch is dropped, so a duplicate appended later by another process cannot shrink the
+/// interval that follows.
+fn collapse(arena: Allocator, run: []const types.Reading) ![]types.Reading {
     var kept: std.ArrayList(types.Reading) = .empty;
     for (run) |reading| {
         if (kept.items.len > 0) {
-            const last = &kept.items[kept.items.len - 1];
-            if (last.t_ms == reading.t_ms) {
-                last.* = reading;
-                continue;
-            }
+            const last = kept.items[kept.items.len - 1];
             if (last.percent_remaining == reading.percent_remaining and
                 sameEpoch(last.resets_at_ms, reading.resets_at_ms)) continue;
         }
@@ -101,30 +113,36 @@ fn reduce(arena: Allocator, run: []const types.Reading) ![]types.Reading {
     return kept.items;
 }
 
-/// The burn between two consecutive kept readings of one series, when it is attributable.
-fn intervalBetween(prev: types.Reading, cur: types.Reading) ?Interval {
+/// The span between two consecutive readings of one series. `tracked` spans keep idle stretches
+/// (delta 0) so calibration sees every watched span; attributable spans need burn.
+fn intervalBetween(prev: types.Reading, cur: types.Reading, window: types.Window, tracked: bool) ?Interval {
     if (sameEpoch(prev.resets_at_ms, cur.resets_at_ms)) {
         const delta = prev.percent_remaining - cur.percent_remaining;
-        if (delta <= 0) return null;
-        return .{ .from_ms = prev.t_ms, .to_ms = cur.t_ms, .delta = delta };
+        if (delta <= 0 and !tracked) return null;
+        return .{ .from_ms = prev.t_ms, .to_ms = cur.t_ms, .delta = @max(delta, 0) };
     }
-    return epochStart(prev, cur);
+    return epochStart(prev, cur, window);
 }
 
 /// A new epoch's first reading already shows burn since the reset (the window restarted at
-/// 100%): count it from the previous epoch's reset instant, so that burn is not lost.
-fn epochStart(prev: types.Reading, cur: types.Reading) ?Interval {
-    const reset_ms = prev.resets_at_ms orelse return null;
-    if (cur.resets_at_ms == null) return null;
-    if (reset_ms <= prev.t_ms or reset_ms >= cur.t_ms) return null;
+/// 100%): count it from the previous epoch's reset instant, so that burn is not lost. When more
+/// than one epoch passed between the readings (the sampler was off) the epochs in between are
+/// unmeasured, so the span starts where the current epoch did: one window length before its reset.
+fn epochStart(prev: types.Reading, cur: types.Reading, window: types.Window) ?Interval {
+    const prev_reset = prev.resets_at_ms orelse return null;
+    const cur_reset = cur.resets_at_ms orelse return null;
     if (cur.percent_remaining >= 100) return null;
-    return .{ .from_ms = reset_ms, .to_ms = cur.t_ms, .delta = 100 - cur.percent_remaining };
+    const length = calibrate.windowLengthMs(window) orelse return null;
+    const contiguous = @abs(cur_reset - prev_reset - length) <= calibrate.lengthToleranceMs(window);
+    const from = if (contiguous) prev_reset else cur_reset - length;
+    if (from <= prev.t_ms or from >= cur.t_ms) return null;
+    return .{ .from_ms = from, .to_ms = cur.t_ms, .delta = 100 - cur.percent_remaining };
 }
 
-fn pairIntervals(arena: Allocator, kept: []const types.Reading) ![]Interval {
+fn pairIntervals(arena: Allocator, kept: []const types.Reading, window: types.Window, tracked: bool) ![]Interval {
     var list: std.ArrayList(Interval) = .empty;
     for (1..kept.len) |index| {
-        if (intervalBetween(kept[index - 1], kept[index])) |interval| try list.append(arena, interval);
+        if (intervalBetween(kept[index - 1], kept[index], window, tracked)) |interval| try list.append(arena, interval);
     }
     return list.items;
 }
@@ -132,7 +150,7 @@ fn pairIntervals(arena: Allocator, kept: []const types.Reading) ![]Interval {
 fn entryFor(arena: Allocator, run: []const types.Reading) !?SeriesEntry {
     const last = run[run.len - 1];
     const window = last.window orelse return null;
-    const kept = try reduce(arena, run);
+    const timed = try dedupeTimes(arena, run);
     const latest = latestPlan(run);
     return .{
         .plan = latest.plan,
@@ -143,7 +161,8 @@ fn entryFor(arena: Allocator, run: []const types.Reading) !?SeriesEntry {
             .credential_id = last.credential_id,
         },
         .window = window,
-        .intervals = try pairIntervals(arena, kept),
+        .intervals = try pairIntervals(arena, try collapse(arena, timed), window, false),
+        .tracked = try pairIntervals(arena, timed, window, true),
     };
 }
 
@@ -194,6 +213,7 @@ fn seriesEntries(arena: Allocator, readings: []const types.Reading, only: ?[]con
 /// most intervals wins, so a window is never counted twice.
 pub fn buildPools(arena: Allocator, readings: []const types.Reading, only: ?[]const u8) ![]Pool {
     const entries = try seriesEntries(arena, readings, only);
+    const logins = try loginCounts(arena, entries);
     var pools: std.ArrayList(Pool) = .empty;
     var start: usize = 0;
     while (start < entries.len) {
@@ -202,6 +222,7 @@ pub fn buildPools(arena: Allocator, readings: []const types.Reading, only: ?[]co
         try pools.append(arena, .{
             .key = entries[start].key,
             .plan = poolPlan(entries[start..end]),
+            .accounts = logins[start],
             .windows = try windowsOf(arena, entries[start..end]),
         });
         start = end;
@@ -220,7 +241,7 @@ fn poolPlan(group: []const SeriesEntry) []const u8 {
 fn windowsOf(arena: Allocator, group: []const SeriesEntry) ![]WindowIntervals {
     var windows: std.ArrayList(WindowIntervals) = .empty;
     for (group) |entry| {
-        const item: WindowIntervals = .{ .window = entry.window, .intervals = entry.intervals };
+        const item: WindowIntervals = .{ .window = entry.window, .intervals = entry.intervals, .tracked = entry.tracked };
         const last = if (windows.items.len > 0) &windows.items[windows.items.len - 1] else null;
         if (last == null or last.?.window != entry.window) {
             try windows.append(arena, item);
@@ -231,33 +252,42 @@ fn windowsOf(arena: Allocator, group: []const SeriesEntry) ![]WindowIntervals {
     return windows.items;
 }
 
-/// How many distinct logins (a missing credential id counts as one) a provider has readings for.
-pub fn accountCount(readings: []const types.Reading, provider_id: []const u8) usize {
-    var count: usize = 0;
-    for (readings, 0..) |reading, index| {
-        if (!mem.eql(u8, reading.provider_id, provider_id)) continue;
-        if (!firstOfLogin(readings[0..index], reading)) continue;
-        count += 1;
+/// For every entry, how many distinct logins its provider has (entries are sorted by provider).
+fn loginCounts(arena: Allocator, entries: []const SeriesEntry) ![]usize {
+    const counts = try arena.alloc(usize, entries.len);
+    var start: usize = 0;
+    var seen: std.ArrayList(?[]const u8) = .empty;
+    while (start < entries.len) {
+        var end = start;
+        seen.clearRetainingCapacity();
+        while (end < entries.len and mem.eql(u8, entries[end].key.provider_id, entries[start].key.provider_id)) : (end += 1) {
+            if (!containsLogin(seen.items, entries[end].key.credential_id)) try seen.append(arena, entries[end].key.credential_id);
+        }
+        @memset(counts[start..end], seen.items.len);
+        start = end;
     }
-    return count;
+    return counts;
 }
 
-fn firstOfLogin(earlier: []const types.Reading, reading: types.Reading) bool {
-    for (earlier) |other| {
-        if (!mem.eql(u8, other.provider_id, reading.provider_id)) continue;
-        if (optionalEql(other.credential_id, reading.credential_id)) return false;
+fn containsLogin(seen: []const ?[]const u8, login: ?[]const u8) bool {
+    for (seen) |other| {
+        if (optionalEql(other, login)) return true;
     }
-    return true;
+    return false;
 }
 
-test "accountCount counts distinct logins per provider" {
+test "pools carry the number of logins of their provider" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
     const rows = [_]types.Reading{
-        .{ .t_ms = 1, .row_id = "openai.weekly", .provider_id = "openai", .credential_id = "a", .percent_remaining = 1 },
-        .{ .t_ms = 2, .row_id = "openai.weekly", .provider_id = "openai", .credential_id = "a", .percent_remaining = 1 },
-        .{ .t_ms = 3, .row_id = "openai.weekly", .provider_id = "openai", .credential_id = "b", .percent_remaining = 1 },
-        .{ .t_ms = 4, .row_id = "anthropic.weekly", .provider_id = "anthropic", .percent_remaining = 1 },
+        .{ .t_ms = 1, .row_id = "openai.a.weekly", .provider_id = "openai", .credential_id = "a", .window = .weekly, .percent_remaining = 1 },
+        .{ .t_ms = 2, .row_id = "openai.a.weekly", .provider_id = "openai", .credential_id = "a", .window = .weekly, .percent_remaining = 1 },
+        .{ .t_ms = 3, .row_id = "openai.b.weekly", .provider_id = "openai", .credential_id = "b", .window = .weekly, .percent_remaining = 1 },
+        .{ .t_ms = 4, .row_id = "anthropic.weekly", .provider_id = "anthropic", .window = .weekly, .percent_remaining = 1 },
     };
-    try std.testing.expectEqual(@as(usize, 2), accountCount(&rows, "openai"));
-    try std.testing.expectEqual(@as(usize, 1), accountCount(&rows, "anthropic"));
-    try std.testing.expectEqual(@as(usize, 0), accountCount(&rows, "nobody"));
+    const pools = try buildPools(arena.allocator(), &rows, null);
+    try std.testing.expectEqual(@as(usize, 3), pools.len);
+    try std.testing.expectEqual(@as(usize, 1), pools[0].accounts);
+    try std.testing.expectEqual(@as(usize, 2), pools[1].accounts);
+    try std.testing.expectEqual(@as(usize, 2), pools[2].accounts);
 }

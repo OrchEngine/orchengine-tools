@@ -82,7 +82,7 @@ fn baseId(arena: Allocator, key: series.PoolKey) ![]u8 {
 
 fn buildPool(arena: Allocator, context: Context, pool: series.Pool) !types.AllowancePool {
     const key = pool.key;
-    const accounts = series.accountCount(context.readings, key.provider_id);
+    const accounts = pool.accounts;
     const login = if (accounts > 1) key.credential_id else null;
     const scope: route.Scope = .{
         .provider_id = key.provider_id,

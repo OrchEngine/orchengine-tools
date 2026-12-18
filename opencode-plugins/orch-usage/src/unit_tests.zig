@@ -16,6 +16,7 @@ test {
     _ = @import("allowance_models.zig");
     _ = @import("allowance_test.zig");
     _ = @import("allowance_fix_test.zig");
+    _ = @import("allowance_review_test.zig");
     _ = @import("http_json.zig");
     _ = @import("text.zig");
     _ = @import("rows.zig");
