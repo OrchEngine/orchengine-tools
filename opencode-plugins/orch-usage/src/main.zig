@@ -30,6 +30,8 @@ const usage =
     \\              instead of opencode.db; how the server plugin passes logins)
     \\  allowance   per-model subscription multipliers from quota history
     \\              --json  --provider ID  --days N (default 30)
+    \\  integrations  OpenCode integration ids the providers read
+    \\              --json ({"integration_ids":[...]}); else one id per line
     \\  review      daily usage review (not implemented yet)
     \\
 ;
@@ -43,7 +45,7 @@ pub const Options = struct {
     days: u32 = 30,
 };
 
-pub const Command = enum { quota, allowance, review, help };
+pub const Command = enum { quota, allowance, integrations, review, help };
 
 pub fn main(init: std.process.Init) !void {
     var arena_state = std.heap.ArenaAllocator.init(init.gpa);
@@ -67,6 +69,7 @@ pub fn main(init: std.process.Init) !void {
         .help => try out.writeAll(usage),
         .quota => try runQuota(arena, io, init.environ_map, options, out),
         .allowance => try runAllowance(arena, io, init.environ_map, options, out),
+        .integrations => try runIntegrations(options, out),
         .review => {
             std.log.err("review is not implemented yet", .{});
             std.process.exit(2);
@@ -110,7 +113,7 @@ fn runQuota(arena: Allocator, io: Io, env: *const std.process.Environ.Map, optio
     else
         try opencode_db.readCredentials(arena, io, try paths.opencodeDb(arena, env));
 
-    const snapshot = try providers.fetchAll(arena, io, creds, now_ms, options.provider);
+    const snapshot = try providers.fetchAll(arena, io, env, creds, now_ms, options.provider);
     if (options.record) {
         const readings = try history.readingsFromSnapshot(arena, snapshot);
         try history.record(arena, io, try paths.historyDb(arena, env), readings);
@@ -120,6 +123,15 @@ fn runQuota(arena: Allocator, io: Io, env: *const std.process.Environ.Map, optio
         try out.writeByte('\n');
     } else {
         try text.snapshot(out, snapshot);
+    }
+}
+
+fn runIntegrations(options: Options, out: *Io.Writer) !void {
+    if (options.json) {
+        try std.json.Stringify.value(.{ .integration_ids = providers.integration_ids }, .{}, out);
+        try out.writeByte('\n');
+    } else {
+        for (providers.integration_ids) |id| try out.print("{s}\n", .{id});
     }
 }
 

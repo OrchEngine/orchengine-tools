@@ -9,15 +9,18 @@
 //! `https://api.openai.com/auth`.`chatgpt_account_id`), `methodID`.
 //!
 //! Row ids: `openai.<credential key>.<key>` where the credential key is the
-//! short, stable, id-safe tail of `Credential.id` (see `rows.credentialKeys`)
-//! and `<key>` is one of `five_hour`, `weekly`, `monthly`, `code_review`,
-//! `codex_credits`, `status`. Every row carries `credential_id`.
+//! whole `Credential.id` made id-safe (`rows.credentialKey`), so it depends on
+//! that login alone, and `<key>` is one of `five_hour`, `weekly`, `monthly`,
+//! `code_review`, `codex_credits`, `status`. Every row carries `credential_id`
+//! and an empty `pool` (each row meters the login's whole ChatGPT quota).
+//! `plan` is the lower-cased raw `plan_type` (`plus`, `pro`, `team`, `go`, ...);
+//! `account` is the pretty label.
 //!
 //! The binary never refreshes tokens: an expired or rejected token becomes a
 //! failure telling the user to open OpenCode.
 const std = @import("std");
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const types = @import("types.zig");
 const http = @import("http_json.zig");
 const rows_mod = @import("rows.zig");
@@ -25,13 +28,13 @@ const rows_mod = @import("rows.zig");
 pub const provider_id = "openai";
 pub const provider_name = "OpenAI";
 pub const usage_url = "https://chatgpt.com/backend-api/wham/usage";
-const integration_ids = [_][]const u8{ "openai", "codex", "chatgpt" };
+pub const integration_ids = [_][]const u8{ "openai", "codex", "chatgpt" };
 /// OpenCode 2's "Sign in with ChatGPT": its token is scoped to api.openai.com
 /// and the usage endpoint rejects it, so it only gets a status row.
 const token_sharing_method_id = "chatgpt-token-sharing";
 
 pub fn handles(integration_id: []const u8) bool {
-    for (integration_ids) |id| if (std.mem.eql(u8, id, integration_id)) return true;
+    for (integration_ids) |id| if (mem.eql(u8, id, integration_id)) return true;
     return false;
 }
 
@@ -56,7 +59,7 @@ pub fn classify(arena: Allocator, cred: types.Credential) Allocator.Error!Login 
         .oauth => {},
     }
     if (http.credentialStr(cred.value, "methodID")) |method| {
-        if (std.mem.eql(u8, method, token_sharing_method_id)) return .token_sharing;
+        if (mem.eql(u8, method, token_sharing_method_id)) return .token_sharing;
     }
     const access = http.credentialStr(cred.value, "access") orelse
         return .{ .unusable = "login has no access token, sign in again" };
@@ -67,7 +70,7 @@ pub fn classify(arena: Allocator, cred: types.Credential) Allocator.Error!Login 
 
 /// `chatgpt_account_id` from the access token's JWT payload, if it has one.
 fn jwtAccountId(arena: Allocator, token: []const u8) Allocator.Error!?[]const u8 {
-    var parts = std.mem.splitScalar(u8, token, '.');
+    var parts = mem.splitScalar(u8, token, '.');
     _ = parts.next() orelse return null;
     const payload = parts.next() orelse return null;
     if (parts.next() == null or parts.next() != null) return null;
@@ -80,9 +83,9 @@ fn jwtAccountId(arena: Allocator, token: []const u8) Allocator.Error!?[]const u8
     return http.str(auth, "chatgpt_account_id");
 }
 
-/// Check one login. `id_prefix` is `openai.<credential key>` (see the module doc).
-pub fn fetchLogin(arena: Allocator, io: Io, cred: types.Credential, now_ms: i64, id_prefix: []const u8) Allocator.Error!rows_mod.Outcome {
-    const context = baseContext(id_prefix, cred, now_ms);
+/// Check one login.
+pub fn fetchLogin(arena: Allocator, client: *std.http.Client, cred: types.Credential, now_ms: i64) Allocator.Error!rows_mod.Outcome {
+    const context = try baseContext(arena, cred, now_ms);
     switch (try classify(arena, cred)) {
         .token_sharing => return statusOutcome(arena, context, "ChatGPT quota unavailable for Sign in with ChatGPT"),
         .api_key => return statusOutcome(arena, context, "ChatGPT quota unavailable for API key"),
@@ -91,7 +94,7 @@ pub fn fetchLogin(arena: Allocator, io: Io, cred: types.Credential, now_ms: i64,
             if (login.expires_ms) |expires| {
                 if (expires <= now_ms) return .{ .failure = http.login_expired_text };
             }
-            const bearer = try std.fmt.allocPrint(arena, "Bearer {s}", .{login.access});
+            const bearer = try arena.print("Bearer {s}", .{login.access});
             var headers: std.ArrayList(std.http.Header) = .empty;
             try headers.append(arena, .{ .name = "Authorization", .value = bearer });
             try headers.append(arena, .{ .name = "Accept", .value = "application/json" });
@@ -99,7 +102,7 @@ pub fn fetchLogin(arena: Allocator, io: Io, cred: types.Credential, now_ms: i64,
             if (login.account_id) |account_id| {
                 try headers.append(arena, .{ .name = "ChatGPT-Account-Id", .value = account_id });
             }
-            const reply = http.send(arena, io, .{ .url = usage_url, .headers = headers.items }) catch |err| switch (err) {
+            const reply = http.send(arena, client, .{ .url = usage_url, .headers = headers.items }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return .{ .failure = http.sendFailureText(err) },
             };
@@ -115,9 +118,9 @@ pub fn fetchLogin(arena: Allocator, io: Io, cred: types.Credential, now_ms: i64,
     }
 }
 
-fn baseContext(id_prefix: []const u8, cred: types.Credential, now_ms: i64) rows_mod.RowContext {
+fn baseContext(arena: Allocator, cred: types.Credential, now_ms: i64) Allocator.Error!rows_mod.RowContext {
     return .{
-        .id_prefix = id_prefix,
+        .id_prefix = try arena.print("{s}.{s}", .{ provider_id, try rows_mod.credentialKey(arena, cred.id) }),
         .provider_id = provider_id,
         .credential_id = cred.id,
         .now_ms = now_ms,
@@ -170,13 +173,13 @@ fn parseWindowValue(window: ?std.json.Value, now_ms: i64, field: PercentField) ?
     if (http.asObject(value) == null) return null;
     const percent = http.num(value, @tagName(field)) orelse return null;
     return .{
-        .percent_remaining = rows_mod.clampPercent(if (field == .used_percent) 100 - percent else percent),
+        .percent_remaining = if (field == .used_percent) 100 - percent else percent,
         .resets_at_ms = resetsAtMs(value, now_ms),
     };
 }
 
 fn isCreditBalance(text: []const u8) bool {
-    const dot = std.mem.findScalar(u8, text, '.');
+    const dot = mem.findScalar(u8, text, '.');
     const whole = if (dot) |d| text[0..d] else text;
     if (whole.len == 0 or (whole.len > 1 and whole[0] == '0')) return false;
     for (whole) |byte| if (!std.ascii.isDigit(byte)) return false;
@@ -191,15 +194,15 @@ fn isCreditBalance(text: []const u8) bool {
 fn planLabel(arena: Allocator, plan_type: ?[]const u8) Allocator.Error!?[]const u8 {
     const plan = plan_type orelse return null;
     const lower = try std.ascii.allocLowerString(arena, plan);
-    if (std.mem.eql(u8, lower, "team") or std.mem.eql(u8, lower, "business")) return "Business";
-    if (std.mem.find(u8, lower, "pro") != null) return "Pro";
-    if (std.mem.find(u8, lower, "plus") != null) return "Plus";
+    if (mem.eql(u8, lower, "team") or mem.eql(u8, lower, "business")) return "Business";
+    if (mem.find(u8, lower, "pro") != null) return "Pro";
+    if (mem.find(u8, lower, "plus") != null) return "Plus";
     return try http.scrub(arena, plan, &.{}, 32);
 }
 
 fn accountLabel(arena: Allocator, alias: ?[]const u8, plan: ?[]const u8) Allocator.Error!?[]const u8 {
     if (alias) |name| {
-        if (plan) |label| return try std.fmt.allocPrint(arena, "{s} ({s})", .{ name, label });
+        if (plan) |label| return try arena.print("{s} ({s})", .{ name, label });
         return name;
     }
     return plan;
@@ -220,7 +223,7 @@ pub fn parseUsage(arena: Allocator, body: []const u8, context: rows_mod.RowConte
     for ([_][]const u8{ "primary_window", "secondary_window" }) |name| {
         const window = if (rate_limit) |limit| http.get(limit, name) else null;
         const parsed = parseRateLimitWindow(window, now_ms) orelse continue;
-        const index = @intFromEnum(parsed.kind);
+        const index = @backingInt(parsed.kind);
         if (conflicting[index]) continue;
         if (windows[index]) |existing| {
             // Two windows of the same duration that disagree are both dropped
@@ -234,8 +237,8 @@ pub fn parseUsage(arena: Allocator, body: []const u8, context: rows_mod.RowConte
         }
     }
     const spend = if (http.get(root, "spend_control")) |control| http.get(control, "individual_limit") else null;
-    if (windows[@intFromEnum(WindowKind.monthly)] == null) {
-        windows[@intFromEnum(WindowKind.monthly)] = parseWindowValue(spend, now_ms, .remaining_percent);
+    if (windows[@backingInt(WindowKind.monthly)] == null) {
+        windows[@backingInt(WindowKind.monthly)] = parseWindowValue(spend, now_ms, .remaining_percent);
     }
     const review = if (http.get(root, "code_review_rate_limit")) |limit| http.get(limit, "primary_window") else null;
     const code_review = parseWindowValue(review, now_ms, .used_percent);
@@ -250,6 +253,9 @@ pub fn parseUsage(arena: Allocator, body: []const u8, context: rows_mod.RowConte
     const plan = try planLabel(arena, http.str(root, "plan_type"));
     var with_account = context;
     with_account.account = try accountLabel(arena, alias, plan);
+    if (http.str(root, "plan_type")) |raw| {
+        with_account.plan = try std.ascii.allocLowerString(arena, try http.scrub(arena, raw, &.{}, 32));
+    }
 
     var out: std.ArrayList(types.Row) = .empty;
     const slots = [_]struct { kind: WindowKind, key: []const u8, label: []const u8, window: types.Window }{
@@ -258,7 +264,7 @@ pub fn parseUsage(arena: Allocator, body: []const u8, context: rows_mod.RowConte
         .{ .kind = .monthly, .key = "monthly", .label = "Monthly", .window = .monthly },
     };
     for (slots) |slot| {
-        const value = windows[@intFromEnum(slot.kind)] orelse continue;
+        const value = windows[@backingInt(slot.kind)] orelse continue;
         try out.append(arena, try rows_mod.percentRow(arena, with_account, .{
             .key = slot.key,
             .label = slot.label,
@@ -298,7 +304,7 @@ fn creditsText(arena: Allocator, credits: std.json.Value) Allocator.Error!?[]con
     if (!has_credits and !unlimited) return null;
     if (unlimited) return "Unlimited credits";
     if (http.str(credits, "balance")) |balance| {
-        if (isCreditBalance(balance)) return try std.fmt.allocPrint(arena, "{s} credits", .{balance});
+        if (isCreditBalance(balance)) return try arena.print("{s} credits", .{balance});
     }
     return "No data";
 }
@@ -316,7 +322,7 @@ fn testContext() rows_mod.RowContext {
 }
 
 fn findRow(rows: []const types.Row, id: []const u8) ?types.Row {
-    for (rows) |row| if (std.mem.eql(u8, row.id, id)) return row;
+    for (rows) |row| if (mem.eql(u8, row.id, id)) return row;
     return null;
 }
 
@@ -342,6 +348,7 @@ test "plus plan: five hour and weekly windows" {
     try testing.expectEqualStrings("88% left", five.value_text);
     try testing.expectEqualStrings("resets in 1h 0m", five.detail_text);
     try testing.expectEqualStrings("Plus", five.account.?);
+    try testing.expectEqualStrings("plus", five.plan);
     try testing.expectEqualStrings("con_abc12345", five.credential_id.?);
 
     const weekly = findRow(rows, "openai.abc12345.weekly").?;
@@ -369,6 +376,7 @@ test "go plan month window, alias and reset_after fallback" {
     try testing.expectEqual(@as(usize, 1), rows.len);
     try testing.expectEqualStrings("openai.abc12345.monthly", rows[0].id);
     try testing.expectEqualStrings("Work (go)", rows[0].account.?);
+    try testing.expectEqualStrings("go", rows[0].plan);
     try testing.expectEqual(test_now_ms + 86_400_000, rows[0].resets_at_ms.?);
     try testing.expectEqual(@as(f64, 74.5), rows[0].percent_remaining.?);
     try testing.expectEqualStrings("75% left", rows[0].value_text);
@@ -390,6 +398,7 @@ test "conflicting duplicate windows are dropped, spend limit fills monthly" {
     try testing.expectEqualStrings("openai.abc12345.monthly", rows[0].id);
     try testing.expectEqualStrings("70% left", rows[0].value_text);
     try testing.expectEqualStrings("Pro", rows[0].account.?);
+    try testing.expectEqualStrings("pro", rows[0].plan);
 }
 
 test "unlimited credits only, and empty replies" {
@@ -401,6 +410,7 @@ test "unlimited credits only, and empty replies" {
     try testing.expectEqual(@as(usize, 1), rows.len);
     try testing.expectEqualStrings("Unlimited credits", rows[0].value_text);
     try testing.expectEqualStrings("Business", rows[0].account.?);
+    try testing.expectEqualStrings("business", rows[0].plan);
 
     try testing.expectError(error.NoQuotaData, parseUsage(arena, "{\"plan_type\":\"plus\",\"rate_limit\":null}", testContext(), null));
     try testing.expectError(error.InvalidJson, parseUsage(arena, "<html>", testContext(), null));
@@ -415,7 +425,7 @@ test "classify oauth, api key, token sharing and JWT account id" {
     // header.{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_9"}}.sig
     const payload = "eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdF85In19";
     const token = "aGVhZGVy." ++ payload ++ ".c2ln";
-    const oauth_json = try std.fmt.allocPrint(arena,
+    const oauth_json = try arena.print(
         \\{{"type":"oauth","access":"{s}","refresh":"r","expires":1766999999999,"accountId":"stored"}}
     , .{token});
     const oauth = try classify(arena, .{ .id = "c1", .integration_id = "openai", .value = (try http.parseJson(arena, oauth_json)).? });
@@ -438,11 +448,13 @@ test "status and expired logins make no request" {
     const arena = arena_state.allocator();
 
     const key_cred: types.Credential = .{ .id = "con_key00001", .integration_id = "openai", .value = (try http.parseJson(arena, "{\"type\":\"key\",\"key\":\"sk-x\"}")).? };
-    const status = try fetchLogin(arena, testing.io, key_cred, test_now_ms, "openai.key00001");
-    try testing.expectEqualStrings("openai.key00001.status", status.rows[0].id);
+    var client: std.http.Client = .{ .allocator = testing.allocator, .io = testing.io };
+    defer client.deinit();
+    const status = try fetchLogin(arena, &client, key_cred, test_now_ms);
+    try testing.expectEqualStrings("openai.con_key00001.status", status.rows[0].id);
     try testing.expectEqualStrings("ChatGPT quota unavailable for API key", status.rows[0].value_text);
 
     const expired_cred: types.Credential = .{ .id = "con_old", .integration_id = "openai", .value = (try http.parseJson(arena, "{\"type\":\"oauth\",\"access\":\"tok\",\"expires\":1000}")).? };
-    const expired = try fetchLogin(arena, testing.io, expired_cred, test_now_ms, "openai.old");
+    const expired = try fetchLogin(arena, &client, expired_cred, test_now_ms);
     try testing.expectEqualStrings(http.login_expired_text, expired.failure);
 }

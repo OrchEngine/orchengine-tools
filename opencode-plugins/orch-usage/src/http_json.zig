@@ -6,7 +6,8 @@
 //! body. Everything else here is pure: JSON field access, text scrubbing and
 //! the user-facing error words, so provider parsing stays testable on fixtures.
 const std = @import("std");
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const Io = std.Io;
 
 /// Largest reply body read. Quota replies are a few KiB; anything bigger is
@@ -33,13 +34,15 @@ pub const Reply = struct {
 
 pub const SendError = error{ Network, TooLarge, OutOfMemory };
 
-/// One request. `arena` owns the returned body and the client's scratch memory;
-/// it must be confined to the calling task. A non-2xx status is a normal
-/// `Reply`, not an error.
-pub fn send(arena: Allocator, io: Io, request: Request) SendError!Reply {
-    var client: std.http.Client = .{ .allocator = arena, .io = io };
-    defer client.deinit();
-
+/// One request on the shared `client` (its connection pool and CA bundle are
+/// thread safe; `fetch` is documented as thread safe). `arena` owns the
+/// returned body and must be confined to the calling task. A non-2xx status is
+/// a normal `Reply`, not an error.
+///
+/// There is no per-request timeout here: `std.http.Client.fetch` takes none
+/// (only the TCP connect has one internally). The deadline lives in
+/// `providers.runAll`, which cancels stragglers.
+pub fn send(arena: Allocator, client: *std.http.Client, request: Request) SendError!Reply {
     const buffer = try arena.alloc(u8, max_body_bytes);
     var body: Io.Writer = .fixed(buffer);
     const result = client.fetch(.{
@@ -67,11 +70,15 @@ pub fn parseJson(arena: Allocator, body: []const u8) Allocator.Error!?std.json.V
 }
 
 /// User-facing words for a failed request, never containing the reply body.
+/// Only a 401 says "login expired": the credential's own expiry is checked
+/// before any request, and a 403 on a token OpenCode just refreshed more likely
+/// means the account has no access, so it keeps the status.
 pub fn failureText(arena: Allocator, name: []const u8, status: u16) Allocator.Error![]const u8 {
     return switch (status) {
-        401, 403 => login_expired_text,
-        429 => std.fmt.allocPrint(arena, "{s} is rate limiting quota checks, try again later", .{name}),
-        else => std.fmt.allocPrint(arena, "{s} API error {d}", .{ name, status }),
+        401 => login_expired_text,
+        403 => arena.print("{s} refused the quota request (403)", .{name}),
+        429 => arena.print("{s} is rate limiting quota checks, try again later", .{name}),
+        else => arena.print("{s} API error {d}", .{ name, status }),
     };
 }
 
@@ -111,7 +118,7 @@ pub fn nonEmpty(value: std.json.Value) ?[]const u8 {
         .string => |s| s,
         else => return null,
     };
-    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    const trimmed = mem.trim(u8, text, " \t\r\n");
     return if (trimmed.len == 0) null else trimmed;
 }
 
@@ -186,8 +193,8 @@ pub const CredentialMethod = enum { oauth, key, other };
 /// the TypeScript reader maps them to `api`, so both spellings count.
 pub fn credentialMethod(value: std.json.Value) CredentialMethod {
     const kind = str(value, "type") orelse return .other;
-    if (std.mem.eql(u8, kind, "oauth")) return .oauth;
-    if (std.mem.eql(u8, kind, "key") or std.mem.eql(u8, kind, "api")) return .key;
+    if (mem.eql(u8, kind, "oauth")) return .oauth;
+    if (mem.eql(u8, kind, "key") or mem.eql(u8, kind, "api")) return .key;
     return .other;
 }
 
@@ -203,8 +210,8 @@ pub fn scrub(arena: Allocator, text: []const u8, secrets: []const []const u8, ma
     var current: []const u8 = text;
     for (secrets) |secret| {
         if (secret.len < 6) continue;
-        if (std.mem.find(u8, current, secret) == null) continue;
-        current = try std.mem.replaceOwned(u8, arena, current, secret, "[redacted]");
+        if (mem.find(u8, current, secret) == null) continue;
+        current = try mem.replaceOwned(u8, arena, current, secret, "[redacted]");
     }
 
     var out: std.ArrayList(u8) = .empty;
@@ -268,5 +275,6 @@ test "failure text never carries a body" {
     const arena = arena_state.allocator();
 
     try std.testing.expectEqualStrings(login_expired_text, try failureText(arena, "OpenAI", 401));
+    try std.testing.expectEqualStrings("OpenAI refused the quota request (403)", try failureText(arena, "OpenAI", 403));
     try std.testing.expectEqualStrings("OpenAI API error 500", try failureText(arena, "OpenAI", 500));
 }

@@ -1,24 +1,42 @@
-//! Anthropic Claude quota, one row set per OpenCode Claude login.
+//! Anthropic Claude quota, one row set per Claude login.
 //!
-//! Source: `GET https://api.anthropic.com/api/oauth/usage` with the login's
-//! OAuth access token and `anthropic-beta: oauth-2025-04-20`
-//! (`opencode-plugins/opencode-quota/src/lib/anthropic.ts`).
+//! Source: `GET https://api.anthropic.com/api/oauth/usage` with an OAuth access
+//! token and `anthropic-beta: oauth-2025-04-20`
+//! (`opencode-plugins/opencode-quota/src/lib/anthropic.ts`, `providers/anthropic.ts`).
 //!
-//! Credentials: integration id `anthropic`, `type: oauth`. `value` fields used:
-//! `access` (bearer token), `expires` (epoch ms), `commonAuthPlaceholder`
-//! (an auth plugin's fake token: such a login is skipped).
+//! Where the token comes from, per OpenCode credential:
+//! - integration `anthropic`, `type: oauth`: the credential's own `value`
+//!   (`access`, `expires` epoch ms; `commonAuthPlaceholder: true` marks an auth
+//!   plugin's fake token, such a login is skipped);
+//! - integrations `claude-code` and `claude-agent` (OpenCode's Claude Agent
+//!   runtime, `CLAUDE_CODE_RUNTIME_IDS` in the TypeScript): the credential
+//!   holds no token, so it is read, read-only, from Claude Code's own file
+//!   `$CLAUDE_CONFIG_DIR/.credentials.json` (default `~/.claude/.credentials.json`),
+//!   `{"claudeAiOauth":{"accessToken","expiresAt","subscriptionType",...}}`.
+//!   Claude Code owns that token: it is never written or refreshed here, and an
+//!   expired one says "open Claude Code". Only one credential reads the file
+//!   (the active one, else the first); the rows keep its `credential_id`, which
+//!   is how allowance attributes Claude Code burn.
+//! - no Claude credential at all, but the file exists (the standalone CLI): the
+//!   same file, rows with `credential_id = null`.
 //!
-//! Row ids: `anthropic.<credential key>.<key>` with `<key>` one of `five_hour`,
-//! `weekly`, `extra_usage` (Usage Credits, monthly) and `weekly_fable`. A plan
-//! without a 5-hour limit (Ultra) or weekly limit (Enterprise) has no such row.
-//! Every row carries `credential_id`.
+//! Row ids: `anthropic.<credential key>.<key>` (the credential key is the whole
+//! `Credential.id` made id-safe, `rows.credentialKey`; `claude-code` for the
+//! standalone file login) with `<key>` one of `five_hour`, `weekly`,
+//! `extra_usage` (Usage Credits, monthly) and `weekly_fable`. A plan without a
+//! 5-hour limit (Ultra) or weekly limit (Enterprise) has no such row. `pool` is
+//! `weekly_fable` for the Fable-only limit and empty otherwise. The account is
+//! the login's alias, else the capitalised `subscriptionType` (`Max`); `plan` is
+//! `subscriptionType` lower-cased (`pro`, `max`), refined by `rateLimitTier`
+//! to `max_5x` / `max_20x` for Max, empty when the credential does not say.
 //!
-//! The binary never refreshes tokens. Not ported: the Claude CLI /
-//! `~/.claude` credentials fallback and the in-process 429 cooldown (this
-//! process is stateless).
+//! The binary never refreshes tokens. Not ported: the Claude CLI probe
+//! (`claude auth status --json`), the macOS Keychain, and the in-process 429
+//! cooldown (this process is stateless). `CLAUDE_CONFIG_DIR` is honoured
+//! although the TypeScript only reads `~/.claude`, because Claude Code does.
 const std = @import("std");
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const types = @import("types.zig");
 const http = @import("http_json.zig");
 const rows_mod = @import("rows.zig");
@@ -27,45 +45,192 @@ pub const provider_id = "anthropic";
 pub const provider_name = "Claude";
 pub const usage_url = "https://api.anthropic.com/api/oauth/usage";
 const beta_header = "oauth-2025-04-20";
+/// Row-id key of the login that only exists as Claude Code's credentials file.
+const standalone_key = "claude-code";
+const credentials_file_name = ".credentials.json";
+const claude_code_expired_text = "login expired — open Claude Code to refresh it";
+
+/// OpenCode integrations whose Claude quota is Claude Code's own login.
+const claude_code_ids = [_][]const u8{ "claude-code", "claude-agent" };
+pub const integration_ids = [_][]const u8{"anthropic"} ++ claude_code_ids;
 
 pub fn handles(integration_id: []const u8) bool {
-    return std.mem.eql(u8, integration_id, provider_id);
+    for (integration_ids) |id| if (mem.eql(u8, id, integration_id)) return true;
+    return false;
 }
 
-/// Whether the credential is an OAuth login that holds a real token. An auth
-/// plugin's placeholder login and API keys are not checked.
-pub fn isCheckable(cred: types.Credential) bool {
-    if (http.credentialMethod(cred.value) != .oauth) return false;
-    if (http.get(cred.value, "commonAuthPlaceholder")) |flag| {
-        if (flag == .bool and flag.bool) return false;
-    }
-    return true;
+fn usesClaudeCodeFile(integration_id: []const u8) bool {
+    for (claude_code_ids) |id| if (mem.eql(u8, id, integration_id)) return true;
+    return false;
 }
 
-pub fn fetchLogin(arena: Allocator, io: Io, cred: types.Credential, now_ms: i64, id_prefix: []const u8) Allocator.Error!rows_mod.Outcome {
-    const access = http.credentialStr(cred.value, "access") orelse
-        return .{ .failure = "login has no access token, sign in again" };
-    if (http.credentialNum(cred.value, "expires")) |expires| {
-        if (expires <= @as(f64, @floatFromInt(now_ms))) return .{ .failure = http.login_expired_text };
+/// One Claude login to check.
+pub const Login = struct {
+    /// The OpenCode credential; null for the standalone credentials file.
+    credential: ?types.Credential,
+    /// Set when the token comes from Claude Code's credentials file.
+    file_path: ?[]const u8,
+};
+
+fn isPlaceholder(cred: types.Credential) bool {
+    const flag = http.get(cred.value, "commonAuthPlaceholder") orelse return false;
+    return flag == .bool and flag.bool;
+}
+
+/// The logins to check, in credential order: `anthropic` OAuth logins with a
+/// token, one Claude Code file login for the runtime credentials (the active
+/// one, else the first), and, when there are none, the standalone file login.
+/// `file_path` is the credentials file location, null when it cannot be found.
+pub fn selectLogins(arena: Allocator, creds: []const types.Credential, file_path: ?[]const u8) Allocator.Error![]const Login {
+    var logins: std.ArrayList(Login) = .empty;
+    var file_backed: ?types.Credential = null;
+    for (creds) |cred| {
+        if (!handles(cred.integration_id) or isPlaceholder(cred)) continue;
+        if (usesClaudeCodeFile(cred.integration_id)) {
+            if (http.credentialMethod(cred.value) == .oauth and http.credentialStr(cred.value, "access") != null) {
+                try logins.append(arena, .{ .credential = cred, .file_path = null });
+            } else if (file_backed == null or (cred.active and !file_backed.?.active)) {
+                file_backed = cred;
+            }
+        } else if (http.credentialMethod(cred.value) == .oauth) {
+            try logins.append(arena, .{ .credential = cred, .file_path = null });
+        }
     }
-    const bearer = try std.fmt.allocPrint(arena, "Bearer {s}", .{access});
+    if (file_backed) |cred| try logins.append(arena, .{ .credential = cred, .file_path = file_path });
+    if (logins.items.len == 0 and file_path != null) {
+        try logins.append(arena, .{ .credential = null, .file_path = file_path });
+    }
+    return logins.toOwnedSlice(arena);
+}
+
+/// The default credentials file: `$CLAUDE_CONFIG_DIR/.credentials.json`, else
+/// `$HOME/.claude/.credentials.json`.
+pub fn credentialsPath(arena: Allocator, config_dir: ?[]const u8, home: ?[]const u8) Allocator.Error!?[]const u8 {
+    if (config_dir) |dir| if (dir.len > 0) return try arena.print("{s}/{s}", .{ mem.trimEnd(u8, dir, "/"), credentials_file_name });
+    const base = home orelse return null;
+    if (base.len == 0) return null;
+    return try arena.print("{s}/.claude/{s}", .{ mem.trimEnd(u8, base, "/"), credentials_file_name });
+}
+
+pub const Token = struct {
+    access: []const u8,
+    expires_ms: ?i64,
+    /// Claude Code's `subscriptionType`, for the account label and the plan.
+    subscription: ?[]const u8,
+    /// Claude Code's `rateLimitTier`, which tells Max 5x from Max 20x.
+    tier: ?[]const u8 = null,
+};
+
+/// `Row.plan`: `subscriptionType` lower-cased; a Max plan whose
+/// `rateLimitTier` names its size (`default_claude_max_20x`) becomes `max_5x`
+/// or `max_20x`, the two prices.
+fn planName(arena: Allocator, token: Token) Allocator.Error![]const u8 {
+    const subscription = token.subscription orelse return "";
+    const plan = try std.ascii.allocLowerString(arena, try http.scrub(arena, subscription, &.{}, 24));
+    if (!mem.eql(u8, plan, "max")) return plan;
+    const tier = token.tier orelse return plan;
+    const lower = try std.ascii.allocLowerString(arena, tier);
+    if (mem.find(u8, lower, "max_20x") != null) return "max_20x";
+    if (mem.find(u8, lower, "max_5x") != null) return "max_5x";
+    return plan;
+}
+
+/// Parse Claude Code's credentials file: the OAuth object is `claudeAiOauth`
+/// (or `oauth`, or the root), the token `accessToken`/`access_token`/`token`.
+pub fn parseCredentialsFile(text: []const u8, arena: Allocator) Allocator.Error!?Token {
+    const root = try http.parseJson(arena, text) orelse return null;
+    if (http.asObject(root) == null) return null;
+    const candidates = [_]?std.json.Value{ http.get(root, "claudeAiOauth"), http.get(root, "oauth"), root };
+    for (candidates) |maybe| {
+        const candidate = maybe orelse continue;
+        for ([_][]const u8{ "accessToken", "access_token", "token" }) |key| {
+            const access = http.str(candidate, key) orelse continue;
+            const expires = http.num(candidate, "expiresAt") orelse http.num(candidate, "expires_at");
+            return .{
+                .access = access,
+                .expires_ms = if (expires) |e| @intFromFloat(e) else null,
+                .subscription = http.str(candidate, "subscriptionType"),
+                .tier = http.str(candidate, "rateLimitTier"),
+            };
+        }
+    }
+    return null;
+}
+
+const FileToken = union(enum) {
+    token: Token,
+    missing,
+    unusable: []const u8,
+};
+
+/// Read Claude Code's credentials file (read-only).
+fn readCredentialsFile(arena: Allocator, io: std.Io, path: []const u8) Allocator.Error!FileToken {
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 * 1024)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound => return .missing,
+        else => return .{ .unusable = "could not read Claude Code credentials file" },
+    };
+    const token = try parseCredentialsFile(text, arena) orelse
+        return .{ .unusable = "Claude Code credentials file has no access token" };
+    return .{ .token = token };
+}
+
+fn subscriptionLabel(arena: Allocator, subscription: ?[]const u8) Allocator.Error!?[]const u8 {
+    const text = subscription orelse return null;
+    const clean = try http.scrub(arena, text, &.{}, 24);
+    if (clean.len == 0) return null;
+    const label = try arena.dupe(u8, clean);
+    label[0] = std.ascii.toUpper(label[0]);
+    return label;
+}
+
+/// Check one login.
+pub fn fetchLogin(arena: Allocator, client: *std.http.Client, login: Login, now_ms: i64) Allocator.Error!rows_mod.Outcome {
+    var token: Token = undefined;
+    var expired_text: []const u8 = http.login_expired_text;
+    if (login.file_path) |path| {
+        expired_text = claude_code_expired_text;
+        switch (try readCredentialsFile(arena, client.io, path)) {
+            .token => |found| token = found,
+            // Without an OpenCode credential, a missing file just means Claude Code is not used.
+            .missing => return if (login.credential == null) .skip else .{ .failure = "Claude Code credentials not found, sign in with Claude Code" },
+            .unusable => |reason| return .{ .failure = reason },
+        }
+    } else {
+        const cred = login.credential orelse return .skip;
+        token = .{
+            .access = http.credentialStr(cred.value, "access") orelse
+                return .{ .failure = "login has no access token, sign in again" },
+            .expires_ms = if (http.credentialNum(cred.value, "expires")) |e| @intFromFloat(e) else null,
+            .subscription = http.credentialStr(cred.value, "subscriptionType"),
+            .tier = http.credentialStr(cred.value, "rateLimitTier"),
+        };
+    }
+    if (token.expires_ms) |expires| {
+        if (expires <= now_ms) return .{ .failure = expired_text };
+    }
+
+    const bearer = try arena.print("Bearer {s}", .{token.access});
     const headers = [_]std.http.Header{
         .{ .name = "Authorization", .value = bearer },
         .{ .name = "anthropic-beta", .value = beta_header },
         .{ .name = "Accept", .value = "application/json" },
         .{ .name = "User-Agent", .value = "orch-usage/1" },
     };
-    const reply = http.send(arena, io, .{ .url = usage_url, .headers = &headers }) catch |err| switch (err) {
+    const reply = http.send(arena, client, .{ .url = usage_url, .headers = &headers }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failure = http.sendFailureText(err) },
     };
     if (!reply.ok()) return .{ .failure = try http.failureText(arena, "Anthropic", reply.status) };
 
+    const key = if (login.credential) |cred| try rows_mod.credentialKey(arena, cred.id) else standalone_key;
+    const alias = if (login.credential) |cred| rows_mod.aliasOf(cred.label, provider_name) else null;
     const context: rows_mod.RowContext = .{
-        .id_prefix = id_prefix,
+        .id_prefix = try arena.print("{s}.{s}", .{ provider_id, key }),
         .provider_id = provider_id,
-        .account = rows_mod.aliasOf(cred.label, provider_name),
-        .credential_id = cred.id,
+        .account = alias orelse try subscriptionLabel(arena, token.subscription),
+        .plan = try planName(arena, token),
+        .credential_id = if (login.credential) |cred| cred.id else null,
         .now_ms = now_ms,
     };
     const rows = parseUsage(arena, reply.body, context) catch |err| switch (err) {
@@ -82,8 +247,8 @@ const QuotaWindow = struct {
 };
 
 const used_percent_keys = [_][]const u8{
-    "utilization",     "used_percentage", "usedPercentage", "used_percent",
-    "usedPercent",     "percent_used",    "percentUsed",
+    "utilization", "used_percentage", "usedPercentage", "used_percent",
+    "usedPercent", "percent_used",    "percentUsed",
 };
 const nested_usage_keys = [_][]const u8{ "quota", "usage", "rate_limits", "rateLimits", "oauth_usage", "oauthUsage" };
 const reset_keys = [_][]const u8{ "resets_at", "resetsAt", "reset_at", "resetAt" };
@@ -110,7 +275,7 @@ fn parseQuotaWindow(window: std.json.Value) ?QuotaWindow {
         break;
     }
     return .{
-        .percent_remaining = rows_mod.clampPercent(100 - used_percent),
+        .percent_remaining = 100 - used_percent,
         .resets_at_ms = resets_at_ms,
     };
 }
@@ -182,14 +347,14 @@ fn fableWeekly(root: std.json.Value) ?QuotaWindow {
     const limits = http.array(root, "limits") orelse return null;
     for (limits) |limit| {
         const kind = http.str(limit, "kind") orelse continue;
-        if (!std.mem.eql(u8, kind, "weekly_scoped")) continue;
+        if (!mem.eql(u8, kind, "weekly_scoped")) continue;
         const scope = http.get(limit, "scope") orelse continue;
         const model = http.get(scope, "model") orelse continue;
         const name = http.str(model, "display_name") orelse continue;
-        if (!std.mem.eql(u8, name, "Fable")) continue;
+        if (!mem.eql(u8, name, "Fable")) continue;
         const percent = http.num(limit, "percent") orelse continue;
         const reset = if (http.str(limit, "resets_at")) |text| rows_mod.parseIsoMs(text) else null;
-        return .{ .percent_remaining = rows_mod.clampPercent(100 - percent), .resets_at_ms = reset };
+        return .{ .percent_remaining = 100 - percent, .resets_at_ms = reset };
     }
     return null;
 }
@@ -235,6 +400,7 @@ pub fn parseUsage(arena: Allocator, body: []const u8, context: rows_mod.RowConte
             .key = "weekly_fable",
             .label = "Fable",
             .window = .weekly,
+            .pool = "weekly_fable",
             .percent_remaining = w.percent_remaining,
             .resets_at_ms = w.resets_at_ms,
         }));
@@ -284,6 +450,8 @@ test "max plan: 5h, weekly, extra usage and Fable" {
     try testing.expectEqualStrings("", rows[2].detail_text);
 
     try testing.expectEqualStrings("anthropic.k1.weekly_fable", rows[3].id);
+    try testing.expectEqualStrings("weekly_fable", rows[3].pool);
+    try testing.expectEqualStrings("", rows[0].pool);
     try testing.expectEqual(@as(f64, 20), rows[3].percent_remaining.?);
     try testing.expectEqual(@as(i64, 1_766_102_400_000), rows[3].resets_at_ms.?);
 }
@@ -315,21 +483,99 @@ test "unknown shapes and disabled extra usage" {
 
     const rows = try parseUsage(arena, "{\"five_hour\":{\"utilization\":120},\"seven_day\":{\"utilization\":0},\"extra_usage\":{\"is_enabled\":false,\"utilization\":10}}", testContext());
     try testing.expectEqual(@as(usize, 2), rows.len);
-    try testing.expectEqual(@as(f64, 0), rows[0].percent_remaining.?);
+    // Over quota stays negative in the raw value; only the text is clamped.
+    try testing.expectEqual(@as(f64, -20), rows[0].percent_remaining.?);
+    try testing.expectEqualStrings("0% left", rows[0].value_text);
 }
 
-test "placeholder and expired logins" {
+fn tempCredentialsFile(tmp: *testing.TmpDir, arena: Allocator, json: []const u8) ![]const u8 {
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = credentials_file_name, .data = json });
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    return (try credentialsPath(arena, dir, null)).?;
+}
+
+test "claude code credentials file: path, parsing and account label" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const placeholder: types.Credential = .{ .id = "a", .integration_id = "anthropic", .value = (try http.parseJson(arena, "{\"type\":\"oauth\",\"access\":\"fake\",\"commonAuthPlaceholder\":true}")).? };
-    try testing.expect(!isCheckable(placeholder));
-    const key: types.Credential = .{ .id = "b", .integration_id = "anthropic", .value = (try http.parseJson(arena, "{\"type\":\"key\",\"key\":\"sk\"}")).? };
-    try testing.expect(!isCheckable(key));
+    try testing.expectEqualStrings("/cfg/.credentials.json", (try credentialsPath(arena, "/cfg/", "/home/u")).?);
+    try testing.expectEqualStrings("/home/u/.claude/.credentials.json", (try credentialsPath(arena, null, "/home/u")).?);
+    try testing.expectEqualStrings("/home/u/.claude/.credentials.json", (try credentialsPath(arena, "", "/home/u/")).?);
+    try testing.expect((try credentialsPath(arena, null, null)) == null);
 
-    const expired: types.Credential = .{ .id = "c", .integration_id = "anthropic", .value = (try http.parseJson(arena, "{\"type\":\"oauth\",\"access\":\"tok\",\"expires\":5}")).? };
-    try testing.expect(isCheckable(expired));
-    const outcome = try fetchLogin(arena, testing.io, expired, test_now_ms, "anthropic.c");
-    try testing.expectEqualStrings(http.login_expired_text, outcome.failure);
+    const token = (try parseCredentialsFile(
+        \\{"claudeAiOauth":{"accessToken":"sk-ant-oat01-x","refreshToken":"r","expiresAt":1766999999999,"scopes":["user:inference"],"subscriptionType":"max","rateLimitTier":"default_claude_max_5x"}}
+    , arena)).?;
+    try testing.expectEqualStrings("sk-ant-oat01-x", token.access);
+    try testing.expectEqual(@as(i64, 1_766_999_999_999), token.expires_ms.?);
+    try testing.expectEqualStrings("Max", (try subscriptionLabel(arena, token.subscription)).?);
+    // `rateLimitTier: default_claude_max_5x` makes the Max plan `max_5x`.
+    try testing.expectEqualStrings("max_5x", try planName(arena, token));
+    try testing.expectEqualStrings("pro", try planName(arena, .{ .access = "t", .expires_ms = null, .subscription = "Pro", .tier = "default_claude_ai" }));
+    try testing.expectEqualStrings("", try planName(arena, .{ .access = "t", .expires_ms = null, .subscription = null }));
+    try testing.expect((try parseCredentialsFile("{\"claudeAiOauth\":{}}", arena)) == null);
+    try testing.expect((try parseCredentialsFile("not json", arena)) == null);
+}
+
+test "login selection: runtime credentials read the file once, standalone fallback" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const own: types.Credential = .{ .id = "a", .integration_id = "anthropic", .value = (try http.parseJson(arena, "{\"type\":\"oauth\",\"access\":\"tok\"}")).? };
+    const placeholder: types.Credential = .{ .id = "b", .integration_id = "anthropic", .value = (try http.parseJson(arena, "{\"type\":\"oauth\",\"access\":\"fake\",\"commonAuthPlaceholder\":true}")).? };
+    const key: types.Credential = .{ .id = "c", .integration_id = "anthropic", .value = (try http.parseJson(arena, "{\"type\":\"key\",\"key\":\"sk\"}")).? };
+    const agent: types.Credential = .{ .id = "d", .integration_id = "claude-agent", .value = (try http.parseJson(arena, "{\"type\":\"external\",\"methodID\":\"claude\"}")).? };
+    const active_code: types.Credential = .{ .id = "e", .integration_id = "claude-code", .active = true, .value = .null };
+
+    const only_own = try selectLogins(arena, &.{ own, placeholder, key }, "/f");
+    try testing.expectEqual(@as(usize, 1), only_own.len);
+    try testing.expect(only_own[0].file_path == null);
+
+    const runtime = try selectLogins(arena, &.{ agent, active_code }, "/f");
+    try testing.expectEqual(@as(usize, 1), runtime.len);
+    try testing.expectEqualStrings("e", runtime[0].credential.?.id);
+    try testing.expectEqualStrings("/f", runtime[0].file_path.?);
+
+    const mixed = try selectLogins(arena, &.{ own, agent }, "/f");
+    try testing.expectEqual(@as(usize, 2), mixed.len);
+
+    const standalone = try selectLogins(arena, &.{}, "/f");
+    try testing.expectEqual(@as(usize, 1), standalone.len);
+    try testing.expect(standalone[0].credential == null);
+    try testing.expectEqual(@as(usize, 0), (try selectLogins(arena, &.{}, null)).len);
+}
+
+test "logins that cannot be queried make no request" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var client: std.http.Client = .{ .allocator = testing.allocator, .io = testing.io };
+    defer client.deinit();
+
+    // An expired token of the credential's own value.
+    const expired_own: types.Credential = .{ .id = "c", .integration_id = "anthropic", .value = (try http.parseJson(arena, "{\"type\":\"oauth\",\"access\":\"tok\",\"expires\":5}")).? };
+    const own = try fetchLogin(arena, &client, .{ .credential = expired_own, .file_path = null }, test_now_ms);
+    try testing.expectEqualStrings(http.login_expired_text, own.failure);
+
+    // An expired Claude Code credentials file.
+    const agent: types.Credential = .{ .id = "d", .integration_id = "claude-agent", .value = .null };
+    const path = try tempCredentialsFile(&tmp, arena, "{\"claudeAiOauth\":{\"accessToken\":\"tok\",\"expiresAt\":5}}");
+    const file_expired = try fetchLogin(arena, &client, .{ .credential = agent, .file_path = path }, test_now_ms);
+    try testing.expectEqualStrings(claude_code_expired_text, file_expired.failure);
+
+    // A file without a token.
+    const bad_path = try tempCredentialsFile(&tmp, arena, "{\"claudeAiOauth\":{}}");
+    const bad = try fetchLogin(arena, &client, .{ .credential = agent, .file_path = bad_path }, test_now_ms);
+    try testing.expectEqualStrings("Claude Code credentials file has no access token", bad.failure);
+
+    // A missing file: a failure for an OpenCode credential, nothing for the standalone login.
+    const missing_path = try arena.print("{s}.missing", .{path});
+    const missing = try fetchLogin(arena, &client, .{ .credential = agent, .file_path = missing_path }, test_now_ms);
+    try testing.expect(mem.find(u8, missing.failure, "not found") != null);
+    const standalone = try fetchLogin(arena, &client, .{ .credential = null, .file_path = missing_path }, test_now_ms);
+    try testing.expect(standalone == .skip);
 }

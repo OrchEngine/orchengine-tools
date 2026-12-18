@@ -5,6 +5,7 @@ test {
     _ = @import("main.zig");
     _ = @import("types.zig");
     _ = @import("http_json.zig");
+    _ = @import("text.zig");
     _ = @import("rows.zig");
     _ = @import("providers.zig");
     _ = @import("provider_openai.zig");

@@ -10,7 +10,8 @@
 //! A provider with several logins reports `ok = false` when any login failed,
 //! but still returns the rows of the logins that worked.
 const std = @import("std");
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const Io = std.Io;
 const types = @import("types.zig");
 const http = @import("http_json.zig");
@@ -20,9 +21,14 @@ const anthropic = @import("provider_anthropic.zig");
 const google_agy = @import("provider_google_agy.zig");
 const opencode_go = @import("provider_opencode_go.zig");
 
-/// All units share one deadline; they run concurrently, so this bounds the
-/// whole call.
+/// `std.http.Client.fetch` has no timeout, so every unit shares one deadline,
+/// enforced by cancelling the units still running (`runAll`). Units run
+/// concurrently, so this also bounds the whole call.
 pub const deadline_ms: i64 = 15_000;
+
+/// Every OpenCode integration id a provider reads, from the providers' own lists.
+pub const integration_ids = openai.integration_ids ++ anthropic.integration_ids ++
+    google_agy.integration_ids ++ opencode_go.integration_ids;
 
 const Provider = enum {
     openai,
@@ -51,6 +57,7 @@ const Provider = enum {
 
 const Source = union(enum) {
     login: types.Credential,
+    claude: anthropic.Login,
     agy_account: google_agy.Account,
     go: []const types.Credential,
 };
@@ -60,8 +67,6 @@ const Source = union(enum) {
 const Unit = struct {
     provider: Provider,
     source: Source,
-    /// Row-id prefix, `<provider id>` or `<provider id>.<credential key>`.
-    id_prefix: []const u8,
     /// Names the login in failure messages when a provider has several.
     label: []const u8,
     arena_state: std.heap.ArenaAllocator,
@@ -70,42 +75,53 @@ const Unit = struct {
     timed_out: bool = false,
 };
 
-/// Check every provider that has a usable credential (or only `only`).
+/// Check every provider that has a usable credential (or only `only`). `env`
+/// locates Claude Code's credentials file (`CLAUDE_CONFIG_DIR`, `HOME`).
 /// A failing provider becomes `ok = false` with `error_text`; it never fails the call.
 /// Everything returned lives in `arena`.
-pub fn fetchAll(arena: Allocator, io: Io, creds: []const types.Credential, now_ms: i64, only: ?[]const u8) !types.Snapshot {
-    const units = try buildUnits(arena, io, creds, only);
+pub fn fetchAll(arena: Allocator, io: Io, env: *const std.process.Environ.Map, creds: []const types.Credential, now_ms: i64, only: ?[]const u8) !types.Snapshot {
+    const units = try buildUnits(arena, io, env, creds, only);
     defer for (units) |*unit| unit.arena_state.deinit();
-    runAll(arena, io, units, now_ms, deadline_ms, runUnit);
+    // One client for the whole call: its connection pool and CA bundle are
+    // thread safe, so the concurrent units share one TLS setup. Its allocator
+    // must be thread safe too, which an arena is not.
+    var client: std.http.Client = .{ .allocator = std.heap.smp_allocator, .io = io };
+    defer client.deinit();
+    runAll(arena, &client, units, now_ms, deadline_ms, runUnit);
     return .{ .generated_at_ms = now_ms, .providers = try collect(arena, creds, units) };
 }
 
 fn wanted(only: ?[]const u8, provider: Provider) bool {
     const filter = only orelse return true;
-    return std.mem.eql(u8, filter, provider.id());
+    return mem.eql(u8, filter, provider.id());
 }
 
-fn newUnit(provider: Provider, source: Source, id_prefix: []const u8, label: []const u8) Unit {
+fn newUnit(provider: Provider, source: Source, label: []const u8) Unit {
     return .{
         .provider = provider,
         .source = source,
-        .id_prefix = id_prefix,
         .label = label,
         .arena_state = .init(std.heap.smp_allocator),
     };
 }
 
-fn buildUnits(arena: Allocator, io: Io, creds: []const types.Credential, only: ?[]const u8) Allocator.Error![]Unit {
+fn buildUnits(arena: Allocator, io: Io, env: *const std.process.Environ.Map, creds: []const types.Credential, only: ?[]const u8) Allocator.Error![]Unit {
     var units: std.ArrayList(Unit) = .empty;
     errdefer for (units.items) |*unit| unit.arena_state.deinit();
 
     if (wanted(only, .openai)) {
-        const logins = try select(arena, creds, openai.handles, null);
+        const logins = try select(arena, creds, openai.handles);
         try appendLogins(arena, &units, .openai, logins);
     }
     if (wanted(only, .anthropic)) {
-        const logins = try select(arena, creds, anthropic.handles, anthropic.isCheckable);
-        try appendLogins(arena, &units, .anthropic, logins);
+        const file_path = try anthropic.credentialsPath(arena, env.get("CLAUDE_CONFIG_DIR"), env.get("HOME"));
+        for (try anthropic.selectLogins(arena, creds, file_path)) |login| {
+            const label = if (login.credential) |cred|
+                rows_mod.aliasOf(cred.label, anthropic.provider_name) orelse rows_mod.shortTail(try rows_mod.credentialKey(arena, cred.id), 8)
+            else
+                "Claude Code";
+            try units.append(arena, newUnit(.anthropic, .{ .claude = login }, label));
+        }
     }
     if (wanted(only, .google_agy)) {
         var accounts: std.ArrayList(google_agy.Account) = .empty;
@@ -115,72 +131,51 @@ fn buildUnits(arena: Allocator, io: Io, creds: []const types.Credential, only: ?
     }
     if (wanted(only, .opencode_go)) {
         if (opencode_go.selectConsole(creds) != null or (try opencode_go.selectKeys(arena, creds)).len > 0) {
-            try units.append(arena, newUnit(.opencode_go, .{ .go = creds }, opencode_go.provider_id, opencode_go.provider_name));
+            try units.append(arena, newUnit(.opencode_go, .{ .go = creds }, opencode_go.provider_name));
         }
     }
     return units.toOwnedSlice(arena);
 }
 
-fn select(
-    arena: Allocator,
-    creds: []const types.Credential,
-    comptime handles: fn ([]const u8) bool,
-    comptime usable: ?fn (types.Credential) bool,
-) Allocator.Error![]const types.Credential {
+fn select(arena: Allocator, creds: []const types.Credential, comptime handles: fn ([]const u8) bool) Allocator.Error![]const types.Credential {
     var out: std.ArrayList(types.Credential) = .empty;
     for (creds) |cred| {
-        if (!handles(cred.integration_id)) continue;
-        if (usable) |check| if (!check(cred)) continue;
-        try out.append(arena, cred);
+        if (handles(cred.integration_id)) try out.append(arena, cred);
     }
     return out.toOwnedSlice(arena);
 }
 
 fn appendLogins(arena: Allocator, units: *std.ArrayList(Unit), provider: Provider, logins: []const types.Credential) Allocator.Error!void {
-    const ids = try arena.alloc([]const u8, logins.len);
-    for (logins, ids) |login, *id| id.* = login.id;
-    const keys = try rows_mod.credentialKeys(arena, ids);
-    for (logins, keys) |login, key| {
-        const prefix = try std.fmt.allocPrint(arena, "{s}.{s}", .{ provider.id(), key });
-        const label = rows_mod.aliasOf(login.label, provider.name()) orelse key;
-        try units.append(arena, newUnit(provider, .{ .login = login }, prefix, label));
+    for (logins) |login| {
+        const key = try rows_mod.credentialKey(arena, login.id);
+        const label = rows_mod.aliasOf(login.label, provider.name()) orelse rows_mod.shortTail(key, 8);
+        try units.append(arena, newUnit(provider, .{ .login = login }, label));
     }
 }
 
-/// One account keeps the plain `google-agy.<pool>.<window>` ids; several get the
-/// account key in them.
+/// Each account's rows carry its own key in their ids, so accounts never
+/// collide and adding one renames nothing.
 fn appendAgyAccounts(arena: Allocator, units: *std.ArrayList(Unit), accounts: []const google_agy.Account) Allocator.Error!void {
-    if (accounts.len == 0) return;
-    const ids = try arena.alloc([]const u8, accounts.len);
-    for (accounts, ids) |account, *id| id.* = account.credential_id orelse "cli";
-    const keys = try rows_mod.credentialKeys(arena, ids);
-    for (accounts, keys) |account, key| {
-        const prefix = if (accounts.len == 1)
-            google_agy.provider_id
-        else
-            try std.fmt.allocPrint(arena, "{s}.{s}", .{ google_agy.provider_id, if (account.is_cli) "cli" else key });
-        const label = account.label orelse if (account.is_cli) "CLI" else key;
-        try units.append(arena, newUnit(.google_agy, .{ .agy_account = account }, prefix, label));
+    for (accounts) |account| {
+        const label = account.label orelse rows_mod.shortTail(account.key, 8);
+        try units.append(arena, newUnit(.google_agy, .{ .agy_account = account }, label));
     }
 }
 
-fn runUnit(io: Io, unit: *Unit, now_ms: i64) void {
+fn runUnit(client: *std.http.Client, unit: *Unit, now_ms: i64) void {
     const arena = unit.arena_state.allocator();
-    unit.outcome = dispatch(arena, io, unit.*, now_ms) catch |err| switch (err) {
+    unit.outcome = dispatch(arena, client, unit.source, now_ms) catch |err| switch (err) {
         error.OutOfMemory => .{ .failure = "out of memory" },
     };
     unit.finished.store(true, .release);
 }
 
-fn dispatch(arena: Allocator, io: Io, unit: Unit, now_ms: i64) Allocator.Error!rows_mod.Outcome {
-    return switch (unit.source) {
-        .login => |cred| switch (unit.provider) {
-            .openai => openai.fetchLogin(arena, io, cred, now_ms, unit.id_prefix),
-            .anthropic => anthropic.fetchLogin(arena, io, cred, now_ms, unit.id_prefix),
-            else => unreachable,
-        },
-        .agy_account => |account| google_agy.fetchAccount(arena, io, account, now_ms, unit.id_prefix),
-        .go => |creds| opencode_go.fetch(arena, io, creds, now_ms),
+fn dispatch(arena: Allocator, client: *std.http.Client, source: Source, now_ms: i64) Allocator.Error!rows_mod.Outcome {
+    return switch (source) {
+        .login => |cred| openai.fetchLogin(arena, client, cred, now_ms),
+        .claude => |login| anthropic.fetchLogin(arena, client, login, now_ms),
+        .agy_account => |account| google_agy.fetchAccount(arena, client, account, now_ms),
+        .go => |creds| opencode_go.fetch(arena, client, creds, now_ms),
     };
 }
 
@@ -190,19 +185,20 @@ fn sleepDeadline(io: Io, milliseconds: i64) void {
     io.sleep(.fromMilliseconds(milliseconds), .awake) catch {};
 }
 
-/// Run every unit concurrently and wait until all finish or `deadline` passes;
+/// Run every unit concurrently and wait until all finish or `deadline` (ms) passes;
 /// units still running then are cancelled and marked `timed_out`. If the `Io`
 /// cannot run tasks concurrently, units run one after the other without a
 /// deadline.
-fn runAll(arena: Allocator, io: Io, units: []Unit, now_ms: i64, deadline: i64, comptime run: fn (Io, *Unit, i64) void) void {
+fn runAll(arena: Allocator, client: *std.http.Client, units: []Unit, now_ms: i64, deadline: i64, comptime run: fn (*std.http.Client, *Unit, i64) void) void {
     if (units.len == 0) return;
+    const io = client.io;
     const buffer = arena.alloc(Event, units.len + 1) catch {
-        for (units) |*unit| run(io, unit, now_ms);
+        for (units) |*unit| run(client, unit, now_ms);
         return;
     };
     var group: Io.Select(Event) = .init(io, buffer);
     group.concurrent(.deadline, sleepDeadline, .{ io, deadline }) catch {};
-    for (units) |*unit| group.async(.unit, run, .{ io, unit, now_ms });
+    for (units) |*unit| group.async(.unit, run, .{ client, unit, now_ms });
 
     var pending = units.len;
     while (pending > 0) {
@@ -291,7 +287,7 @@ fn finishAccounts(arena: Allocator, creds: []const types.Credential, rows: []typ
     for (groups.items, names, 0..) |id, *name, index| {
         var base: ?[]const u8 = null;
         for (rows) |row| {
-            if (row.credential_id != null and std.mem.eql(u8, row.credential_id.?, id)) {
+            if (row.credential_id != null and mem.eql(u8, row.credential_id.?, id)) {
                 base = row.account;
                 break;
             }
@@ -303,22 +299,22 @@ fn finishAccounts(arena: Allocator, creds: []const types.Credential, rows: []typ
             }
         }
         name.* = if (base) |text|
-            (if (repeats == 0) text else try std.fmt.allocPrint(arena, "{s} {d}", .{ text, repeats + 1 }))
+            (if (repeats == 0) text else try arena.print("{s} {d}", .{ text, repeats + 1 }))
         else
-            try std.fmt.allocPrint(arena, "Login {d}", .{index + 1});
-        if (isActive(creds, id)) name.* = try std.fmt.allocPrint(arena, "{s} (active)", .{name.*.?});
+            try arena.print("Login {d}", .{index + 1});
+        if (isActive(creds, id)) name.* = try arena.print("{s} (active)", .{name.*.?});
     }
     for (rows) |*row| {
         const id = row.credential_id orelse continue;
         for (groups.items, names) |group_id, name| {
-            if (std.mem.eql(u8, group_id, id)) row.account = name;
+            if (mem.eql(u8, group_id, id)) row.account = name;
         }
     }
 }
 
 /// Whether `candidate` is `base` or `base` plus a repeat number / active mark.
 fn sameBase(candidate: []const u8, base: []const u8) bool {
-    if (!std.mem.startsWith(u8, candidate, base)) return false;
+    if (!mem.startsWith(u8, candidate, base)) return false;
     const rest = candidate[base.len..];
     if (rest.len == 0) return true;
     var index: usize = 0;
@@ -326,16 +322,16 @@ fn sameBase(candidate: []const u8, base: []const u8) bool {
         index = 1;
         while (index < rest.len and std.ascii.isDigit(rest[index])) index += 1;
     }
-    return std.mem.eql(u8, rest[index..], "") or std.mem.eql(u8, rest[index..], " (active)");
+    return mem.eql(u8, rest[index..], "") or mem.eql(u8, rest[index..], " (active)");
 }
 
 fn isActive(creds: []const types.Credential, id: []const u8) bool {
-    for (creds) |cred| if (std.mem.eql(u8, cred.id, id)) return cred.active;
+    for (creds) |cred| if (mem.eql(u8, cred.id, id)) return cred.active;
     return false;
 }
 
 fn containsText(haystack: []const []const u8, needle: []const u8) bool {
-    for (haystack) |item| if (std.mem.eql(u8, item, needle)) return true;
+    for (haystack) |item| if (mem.eql(u8, item, needle)) return true;
     return false;
 }
 
@@ -369,8 +365,10 @@ fn credential(arena: Allocator, id: []const u8, integration_id: []const u8, labe
 test "no credentials gives an empty snapshot without network" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
     // `only` names a provider with no Google AGY lookup, so no process is spawned.
-    const snapshot = try fetchAll(arena_state.allocator(), testing.io, &.{}, 1234, "openai");
+    const snapshot = try fetchAll(arena_state.allocator(), testing.io, &env, &.{}, 1234, "openai");
     try testing.expectEqual(@as(i64, 1234), snapshot.generated_at_ms);
     try testing.expectEqual(@as(usize, 0), snapshot.providers.len);
 }
@@ -386,17 +384,19 @@ test "logins that cannot be queried become scrubbed provider errors, no network"
         try credential(arena, "con_cccccccc", "anthropic", "", false, "{\"type\":\"oauth\",\"access\":\"another-token\",\"expires\":10}"),
         try credential(arena, "con_dddddddd", "anthropic", "", false, "{\"type\":\"oauth\",\"access\":\"fake\",\"commonAuthPlaceholder\":true}"),
     };
-    const snapshot = try fetchAll(arena, testing.io, &creds, 1_766_000_000_000, "openai");
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    const snapshot = try fetchAll(arena, testing.io, &env, &creds, 1_766_000_000_000, "openai");
     try testing.expectEqual(@as(usize, 1), snapshot.providers.len);
     const result = snapshot.providers[0];
     try testing.expectEqualStrings("openai", result.id);
     try testing.expect(!result.ok);
     try testing.expectEqualStrings("aaaaaaaa: " ++ http.login_expired_text, result.error_text.?);
     try testing.expectEqual(@as(usize, 1), result.rows.len);
-    try testing.expectEqualStrings("openai.bbbbbbbb.status", result.rows[0].id);
+    try testing.expectEqualStrings("openai.con_bbbbbbbb.status", result.rows[0].id);
     try testing.expectEqualStrings("con_bbbbbbbb", result.rows[0].credential_id.?);
 
-    const anthropic_snapshot = try fetchAll(arena, testing.io, &creds, 1_766_000_000_000, "anthropic");
+    const anthropic_snapshot = try fetchAll(arena, testing.io, &env, &creds, 1_766_000_000_000, "anthropic");
     try testing.expectEqual(@as(usize, 1), anthropic_snapshot.providers.len);
     try testing.expectEqualStrings(http.login_expired_text, anthropic_snapshot.providers[0].error_text.?);
 }
@@ -434,27 +434,29 @@ test "accounts of several logins are numbered, named and marked active" {
     try testing.expectEqualStrings("Login 3", rows[2].account.?);
 }
 
-fn finishInstantly(_: Io, unit: *Unit, _: i64) void {
+fn finishInstantly(_: *std.http.Client, unit: *Unit, _: i64) void {
     unit.outcome = .skip;
     unit.finished.store(true, .release);
 }
 
-fn hang(io: Io, unit: *Unit, _: i64) void {
-    io.sleep(.fromSeconds(30), .awake) catch return;
+fn hang(client: *std.http.Client, unit: *Unit, _: i64) void {
+    client.io.sleep(.fromSeconds(30), .awake) catch return;
     unit.outcome = .skip;
     unit.finished.store(true, .release);
 }
 
 fn testUnit() Unit {
-    return newUnit(.openai, .{ .login = .{ .id = "x", .integration_id = "openai" } }, "openai.x", "x");
+    return newUnit(.openai, .{ .login = .{ .id = "x", .integration_id = "openai" } }, "x");
 }
 
 test "runAll waits for quick units" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
+    var client: std.http.Client = .{ .allocator = std.heap.smp_allocator, .io = testing.io };
+    defer client.deinit();
     var units = [_]Unit{ testUnit(), testUnit() };
     defer for (&units) |*unit| unit.arena_state.deinit();
-    runAll(arena_state.allocator(), testing.io, &units, 0, 5_000, finishInstantly);
+    runAll(arena_state.allocator(), &client, &units, 0, 5_000, finishInstantly);
     for (units) |unit| {
         try testing.expect(!unit.timed_out);
         try testing.expect(unit.outcome == .skip);
@@ -464,11 +466,84 @@ test "runAll waits for quick units" {
 test "runAll cancels units past the deadline" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
+    var client: std.http.Client = .{ .allocator = std.heap.smp_allocator, .io = testing.io };
+    defer client.deinit();
     var units = [_]Unit{ testUnit(), testUnit() };
     defer for (&units) |*unit| unit.arena_state.deinit();
     const started = Io.Clock.awake.now(testing.io);
-    runAll(arena_state.allocator(), testing.io, &units, 0, 100, hang);
+    runAll(arena_state.allocator(), &client, &units, 0, 100, hang);
     const elapsed = started.durationTo(Io.Clock.awake.now(testing.io));
     try testing.expect(elapsed.toMilliseconds() < 10_000);
     for (units) |unit| try testing.expect(unit.timed_out);
+}
+
+test "integration ids come from the providers" {
+    var seen = std.StringHashMap(void).init(testing.allocator);
+    defer seen.deinit();
+    for (integration_ids) |id| try seen.put(id, {});
+    try testing.expectEqual(integration_ids.len, seen.count());
+    for ([_][]const u8{ "openai", "codex", "chatgpt", "anthropic", "google-agy", "opencode-agy-auth", "google-agy-auth", "google", "opencode", "opencode-go" }) |id| {
+        try testing.expect(seen.contains(id));
+    }
+}
+
+var stalled_url: []const u8 = "";
+
+fn stalledRequest(client: *std.http.Client, unit: *Unit, _: i64) void {
+    const arena = unit.arena_state.allocator();
+    const reply = http.send(arena, client, .{ .url = stalled_url }) catch {
+        unit.outcome = .{ .failure = "cancelled" };
+        unit.finished.store(true, .release);
+        return;
+    };
+    unit.outcome = if (reply.ok()) .skip else .{ .failure = "unexpected reply" };
+    unit.finished.store(true, .release);
+}
+
+test "a real HTTP request that never answers is cancelled at the deadline" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // A listener that accepts connections in the kernel but never replies.
+    const address = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try address.listen(testing.io, .{});
+    defer server.deinit(testing.io);
+    stalled_url = try arena.print("http://127.0.0.1:{d}/usage", .{server.socket.address.getPort()});
+
+    var client: std.http.Client = .{ .allocator = std.heap.smp_allocator, .io = testing.io };
+    defer client.deinit();
+    var units = [_]Unit{ testUnit(), testUnit() };
+    defer for (&units) |*unit| unit.arena_state.deinit();
+    const started = Io.Clock.awake.now(testing.io);
+    runAll(arena, &client, &units, 0, 300, stalledRequest);
+    const elapsed = started.durationTo(Io.Clock.awake.now(testing.io));
+    try testing.expect(elapsed.toMilliseconds() < 5_000);
+    for (units) |unit| try testing.expect(unit.timed_out);
+}
+
+test "claude agent credential reads Claude Code's file located by CLAUDE_CONFIG_DIR" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".credentials.json", .data = "{\"claudeAiOauth\":{\"accessToken\":\"file-secret-token\",\"expiresAt\":5,\"subscriptionType\":\"max\"}}" });
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    try env.put("CLAUDE_CONFIG_DIR", try tmp.dir.realPathFileAlloc(testing.io, ".", arena));
+
+    const creds = [_]types.Credential{try credential(arena, "agent-1", "claude-agent", "", true, "{\"type\":\"external\",\"methodID\":\"claude\"}")};
+    const snapshot = try fetchAll(arena, testing.io, &env, &creds, 1_766_000_000_000, "anthropic");
+    try testing.expectEqual(@as(usize, 1), snapshot.providers.len);
+    try testing.expect(!snapshot.providers[0].ok);
+    try testing.expectEqualStrings("login expired — open Claude Code to refresh it", snapshot.providers[0].error_text.?);
+
+    // No OpenCode credential and no file: nothing to report, not an error.
+    var empty_env = std.process.Environ.Map.init(testing.allocator);
+    defer empty_env.deinit();
+    try empty_env.put("CLAUDE_CONFIG_DIR", "/nonexistent-orch-usage-test");
+    const none = try fetchAll(arena, testing.io, &empty_env, &.{}, 1_766_000_000_000, "anthropic");
+    try testing.expectEqual(@as(usize, 0), none.providers.len);
 }

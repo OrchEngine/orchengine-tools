@@ -13,28 +13,35 @@
 //!    `GET https://opencode.ai/zen/go/v1/usage` with `Authorization: Bearer <key>`.
 //!
 //! Row ids: `opencode-go.five_hour`, `opencode-go.weekly`, `opencode-go.monthly`.
-//! With more than one Go API key every id gains the key's credential key:
-//! `opencode-go.<credential key>.<window>`. Rows carry no `credential_id`: Go
-//! quota is one pool for the subscription, whichever login reads it.
+//! Go quota is one pool per subscription whichever login reads it, so the ids
+//! never depend on the login, `plan` is `go`, `pool` is empty and rows carry no
+//! `credential_id`. Only the first source that answers is shown (the Console
+//! sign-in, else the first working API key): extra keys of the same
+//! subscription would only repeat the same rows.
 //!
 //! A Console 404 or an API-key 403 `EntitlementError` means "not subscribed":
 //! the provider shows nothing. When the Console fails for any other reason the
 //! keys are tried, and without a usable key the Console failure is the result.
 //! The binary never refreshes the Console token.
 const std = @import("std");
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const types = @import("types.zig");
 const http = @import("http_json.zig");
 const rows_mod = @import("rows.zig");
 
 pub const provider_id = "opencode-go";
 pub const provider_name = "OpenCode Go";
+/// `Row.plan` of every Go row.
+const plan = "go";
 pub const usage_url = "https://opencode.ai/zen/go/v1/usage";
 pub const default_console_url = "https://opencode.ai/console";
 
+pub const integration_ids = [_][]const u8{ "opencode", "opencode-go" };
+
 pub fn handles(integration_id: []const u8) bool {
-    return std.mem.eql(u8, integration_id, "opencode") or std.mem.eql(u8, integration_id, "opencode-go");
+    for (integration_ids) |id| if (mem.eql(u8, id, integration_id)) return true;
+    return false;
 }
 
 pub const Console = struct {
@@ -57,7 +64,7 @@ pub const ApiKey = struct {
 pub fn selectConsole(creds: []const types.Credential) ?Console {
     var chosen: ?types.Credential = null;
     for (creds) |cred| {
-        if (!std.mem.eql(u8, cred.integration_id, "opencode")) continue;
+        if (!mem.eql(u8, cred.integration_id, "opencode")) continue;
         if (chosen == null or (cred.active and !chosen.?.active)) chosen = cred;
     }
     const cred = chosen orelse return null;
@@ -75,9 +82,9 @@ pub fn selectConsole(creds: []const types.Credential) ?Console {
 /// A Console server is trusted with the bearer token, so only https (or
 /// loopback http for local development) is used.
 fn safeServer(server: ?[]const u8) ?[]const u8 {
-    const url = std.mem.trimEnd(u8, server orelse return null, "/");
-    if (std.mem.startsWith(u8, url, "https://")) return url;
-    if (std.mem.startsWith(u8, url, "http://localhost") or std.mem.startsWith(u8, url, "http://127.0.0.1")) return url;
+    const url = mem.trimEnd(u8, server orelse return null, "/");
+    if (mem.startsWith(u8, url, "https://")) return url;
+    if (mem.startsWith(u8, url, "http://localhost") or mem.startsWith(u8, url, "http://127.0.0.1")) return url;
     return null;
 }
 
@@ -87,13 +94,13 @@ pub fn selectKeys(arena: Allocator, creds: []const types.Credential) Allocator.E
     var primary: std.ArrayList(ApiKey) = .empty;
     var alias: std.ArrayList(ApiKey) = .empty;
     for (creds) |cred| {
-        const is_primary = std.mem.eql(u8, cred.integration_id, "opencode-go");
-        if (!is_primary and !std.mem.eql(u8, cred.integration_id, "opencode")) continue;
+        const is_primary = mem.eql(u8, cred.integration_id, "opencode-go");
+        if (!is_primary and !mem.eql(u8, cred.integration_id, "opencode")) continue;
         if (http.credentialMethod(cred.value) != .key) continue;
         const key = http.credentialStr(cred.value, "key") orelse continue;
         const list = if (is_primary) &primary else &alias;
         var duplicate = false;
-        for (list.items) |existing| duplicate = duplicate or std.mem.eql(u8, existing.key, key);
+        for (list.items) |existing| duplicate = duplicate or mem.eql(u8, existing.key, key);
         if (duplicate) continue;
         try list.append(arena, .{
             .credential_id = cred.id,
@@ -106,10 +113,10 @@ pub fn selectKeys(arena: Allocator, creds: []const types.Credential) Allocator.E
 
 /// Check Go: Console first, then API keys. `creds` are all credentials; the
 /// ones that are not Go's are ignored.
-pub fn fetch(arena: Allocator, io: Io, creds: []const types.Credential, now_ms: i64) Allocator.Error!rows_mod.Outcome {
+pub fn fetch(arena: Allocator, client: *std.http.Client, creds: []const types.Credential, now_ms: i64) Allocator.Error!rows_mod.Outcome {
     var console_failure: ?[]const u8 = null;
     if (selectConsole(creds)) |console| {
-        switch (try fetchConsole(arena, io, console, now_ms)) {
+        switch (try fetchConsole(arena, client, console, now_ms)) {
             .rows => |rows| return .{ .rows = rows },
             .skip => return .skip,
             .failure => |text| console_failure = text,
@@ -117,41 +124,30 @@ pub fn fetch(arena: Allocator, io: Io, creds: []const types.Credential, now_ms: 
     }
 
     const keys = try selectKeys(arena, creds);
-    if (keys.len == 0) return if (console_failure) |text| .{ .failure = text } else .skip;
-    const ids = try arena.alloc([]const u8, keys.len);
-    for (keys, ids) |key, *id| id.* = key.credential_id;
-    const credential_keys = try rows_mod.credentialKeys(arena, ids);
-
-    var rows: std.ArrayList(types.Row) = .empty;
     var first_failure: ?[]const u8 = null;
-    for (keys, credential_keys) |key, credential_key| {
-        const prefix = if (keys.len == 1)
-            provider_id
-        else
-            try std.fmt.allocPrint(arena, "{s}.{s}", .{ provider_id, credential_key });
-        switch (try fetchKey(arena, io, key, now_ms, prefix)) {
-            .rows => |found| try rows.appendSlice(arena, found),
+    for (keys) |key| {
+        switch (try fetchKey(arena, client, key, now_ms)) {
+            .rows => |rows| return .{ .rows = rows },
             .skip => {},
             .failure => |text| first_failure = first_failure orelse text,
         }
     }
-    if (rows.items.len > 0) return .{ .rows = try rows.toOwnedSlice(arena) };
     if (first_failure orelse console_failure) |text| return .{ .failure = text };
     return .skip;
 }
 
-fn fetchConsole(arena: Allocator, io: Io, console: Console, now_ms: i64) Allocator.Error!rows_mod.Outcome {
+fn fetchConsole(arena: Allocator, client: *std.http.Client, console: Console, now_ms: i64) Allocator.Error!rows_mod.Outcome {
     const access = console.access orelse return .{ .failure = "OpenCode Console login has no access token, sign in again" };
     if (console.expires_ms) |expires| {
         if (expires <= now_ms) return .{ .failure = "OpenCode Console sign-in expired — open OpenCode to refresh it" };
     }
-    const url = try std.fmt.allocPrint(arena, "{s}/api/go/status", .{console.server});
-    const bearer = try std.fmt.allocPrint(arena, "Bearer {s}", .{access});
+    const url = try arena.print("{s}/api/go/status", .{console.server});
+    const bearer = try arena.print("Bearer {s}", .{access});
     var headers: std.ArrayList(std.http.Header) = .empty;
     try headers.append(arena, .{ .name = "Authorization", .value = bearer });
     try headers.append(arena, .{ .name = "Accept", .value = "application/json" });
     if (console.org_id) |org| try headers.append(arena, .{ .name = "x-org-id", .value = org });
-    const reply = http.send(arena, io, .{ .url = url, .headers = headers.items }) catch |err| switch (err) {
+    const reply = http.send(arena, client, .{ .url = url, .headers = headers.items }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failure = http.sendFailureText(err) },
     };
@@ -160,12 +156,7 @@ fn fetchConsole(arena: Allocator, io: Io, console: Console, now_ms: i64) Allocat
     if (reply.status == 404) return .skip;
     if (!reply.ok()) return .{ .failure = try http.failureText(arena, "OpenCode Console", reply.status) };
 
-    const context: rows_mod.RowContext = .{
-        .id_prefix = provider_id,
-        .provider_id = provider_id,
-        .account = console.account,
-        .now_ms = now_ms,
-    };
+    const context = rowContext(console.account, now_ms);
     const rows = parseConsole(arena, reply.body, context) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NotSubscribed => return .skip,
@@ -175,13 +166,13 @@ fn fetchConsole(arena: Allocator, io: Io, console: Console, now_ms: i64) Allocat
     return .{ .rows = rows };
 }
 
-fn fetchKey(arena: Allocator, io: Io, key: ApiKey, now_ms: i64, id_prefix: []const u8) Allocator.Error!rows_mod.Outcome {
-    const bearer = try std.fmt.allocPrint(arena, "Bearer {s}", .{key.key});
+fn fetchKey(arena: Allocator, client: *std.http.Client, key: ApiKey, now_ms: i64) Allocator.Error!rows_mod.Outcome {
+    const bearer = try arena.print("Bearer {s}", .{key.key});
     const headers = [_]std.http.Header{
         .{ .name = "Authorization", .value = bearer },
         .{ .name = "Accept", .value = "application/json" },
     };
-    const reply = http.send(arena, io, .{ .url = usage_url, .headers = &headers }) catch |err| switch (err) {
+    const reply = http.send(arena, client, .{ .url = usage_url, .headers = &headers }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failure = http.sendFailureText(err) },
     };
@@ -189,18 +180,17 @@ fn fetchKey(arena: Allocator, io: Io, key: ApiKey, now_ms: i64, id_prefix: []con
         if (try isNotSubscribed(arena, reply)) return .skip;
         return .{ .failure = try http.failureText(arena, provider_name, reply.status) };
     }
-    const context: rows_mod.RowContext = .{
-        .id_prefix = id_prefix,
-        .provider_id = provider_id,
-        .account = key.alias,
-        .now_ms = now_ms,
-    };
+    const context = rowContext(key.alias, now_ms);
     const rows = parseUsage(arena, reply.body, context) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidJson => return .{ .failure = "OpenCode Go returned a reply that is not JSON" },
         error.InvalidResponse => return .{ .failure = "Invalid OpenCode Go API response" },
     };
     return .{ .rows = rows };
+}
+
+fn rowContext(account: ?[]const u8, now_ms: i64) rows_mod.RowContext {
+    return .{ .id_prefix = provider_id, .provider_id = provider_id, .plan = plan, .account = account, .now_ms = now_ms };
 }
 
 /// 403 with `{"type":"error","error":{"type":"EntitlementError"}}`.
@@ -210,7 +200,7 @@ fn isNotSubscribed(arena: Allocator, reply: http.Reply) Allocator.Error!bool {
     const kind = http.str(root, "type") orelse return false;
     const err = http.get(root, "error") orelse return false;
     const err_kind = http.str(err, "type") orelse return false;
-    return std.mem.eql(u8, kind, "error") and std.mem.eql(u8, err_kind, "EntitlementError");
+    return mem.eql(u8, kind, "error") and mem.eql(u8, err_kind, "EntitlementError");
 }
 
 const Slot = struct { json_key: []const u8, meter_key: []const u8, row_key: []const u8, label: []const u8, window: types.Window };
@@ -234,8 +224,8 @@ pub fn parseUsage(arena: Allocator, body: []const u8, context: rows_mod.RowConte
         const window = http.get(usage, slot.json_key) orelse return error.InvalidResponse;
         if (http.asObject(window) == null) return error.InvalidResponse;
         const status = http.str(window, "status") orelse return error.InvalidResponse;
-        const exhausted = std.mem.eql(u8, status, "rate-limited");
-        if (!exhausted and !std.mem.eql(u8, status, "ok")) return error.InvalidResponse;
+        const exhausted = mem.eql(u8, status, "rate-limited");
+        if (!exhausted and !mem.eql(u8, status, "ok")) return error.InvalidResponse;
         const percent = http.num(window, "percent") orelse return error.InvalidResponse;
         if (percent < 0 or percent > 100) return error.InvalidResponse;
         const reset_text = http.str(window, "resetsAt") orelse return error.InvalidResponse;
@@ -273,10 +263,11 @@ pub fn parseConsole(arena: Allocator, body: []const u8, context: rows_mod.RowCon
         if (http.asObject(meter) == null) return error.InvalidResponse;
         const limit = microCents(http.get(meter, "limitMicroCents")) orelse return error.InvalidResponse;
         const used = microCents(http.get(meter, "usedMicroCents")) orelse return error.InvalidResponse;
+        // Raw, so spend past the limit reads below 0 % left.
         const percent: f64 = if (limit == 0)
             (if (used > 0) 100 else 0)
         else
-            std.math.clamp(@round(used / limit * 100), 0, 100);
+            used / limit * 100;
         const own_reset = if (http.str(meter, "resetsAt")) |text| rows_mod.parseIsoMs(text) else null;
         const resets_at = own_reset orelse ends_at orelse return error.InvalidResponse;
         try out.append(arena, try rows_mod.percentRow(arena, context, .{
@@ -298,7 +289,7 @@ const testing = std.testing;
 const test_now_ms: i64 = 1_766_000_000_000;
 
 fn testContext() rows_mod.RowContext {
-    return .{ .id_prefix = "opencode-go", .provider_id = provider_id, .now_ms = test_now_ms };
+    return rowContext("Acme", test_now_ms);
 }
 
 test "API key usage reply" {
@@ -315,6 +306,9 @@ test "API key usage reply" {
     const rows = try parseUsage(arena, body, testContext());
     try testing.expectEqual(@as(usize, 3), rows.len);
     try testing.expectEqualStrings("opencode-go.five_hour", rows[0].id);
+    try testing.expectEqualStrings("go", rows[0].plan);
+    try testing.expectEqualStrings("", rows[0].pool);
+    try testing.expect(rows[0].credential_id == null);
     try testing.expectEqualStrings("70% left", rows[0].value_text);
     try testing.expectEqual(types.Window.five_hour, rows[0].window.?);
     try testing.expectEqual(@as(i64, 1_766_088_000_000), rows[0].resets_at_ms.?);
@@ -408,6 +402,8 @@ test "not subscribed detection and expired console" {
     try testing.expect(!(try isNotSubscribed(arena, .{ .status = 401, .body = "{}" })));
 
     const creds = [_]types.Credential{.{ .id = "c", .integration_id = "opencode", .active = true, .value = (try http.parseJson(arena, "{\"type\":\"oauth\",\"access\":\"t\",\"expires\":10}")).? }};
-    const outcome = try fetch(arena, testing.io, &creds, test_now_ms);
-    try testing.expect(std.mem.find(u8, outcome.failure, "expired") != null);
+    var client: std.http.Client = .{ .allocator = testing.allocator, .io = testing.io };
+    defer client.deinit();
+    const outcome = try fetch(arena, &client, &creds, test_now_ms);
+    try testing.expect(mem.find(u8, outcome.failure, "expired") != null);
 }
