@@ -25,33 +25,12 @@ for rule in "$src"/zlint_rules/*.zig; do
     args+=("-Dcustom_rules=$rule")
 done
 
-build() {
-    local prefix="$1"
-    shift
-    (cd "$zlint_dir" && zig build -Doptimize=ReleaseSafe -Dcpu=baseline "$@" --prefix "$prefix")
-}
-
 rm -rf "$src/.tmp/release" "$out"
 mkdir -p "$src/.tmp/release" "$out"
 
-build "$src/.tmp/release/external" -Dversion="$version" "${args[@]}"
-build "$src/.tmp/release/bundled" -Dversion=parity
-
-fixture="$src/zlint_rules/testdata/parity"
-run() {
-    local bin="$1" out_json="$2" status
-    set +e
-    (cd "$fixture" && "$bin" -c zlint.json --format json . >"$out_json" 2>/dev/null)
-    status=$?
-    set -e
-    sort "$out_json" -o "$out_json"
-    printf '%s\n' "$status" >"$out_json.status"
-}
-run "$src/.tmp/release/bundled/bin/zlint" "$src/.tmp/release/bundled.json"
-run "$src/.tmp/release/external/bin/zlint" "$src/.tmp/release/external.json"
-diff -u "$src/.tmp/release/bundled.json" "$src/.tmp/release/external.json"
-diff -u "$src/.tmp/release/bundled.json.status" "$src/.tmp/release/external.json.status"
-test "$(wc -l <"$src/.tmp/release/external.json")" -eq 12
+(cd "$zlint_dir" && zig build -Doptimize=ReleaseSafe -Dcpu=baseline \
+    -Dversion="$version" "${args[@]}" --prefix "$src/.tmp/release/external")
+"$src/zlint-rules-golden" "$src/.tmp/release/external/bin/zlint"
 
 cp "$src/.tmp/release/external/bin/zlint" "$out/$asset"
 tar -C "$out" -czf "$out/$asset.tar.gz" "$asset"
