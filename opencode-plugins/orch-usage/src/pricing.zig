@@ -89,6 +89,32 @@ pub const PriceTable = struct {
     }
 };
 
+/// Claude subscription harnesses: their messages draw on the Anthropic quota and
+/// are priced at Anthropic's list price.
+const claude_harness_providers = [_][]const u8{ "claude-agent", "claude-code" };
+
+/// SINGLE PLACE TO UPDATE when OpenCode's Claude aliases move to new versions:
+/// the short model ids the harnesses use, and the Anthropic ids they stand for
+/// (OpenCode's catalog as of this snapshot). Explicit ids such as
+/// `claude-opus-4-8` are not aliases and resolve through the normal Claude path.
+const claude_aliases = [_]struct { alias: []const u8, model: []const u8 }{
+    .{ .alias = "opus", .model = "claude-opus-5-5" },
+    .{ .alias = "sonnet", .model = "claude-sonnet-5-5" },
+    .{ .alias = "fable", .model = "claude-fable-5-2" },
+    .{ .alias = "haiku", .model = "claude-haiku-5-5" },
+};
+
+/// The Anthropic id for a harness alias; `model` itself for anything else.
+fn claudeAliasTarget(provider_id: []const u8, model: []const u8) []const u8 {
+    for (claude_harness_providers) |harness| {
+        if (!std.ascii.eqlIgnoreCase(provider_id, harness)) continue;
+        for (claude_aliases) |entry| {
+            if (std.ascii.eqlIgnoreCase(model, entry.alias)) return entry.model;
+        }
+    }
+    return model;
+}
+
 /// Longest model id that is priced; longer ids are unknown.
 const max_model_len = 160;
 const Scratch = [max_model_len + 16]u8;
@@ -100,7 +126,7 @@ const Scratch = [max_model_len + 16]u8;
 pub fn apiCostUsd(table: *const PriceTable, provider_id: []const u8, model_id: []const u8, tokens: types.Tokens, at_ms: i64) ?f64 {
     var buf: Scratch = undefined;
     const model = splitModel(model_id);
-    const normalized = normalizeModel(&buf, model.name) orelse return null;
+    const normalized = normalizeModel(&buf, claudeAliasTarget(provider_id, model.name)) orelse return null;
     const rates = overrideRates(normalized, tokens, at_ms) orelse
         resolveRates(table, provider_id, model.hint, normalized) orelse return null;
     return costOf(rates, tokens);
@@ -198,6 +224,8 @@ fn normalizeProvider(raw: ?[]const u8, buf: *[64]u8) ?[]const u8 {
         .{ "copilot-chat", "openai" },
         .{ "chatgpt", "openai" },
         .{ "codex", "openai" },
+        .{ "claude-agent", "anthropic" },
+        .{ "claude-code", "anthropic" },
         .{ "kimi-for-coding", "moonshotai" },
         .{ "kimi", "moonshotai" },
         .{ "kimi-code", "moonshotai" },
@@ -424,13 +452,31 @@ test "overrides: DeepSeek peak, Haiku tiers, Gemini Argon" {
     try expectUsd(10.0, apiCostUsd(&table, "opencode-go", "gemini-4-argon", .{ .output = 1_000_000 }, 0));
 }
 
+test "Claude harness aliases price at the Anthropic list price" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const table = try PriceTable.loadLeaky(arena_state.allocator());
+    for ([_][]const u8{ "claude-agent", "claude-code" }) |harness| {
+        try expectUsd(4.0, apiCostUsd(&table, harness, "opus", million, 0));
+        try expectUsd(2.0, apiCostUsd(&table, harness, "sonnet", million, 0));
+        try expectUsd(8.0, apiCostUsd(&table, harness, "fable", million, 0));
+        // `haiku` gets the Haiku 5.5 tier override (50k prompt tokens: small tier).
+        try expectUsd(0.1 * 0.05, apiCostUsd(&table, harness, "haiku", .{ .input = 50_000 }, 0));
+        try expectUsd(0.5, apiCostUsd(&table, harness, "haiku", million, 0));
+    }
+    // Explicit ids are not aliases.
+    try expectUsd(1.0, apiCostUsd(&table, "claude-agent", "claude-haiku-4-5-20251001", million, 0));
+    try expectUsd(5.0, apiCostUsd(&table, "claude-agent", "claude-opus-4-6", million, 0));
+    // The alias only applies to the harness providers.
+    try std.testing.expectEqual(@as(?f64, null), apiCostUsd(&table, "opencode-go", "opus", million, 0));
+}
+
 test "unknown models have no price" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const table = try PriceTable.loadLeaky(arena_state.allocator());
     try std.testing.expectEqual(@as(?f64, null), apiCostUsd(&table, "opencode-go", "muse-ember-1.1", million, 0));
     try std.testing.expectEqual(@as(?f64, null), apiCostUsd(&table, "opencode-go", "minimax-m4", million, 0));
-    try std.testing.expectEqual(@as(?f64, null), apiCostUsd(&table, "claude-agent", "opus", million, 0));
     try std.testing.expectEqual(@as(?f64, null), apiCostUsd(&table, "x", "", million, 0));
     const long: [300]u8 = @splat('a');
     try std.testing.expectEqual(@as(?f64, null), apiCostUsd(&table, "x", &long, million, 0));
