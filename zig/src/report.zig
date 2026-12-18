@@ -4,6 +4,8 @@ const Io = std.Io;
 const model = @import("model.zig");
 const graph = @import("graph.zig");
 const diff = @import("diff.zig");
+const extract = @import("extract.zig");
+const analyze = @import("analyze.zig");
 
 const graph_view_js = @embedFile("graph_view.js");
 const diff_inspector_js = @embedFile("diff_inspector.js");
@@ -456,6 +458,32 @@ fn jsStringEscape(w: *std.Io.Writer, s: []const u8) !void {
         }
     }
     try w.writeByte('"');
+}
+
+/// Writes serialized JSON into an inline `<script>`. The characters escaped here
+/// only occur inside JSON strings, so the decoded value does not change.
+fn writeScriptSafeJson(w: *std.Io.Writer, json: []const u8) !void {
+    var i: usize = 0;
+    while (i < json.len) {
+        const rest = json[i..];
+        if (mem.startsWith(u8, rest, "\u{2028}")) {
+            try w.writeAll("\\u2028");
+            i += "\u{2028}".len;
+            continue;
+        }
+        if (mem.startsWith(u8, rest, "\u{2029}")) {
+            try w.writeAll("\\u2029");
+            i += "\u{2029}".len;
+            continue;
+        }
+        switch (json[i]) {
+            '<' => try w.writeAll("\\u003c"),
+            '>' => try w.writeAll("\\u003e"),
+            '&' => try w.writeAll("\\u0026"),
+            else => |c| try w.writeByte(c),
+        }
+        i += 1;
+    }
 }
 
 const SpanBucketItem = struct {
@@ -1719,7 +1747,7 @@ fn writeHtml(
     );
     if (dependency_json.len > 0) {
         try w.writeAll("\n<script>window.dependencyGraphData = ");
-        try w.writeAll(dependency_json);
+        try writeScriptSafeJson(w, dependency_json);
         try w.writeAll(";\n</script>");
     }
     try w.writeAll("\n<script>\n");
@@ -2737,4 +2765,63 @@ test "jsStringEscape neutralizes script and html delimiters" {
     try std.testing.expect(mem.find(u8, out, "</script>") == null);
     try std.testing.expect(mem.find(u8, out, "<img") == null);
     try std.testing.expect(mem.find(u8, out, "\\u003c/script\\u003e") != null);
+}
+
+test "writeScriptSafeJson escapes only what can leave a script block" {
+    var aw = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer aw.deinit();
+    // U+2027 and U+202A share the first two UTF-8 bytes with U+2028.
+    try writeScriptSafeJson(&aw.writer, "{\"a<>&\":\"\u{2028}\u{2029}\u{2027}\u{202a} é \\\" \\n /\"}");
+    try std.testing.expectEqualStrings(
+        "{\"a\\u003c\\u003e\\u0026\":\"\\u2028\\u2029\u{2027}\u{202a} é \\\" \\n /\"}",
+        aw.written(),
+    );
+}
+
+test "report.html keeps analysed text inside its script tags" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try alloc.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+
+    const sources = [_][]const u8{
+        \\pub const Widget = struct { label: []const u8 = "" };
+        \\
+        ,
+        \\const x = @import("x</script><script>alert(1)</script>");
+        \\pub const Widget = struct { label: []const u8 = "</script><script>alert(2)</script>" };
+        \\// An added function puts the file in the `--diff` focus.
+        \\pub fn added() void {}
+        \\
+    };
+    var models: [2]Model = undefined;
+    var hierarchies: [2]graph.Hierarchy = undefined;
+    for (sources, [_][]const u8{ "base", "head" }, &models, &hierarchies) |source, name, *m, *h| {
+        const root = try std.Io.Dir.path.join(alloc, &.{ dir, name });
+        try Io.Dir.cwd().createDirPath(io, root);
+        try Io.Dir.cwd().writeFile(io, .{
+            .sub_path = try std.Io.Dir.path.join(alloc, &.{ root, "main.zig" }),
+            .data = source,
+        });
+        m.* = .{ .gpa = alloc, .root = root, .title = name, .settings = .{} };
+        try extract.addPath(m, io, root);
+        try analyze.run(m);
+        h.* = try graph.build(m);
+    }
+    const d = try diff.compute(alloc, &models[0], &hierarchies[0], &models[1], &hierarchies[1], "base", .{});
+
+    // `--diff` only inlines the graph JSON with `--single-file`.
+    for ([_]?*const diff.DiffReport{ null, &d }) |diff_opt| {
+        const paths = try write(&models[1], io, try std.Io.Dir.path.join(alloc, &.{ dir, "out" }), false, diff_opt, .{ .single_file = true });
+        const html = try Io.Dir.cwd().readFileAlloc(io, paths.html, alloc, .limited(16 * 1024 * 1024));
+        try std.testing.expect(mem.find(u8, html, "<script>alert(") == null);
+        try std.testing.expect(mem.find(u8, html, "x\\u003c/script\\u003e\\u003cscript\\u003ealert(1)") != null);
+        if (diff_opt != null) {
+            try std.testing.expect(mem.find(u8, html, "\\u003c/script\\u003e\\u003cscript\\u003ealert(2)") != null);
+        }
+    }
 }
