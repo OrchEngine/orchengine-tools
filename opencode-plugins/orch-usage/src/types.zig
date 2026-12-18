@@ -99,6 +99,9 @@ pub const Tokens = struct {
     reasoning: u64 = 0,
     cache_read: u64 = 0,
     cache_write: u64 = 0,
+    /// Part of `cache_write` written to Anthropic's 1-hour cache (billed at twice the input
+    /// rate instead of 1.25x); only the Claude Code logs report the split. 0 when unknown.
+    cache_write_1h: u64 = 0,
 };
 
 /// One assistant message from `opencode.db`.

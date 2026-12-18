@@ -40,6 +40,26 @@ pub fn plansOverride(arena: Allocator, env: *const std.process.Environ.Map) Erro
     return Io.Dir.path.join(arena, &.{ config_dir, "orch-usage", "plans.json" });
 }
 
+/// `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`): Claude Code's session logs.
+pub fn claudeProjects(arena: Allocator, env: *const std.process.Environ.Map) Error![]const u8 {
+    if (env.get("CLAUDE_CONFIG_DIR")) |dir| {
+        if (Io.Dir.path.isAbsolute(dir)) return Io.Dir.path.join(arena, &.{ dir, "projects" });
+    }
+    const home = env.get("HOME") orelse return error.MissingHome;
+    return Io.Dir.path.join(arena, &.{ home, ".claude", "projects" });
+}
+
+const antigravity_homes = [_][]const u8{ "antigravity-cli", "antigravity", "antigravity-ide" };
+
+/// `~/.gemini/{antigravity-cli,antigravity,antigravity-ide}/brain`: one directory per
+/// conversation holds the Antigravity transcripts. Not all of them exist.
+pub fn antigravityBrains(arena: Allocator, env: *const std.process.Environ.Map) Error![]const []const u8 {
+    const home = env.get("HOME") orelse return error.MissingHome;
+    const roots = try arena.alloc([]const u8, antigravity_homes.len);
+    for (antigravity_homes, roots) |name, *root| root.* = try Io.Dir.path.join(arena, &.{ home, ".gemini", name, "brain" });
+    return roots;
+}
+
 /// The XDG variable when it is set to an absolute path (the spec ignores
 /// relative values), else `$HOME/<fallback>`.
 fn xdgDir(arena: Allocator, env: *const std.process.Environ.Map, name: []const u8, fallback: []const u8) Error![]const u8 {
@@ -70,6 +90,20 @@ test "defaults come from HOME" {
         "/home/u/.local/state/opencode/opencode-quota/allowance-history.jsonl",
         try legacyHistoryJsonl(arena, &env),
     );
+}
+
+test "local log roots" {
+    var env = try testEnv(std.testing.allocator, &.{.{ "HOME", "/home/u" }});
+    defer env.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("/home/u/.claude/projects", try claudeProjects(arena, &env));
+    try env.put("CLAUDE_CONFIG_DIR", "/cfg/claude");
+    try std.testing.expectEqualStrings("/cfg/claude/projects", try claudeProjects(arena, &env));
+    const brains = try antigravityBrains(arena, &env);
+    try std.testing.expectEqual(@as(usize, 3), brains.len);
+    try std.testing.expectEqualStrings("/home/u/.gemini/antigravity-cli/brain", brains[0]);
 }
 
 test "XDG variables win when absolute, relative ones are ignored" {

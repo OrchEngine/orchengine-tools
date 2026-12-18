@@ -11,6 +11,7 @@ const Io = std.Io;
 
 const allowance = @import("allowance.zig");
 const allowance_plans = @import("allowance_plans.zig");
+const allowance_sources = @import("allowance_sources.zig");
 const history = @import("history.zig");
 const opencode_db = @import("opencode_db.zig");
 const paths = @import("paths.zig");
@@ -72,7 +73,7 @@ pub fn main(init: std.process.Init) !void {
     switch (options.command) {
         .help => try out.writeAll(usage),
         .quota => try runQuota(arena, io, init.environ_map, options, out),
-        .allowance => try runAllowance(arena, io, init.environ_map, options, out),
+        .allowance => try runAllowance(init.gpa, arena, io, init.environ_map, options, out),
         .import_history => try runImportHistory(arena, io, init.environ_map, options, out),
         .integrations => try runIntegrations(options, out),
         .review => {
@@ -148,14 +149,16 @@ fn runIntegrations(options: Options, out: *Io.Writer) !void {
     }
 }
 
-fn runAllowance(arena: Allocator, io: Io, env: *const std.process.Environ.Map, options: Options, out: *Io.Writer) !void {
+fn runAllowance(scratch: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, options: Options, out: *Io.Writer) !void {
     const now_ms = nowMs(io);
     const since_ms = now_ms - @as(i64, options.days) * std.time.ms_per_day;
     const readings = try history.load(arena, io, try paths.historyDb(arena, env), since_ms);
     const messages = try opencode_db.readMessages(arena, io, try paths.opencodeDb(arena, env), since_ms, now_ms);
+    const sourced = try allowance_sources.collect(scratch, arena, io, env, messages, .{ .since_ms = since_ms, .until_ms = now_ms });
     const plans = try allowance_plans.load(arena, io, env);
     const table = try pricing.PriceTable.loadLeaky(arena);
-    const report = try allowance.estimate(arena, readings, messages, &table, plans, now_ms, options.provider);
+    const estimated = try allowance.estimate(arena, readings, sourced.messages, &table, plans, now_ms, options.provider);
+    const report = try allowance_sources.annotate(arena, estimated, sourced.used);
     if (options.json) {
         try std.json.Stringify.value(report, .{}, out);
         try out.writeByte('\n');
